@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  clean-room-hygiene:
+    name: Clean-Room & Capability Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reject forbidden proprietary/binary file types
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files | grep -iE '\.(sldprt|sldasm|slddrw|sch|sch_txt|dll|so|dylib|exe|lib|pdb|a)$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Forbidden proprietary CAD/schema/binary files tracked in git:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Reject hardcoded machine paths
+        run: |
+          set -euo pipefail
+          # Exclude CI workflow itself from matching its own pattern string
+          hits=$(git grep -nE '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\)' -- ':!.github/workflows/ci.yml' ':!.github/PULL_REQUEST_TEMPLATE.md' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::Hardcoded user-specific filesystem paths found:"
+            echo "$hits"
+            exit 1
+          fi
+
+      - name: Verify pure-Blood capability ceilings (caps = [] and zero FFI on pkg/*)
+        run: |
+          set -euo pipefail
+          for manifest in pkg/*/package.blood; do
+            echo "Checking $manifest"
+            if ! grep -qE '^\s*caps:\s*\[\s*\]' "$manifest"; then
+              echo "::error::$manifest must declare caps: []"
+              exit 1
+            fi
+            if grep -qE '^\s*ffi\s*:' "$manifest"; then
+              echo "::error::$manifest must not declare an ffi block (pure Blood only)"
+              exit 1
+            fi
+          done
+
+      - name: Reject forbidden Clone derives/impls in Blood sources
+        run: |
+          set -euo pipefail
+          hits=$(git grep -nE '(@derive\([^)]*\bClone\b|^\s*impl\s+Clone\b)' -- '*.blood' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::Forbidden Clone derive/impl found in Blood code:"
+            echo "$hits"
+            exit 1
+          fi
+
+  blood-ci:
+    name: Blood Test, Check, Lint & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: blood-0.0.19-linux-x86_64.tar.gz
+            sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+          - os: macos-15
+            archive: blood-0.0.19-macos-arm64.tar.gz
+            sha256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure Clang 16+ on Linux
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang lld
+          fi
+          clang --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.archive }}"
+          TMP_ARCHIVE="${RUNNER_TEMP}/${{ matrix.archive }}"
+          INSTALL_DIR="${RUNNER_TEMP}/blood-toolchain"
+          mkdir -p "$INSTALL_DIR"
+          curl -fsSL "$URL" -o "$TMP_ARCHIVE"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  ${TMP_ARCHIVE}" | sha256sum -c -
+          else
+            echo "${{ matrix.sha256 }}  ${TMP_ARCHIVE}" | shasum -a 256 -c -
+          fi
+          tar -xzf "$TMP_ARCHIVE" -C "$INSTALL_DIR"
+          BLOOD_BIN=$(find "$INSTALL_DIR" -maxdepth 3 -name blood -type f | head -n 1)
+          if [ -z "$BLOOD_BIN" ]; then
+            echo "::error::Could not locate blood binary in extracted toolchain"
+            exit 1
+          fi
+          BLOOD_DIR=$(dirname "$BLOOD_BIN")
+          chmod +x "$BLOOD_BIN"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+
+      - name: Run full test suite (uncached)
+        run: BLOOD_NO_VERDICT_CACHE=1 blood test
+
+      - name: Typecheck & Lint workspace
+        run: |
+          blood check
+          blood lint
+
+      - name: Build native typeo CLI and smoke-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/typeo"
+          blood build typeo.main -o "$OUT"
+          "$OUT" --version
+          "$OUT" --help

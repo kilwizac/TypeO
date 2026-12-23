@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/kilwizac/TypeO/security/advisories/new
+    about: Privately report parser crashes, zip-bombs, DoS, or path traversal bugs.
+  - name: Clean-Room Format Specification
+    url: https://github.com/kilwizac/TypeO/blob/main/docs/FORMAT_SPEC.md
+    about: Read the documented MS-CFB, Modern SW 2015+, tessellation, and Parasolid XT layouts.
