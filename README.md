@@ -1,4 +1,9 @@
-# TypeO
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/typeo-banner-dark.svg">
+    <img alt="TypeO, the universal donor for CAD" src="docs/brand/typeo-banner-light.svg" width="100%">
+  </picture>
+</h1>
 
 **A 100% pure-Blood, clean-room CAD inspection and exchange toolkit for native SOLIDWORKS® files (`.SLDPRT`, `.SLDASM`, `.SLDDRW`).**
 
