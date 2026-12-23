@@ -1,0 +1,480 @@
+/// Exact homogeneous-4D Boehm knot insertion and unclamped/periodic B-spline clamping for
+/// Parasolid `NURBS_CURVE` and `NURBS_SURF` entities (`caps: []`, zero FFI).
+///
+/// Parasolid stores periodic B-splines with unclamped end knot multiplicities (`< degree + 1`) and
+/// wrapped (or unwrapped) control polygons where `poles[0] != poles[-1]`. ISO 10303-21 readers
+/// such as Open CASCADE drop or corrupt unclamped periodic faces unless clamped cleanly to their
+/// active domain `[t_deg, t_n]` with end multiplicities `degree + 1` and `poles[0] == poles[-1]`.
+namespace typeo_parasolid
+
+priv const KNOT_MERGE_EPS: f64 = 1.0e-12f64
+priv const CLOSURE_EPS_MM: f64 = 1.0e-4f64
+priv const MAX_CLAMP_KNOTS: u64 = 200_000u64
+
+/// Homogeneous 4D NURBS control point `(x*w, y*w, z*w, w)` for exact rational Boehm insertion.
+@derive(Copy, Eq, Show)
+priv struct Vec4 {
+    priv x: f64
+    priv y: f64
+    priv z: f64
+    priv w: f64
+}
+
+priv fn vec4_from_pw(p: typeo_core.Vec3, w: f64) -> Vec4 {
+    Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w }
+}
+
+priv fn vec4_lerp(a: Vec4, b: Vec4, alpha: f64) -> Vec4 {
+    let om = 1.0f64 - alpha
+    Vec4 {
+        x: om * a.x + alpha * b.x,
+        y: om * a.y + alpha * b.y,
+        z: om * a.z + alpha * b.z,
+        w: om * a.w + alpha * b.w,
+    }
+}
+
+priv fn vec4_to_pw(v: Vec4, rational: bool) -> (typeo_core.Vec3, f64) {
+    if !rational {
+        return (typeo_core.Vec3.new(v.x, v.y, v.z), 1.0f64)
+    }
+    if v.w.abs() < 1.0e-15f64 || !v.w.is_finite() {
+        return (typeo_core.Vec3.new(v.x, v.y, v.z), 1.0f64)
+    }
+    (typeo_core.Vec3.new(v.x / v.w, v.y / v.w, v.z / v.w), v.w)
+}
+
+/// Expands `(distinct_knots, mults)` into a flat non-decreasing knot vector.
+priv fn expand_flat_knots(knots: [f64], mults: [u32]) -> Option<Vec<f64>> {
+    if knots.len() != mults.len() || knots.is_empty() { return .None }
+    let total: u64 = 0u64
+    for i in 0..knots.len() {
+        if !knots[i].is_finite() { return .None }
+        if i > 0u64 && knots[i] < knots[i - 1u64] { return .None }
+        if mults[i] == 0u32 { return .None }
+        total += mults[i].to_u64()
+        if total > MAX_CLAMP_KNOTS { return .None }
+    }
+    let flat: Vec<f64> = Vec.with_capacity(total)
+    for i in 0..knots.len() {
+        for _ in 0u32..mults[i] {
+            flat.push(knots[i])
+        }
+    }
+    .Some(flat)
+}
+
+/// Compresses a flat non-decreasing knot vector back into `(distinct_knots, mults)`.
+priv fn compress_flat_knots(flat: [f64]) -> (Vec<f64>, Vec<u32>) {
+    let ks: Vec<f64> = []
+    let ms: Vec<u32> = []
+    for x in flat {
+        if !ks.is_empty() && (x - ks[ks.len() - 1u64]).abs() <= KNOT_MERGE_EPS {
+            let last = ms.len() - 1u64
+            ms[last] = ms[last] + 1u32
+        } else {
+            ks.push(x)
+            ms.push(1u32)
+        }
+    }
+    (ks, ms)
+}
+
+/// Evaluates a 1D homogeneous B-spline curve of degree `deg` at parameter `t`.
+priv fn eval_bspline_vec4(deg: u64, flat: [f64], poles: [Vec4], t: f64) -> Vec4 {
+    let n = poles.len()
+    let lo = deg
+    let hi = n
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if flat[mid] <= t { lo = mid } else { hi = mid }
+    }
+    while lo > deg && flat[lo] == flat[lo + 1u64] { lo -= 1u64 }
+    let vals: Vec<f64> = [1.0f64]
+    for d in 1u64..deg + 1u64 {
+        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
+        for j in 0u64..d {
+            let left = flat[lo + 1u64 + j - d]
+            let right = flat[lo + 1u64 + j]
+            let share = if right > left { vals[j] / (right - left) } else { 0.0f64 }
+            next[j] = next[j] + (right - t) * share
+            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+        }
+        vals = move next
+    }
+    let sx: f64 = 0.0f64
+    let sy: f64 = 0.0f64
+    let sz: f64 = 0.0f64
+    let sw: f64 = 0.0f64
+    let first = lo - deg
+    for j in 0..vals.len() {
+        let b = vals[j]
+        let p = poles[first + j]
+        sx += p.x * b
+        sy += p.y * b
+        sz += p.z * b
+        sw += p.w * b
+    }
+    Vec4 { x: sx, y: sy, z: sz, w: sw }
+}
+
+/// Counts how many entries in `flat` match `t` within `KNOT_MERGE_EPS`.
+priv fn count_knot_mult(flat: [f64], t: f64) -> u64 {
+    let cnt: u64 = 0u64
+    for x in flat {
+        if (x - t).abs() <= KNOT_MERGE_EPS { cnt += 1u64 }
+    }
+    cnt
+}
+
+/// Inserts a single knot `t` into a 1D family of `n_lanes` parallel homogeneous control-point rows
+/// (`grid` stored as `n_ctrl * n_lanes`, row-major in the clamped direction) via exact Boehm insertion.
+priv fn boehm_insert_rows(
+    deg: u64,
+    flat: [f64],
+    grid: [Vec4],
+    n_ctrl: u64,
+    n_lanes: u64,
+    t: f64,
+) -> (Vec<f64>, Vec<Vec4>) {
+    // Largest span index k in [deg, n_ctrl - 1] such that flat[k] <= t + eps.
+    let k = deg
+    for i in deg..n_ctrl {
+        if flat[i] <= t + KNOT_MERGE_EPS { k = i }
+    }
+
+    let new_flat: Vec<f64> = Vec.with_capacity(flat.len() + 1u64)
+    for i in 0..k + 1u64 { new_flat.push(flat[i]) }
+    new_flat.push(t)
+    for i in k + 1u64..flat.len() { new_flat.push(flat[i]) }
+
+    let new_n = n_ctrl + 1u64
+    let new_grid: Vec<Vec4> = Vec.with_capacity(new_n * n_lanes)
+    for i in 0..new_n {
+        if i <= k - deg {
+            let src = i * n_lanes
+            for lane in 0..n_lanes { new_grid.push(grid[src + lane]) }
+        } else if i >= k + 1u64 {
+            let src = (i - 1u64) * n_lanes
+            for lane in 0..n_lanes { new_grid.push(grid[src + lane]) }
+        } else {
+            let denom = flat[i + deg] - flat[i]
+            let alpha = if denom > 0.0f64 { (t - flat[i]) / denom } else { 0.0f64 }
+            let src_a = (i - 1u64) * n_lanes
+            let src_b = i * n_lanes
+            for lane in 0..n_lanes {
+                new_grid.push(vec4_lerp(grid[src_a + lane], grid[src_b + lane], alpha))
+            }
+        }
+    }
+    (new_flat, new_grid)
+}
+
+/// Checks if two rows of homogeneous points represent the same 3D curve/edge within `CLOSURE_EPS_MM`.
+priv fn rows_match_3d(grid: [Vec4], row_a: u64, row_b: u64, n_lanes: u64, rational: bool) -> bool {
+    let base_a = row_a * n_lanes
+    let base_b = row_b * n_lanes
+    for lane in 0..n_lanes {
+        let (pa, _) = vec4_to_pw(grid[base_a + lane], rational)
+        let (pb, _) = vec4_to_pw(grid[base_b + lane], rational)
+        if pa.dist(pb) > CLOSURE_EPS_MM { return false }
+    }
+    true
+}
+
+/// Clamps one B-spline direction (`n_ctrl` rows of `n_lanes` homogeneous Vec4s) to its active
+/// clamped domain `[t_lo, t_hi]` with end multiplicities `deg + 1`.
+///
+/// Handles:
+/// 1. Already clamped (`mults[0] == deg + 1 && mults[last] == deg + 1 && sum(mults) == n_ctrl + deg + 1`):
+///    returned unchanged.
+/// 2. Unwrapped short-knot periodic (`periodic && sum(mults) == n_ctrl + 1`):
+///    wraps `deg` poles periodically and extends knots periodically, then Boehm-clamps.
+/// 3. Unwrapped full-knot periodic (`periodic && sum(mults) == n_ctrl + deg + 1` where `C(t_deg) != C(t_n)`
+///    and `poles[0] != poles[-1]`): wraps `deg` poles and extends knots by `deg` periodic spans, then clamps.
+/// 4. Standard Parasolid wrapped periodic or general unclamped (`sum(mults) == n_ctrl + deg + 1` with
+///    `mults[0] < deg + 1 || mults[last] < deg + 1`): exact Boehm insertion at `t_deg` and `t_n`, then slices.
+///
+/// Returns `(new_n_ctrl, new_grid, new_knots, new_mults, is_closed_after_clamp)`.
+priv fn clamp_direction_rows(
+    deg_u32: u32,
+    n_ctrl: u64,
+    n_lanes: u64,
+    grid_in: [Vec4],
+    knots_in: [f64],
+    mults_in: [u32],
+    periodic: bool,
+    closed_flag: bool,
+    rational: bool,
+) -> Option<(u64, Vec<Vec4>, Vec<f64>, Vec<u32>, bool)> {
+    let deg = deg_u32.to_u64()
+    if deg == 0u64 || n_ctrl == 0u64 || n_lanes == 0u64 || grid_in.len() != n_ctrl * n_lanes {
+        return .None
+    }
+    let flat_opt = expand_flat_knots(knots_in, mults_in)
+    let .Some(flat) = flat_opt else { return .None }
+    let m_first = mults_in[0].to_u64()
+    let m_last = mults_in[mults_in.len() - 1u64].to_u64()
+
+    // Fast path: already clamped standard B-spline.
+    if flat.len() == n_ctrl + deg + 1u64 && m_first == deg + 1u64 && m_last == deg + 1u64 {
+        let out_grid: Vec<Vec4> = Vec.with_capacity(grid_in.len())
+        for v in grid_in { out_grid.push(v) }
+        let out_k: Vec<f64> = Vec.with_capacity(knots_in.len())
+        for x in knots_in { out_k.push(x) }
+        let out_m: Vec<u32> = Vec.with_capacity(mults_in.len())
+        for x in mults_in { out_m.push(x) }
+        let closed_out = (closed_flag || periodic) && n_ctrl >= 2u64 && rows_match_3d(out_grid.view_of(), 0u64, n_ctrl - 1u64, n_lanes, rational)
+        return .Some((n_ctrl, out_grid, out_k, out_m, closed_out))
+    }
+
+    let cur_n = n_ctrl
+    let cur_grid: Vec<Vec4> = Vec.with_capacity(grid_in.len())
+    for v in grid_in { cur_grid.push(v) }
+    let cur_flat = flat
+
+    // Case A: unwrapped short-knot periodic (`sum(mults) == n_ctrl + 1`).
+    if periodic && cur_flat.len() == cur_n + 1u64 && cur_n >= 2u64 {
+        let period = cur_flat[cur_flat.len() - 1u64] - cur_flat[0]
+        if period <= 0.0f64 { return .None }
+        let ext_flat: Vec<f64> = Vec.with_capacity(cur_flat.len() + 2u64 * deg)
+        for i in 0..deg {
+            // Pull last `deg` intervals back by one period.
+            let src_idx = cur_flat.len() - 1u64 - (deg - i) % cur_n
+            let wraps = ((deg - i) / cur_n + 1u64).to_f64()
+            let base_k = if (deg - i) % cur_n == 0u64 { cur_flat[0] - ((deg - i) / cur_n).to_f64() * period } else { cur_flat[src_idx] - wraps * period }
+            ext_flat.push(base_k)
+        }
+        for x in cur_flat { ext_flat.push(x) }
+        for i in 1u64..deg + 1u64 {
+            let src_idx = i % cur_n
+            let wraps = (i / cur_n + 1u64).to_f64()
+            let ext_k = if src_idx == 0u64 { cur_flat[cur_flat.len() - 1u64] + (i / cur_n).to_f64() * period } else { cur_flat[src_idx] + wraps * period }
+            ext_flat.push(ext_k)
+        }
+        // Wrap first `deg` control rows onto the tail.
+        for i in 0..deg {
+            let src = (i % cur_n) * n_lanes
+            for lane in 0..n_lanes { cur_grid.push(cur_grid[src + lane]) }
+        }
+        cur_n += deg
+        cur_flat = move ext_flat
+    } else if cur_flat.len() == cur_n + deg + 1u64 && cur_n > deg {
+        // Case B: check for unwrapped full-knot periodic (e.g. N distinct poles + N+deg+1 uniform knots
+        // where C(t_deg) != C(t_n) and poles[0] != poles[-1]).
+        if periodic && !rows_match_3d(cur_grid.view_of(), 0u64, cur_n - 1u64, n_lanes, rational) {
+            let t_lo_chk = cur_flat[deg]
+            let t_hi_chk = cur_flat[cur_n]
+            // Evaluate lane 0 at t_lo and t_hi to see if the curve already closes over [t_deg, t_n].
+            let lane0: Vec<Vec4> = Vec.with_capacity(cur_n)
+            for r in 0..cur_n { lane0.push(cur_grid[r * n_lanes]) }
+            let (p_lo, _) = vec4_to_pw(eval_bspline_vec4(deg, cur_flat.view_of(), lane0.view_of(), t_lo_chk), rational)
+            let (p_hi, _) = vec4_to_pw(eval_bspline_vec4(deg, cur_flat.view_of(), lane0.view_of(), t_hi_chk), rational)
+            if p_lo.dist(p_hi) > CLOSURE_EPS_MM {
+                // Extend knot vector by `deg` steps matching the periodic interval cadence, and wrap `deg` poles.
+                let n_orig = cur_n
+                let step_last = cur_flat[cur_flat.len() - 1u64] - cur_flat[cur_flat.len() - 2u64]
+                if step_last > 0.0f64 {
+                    for i in 0..deg {
+                        let dt = cur_flat[deg + 1u64 + (i % n_orig)] - cur_flat[deg + (i % n_orig)]
+                        let d_step = if dt > 0.0f64 { dt } else { step_last }
+                        cur_flat.push(cur_flat[cur_flat.len() - 1u64] + d_step)
+                    }
+                    for i in 0..deg {
+                        let src = (i % n_orig) * n_lanes
+                        for lane in 0..n_lanes { cur_grid.push(cur_grid[src + lane]) }
+                    }
+                    cur_n += deg
+                }
+            }
+        }
+    } else {
+        return .None
+    }
+
+    if cur_flat.len() != cur_n + deg + 1u64 || cur_n <= deg { return .None }
+    let t_lo = cur_flat[deg]
+    let t_hi = cur_flat[cur_n]
+    if !t_lo.is_finite() || !t_hi.is_finite() || t_hi <= t_lo { return .None }
+
+    // Exact Boehm insertion until multiplicity at t_lo and t_hi reaches deg + 1.
+    let ins_guard: u64 = 0u64
+    while count_knot_mult(cur_flat.view_of(), t_lo) < deg + 1u64 && ins_guard <= deg {
+        ins_guard += 1u64
+        let (nf, ng) = boehm_insert_rows(deg, cur_flat.view_of(), cur_grid.view_of(), cur_n, n_lanes, t_lo)
+        cur_flat = move nf
+        cur_grid = move ng
+        cur_n += 1u64
+    }
+    ins_guard = 0u64
+    while count_knot_mult(cur_flat.view_of(), t_hi) < deg + 1u64 && ins_guard <= deg {
+        ins_guard += 1u64
+        let (nf, ng) = boehm_insert_rows(deg, cur_flat.view_of(), cur_grid.view_of(), cur_n, n_lanes, t_hi)
+        cur_flat = move nf
+        cur_grid = move ng
+        cur_n += 1u64
+    }
+
+    // Find active clamped slice [i_start ..= i_end] where flat[i_start..i_start+deg+1] == t_lo
+    // and flat[i_end-deg..=i_end] == t_hi.
+    let i_start: u64 = 0u64
+    let found_start = for i in 0..cur_flat.len() {
+        if (cur_flat[i] - t_lo).abs() <= KNOT_MERGE_EPS {
+            i_start = i
+            break true
+        }
+    } else {
+        false
+    }
+    let i_end: u64 = 0u64
+    let found_end: bool = false
+    for i in 0..cur_flat.len() {
+        if (cur_flat[i] - t_hi).abs() <= KNOT_MERGE_EPS {
+            i_end = i
+            found_end = true
+        }
+    }
+    if !found_start || !found_end || i_end < i_start + 2u64 * deg + 1u64 { return .None }
+    let out_flat_len = i_end - i_start + 1u64
+    if out_flat_len <= deg + 1u64 { return .None }
+    let out_n = out_flat_len - deg - 1u64
+    if i_start + out_n > cur_n { return .None }
+
+    let out_flat: Vec<f64> = Vec.with_capacity(out_flat_len)
+    for i in i_start..i_end + 1u64 { out_flat.push(cur_flat[i]) }
+
+    let out_grid: Vec<Vec4> = Vec.with_capacity(out_n * n_lanes)
+    for r in i_start..i_start + out_n {
+        let src = r * n_lanes
+        for lane in 0..n_lanes { out_grid.push(cur_grid[src + lane]) }
+    }
+
+    // If periodic and endpoints coincide within closure tolerance, snap exact end poles to start poles
+    // so downstream STEP readers observe bit-exact seam closure.
+    let is_closed = (closed_flag || periodic) && out_n >= 2u64 && rows_match_3d(out_grid.view_of(), 0u64, out_n - 1u64, n_lanes, rational)
+    if is_closed {
+        let last_base = (out_n - 1u64) * n_lanes
+        for lane in 0..n_lanes {
+            out_grid[last_base + lane] = out_grid[lane]
+        }
+    }
+
+    let (out_knots, out_mults) = compress_flat_knots(out_flat.view_of())
+    .Some((out_n, out_grid, out_knots, out_mults, is_closed))
+}
+
+/// Clamps a 3D Parasolid `B_CURVE` (`Curve3D.BSplineCurve`) when periodic or unclamped so that end
+/// knot multiplicities equal `degree + 1` and periodic curves satisfy `poles[0] == poles[-1]`.
+priv fn clamp_nurbs_curve_3d(
+    degree: u32,
+    control_points: [typeo_core.Vec3],
+    weights: [f64],
+    knots: [f64],
+    mults: [u32],
+    periodic: bool,
+    closed_flag: bool,
+    rational: bool,
+) -> Option<typeo_core.Curve3D> {
+    let n = control_points.len()
+    if n == 0u64 { return .None }
+    let grid: Vec<Vec4> = Vec.with_capacity(n)
+    for i in 0..n {
+        let w = if rational && i < weights.len() { weights[i] } else { 1.0f64 }
+        grid.push(vec4_from_pw(control_points[i], w))
+    }
+    let (new_n, new_grid, new_knots, new_mults, new_closed) = clamp_direction_rows(
+        degree, n, 1u64, grid.view_of(), knots, mults, periodic, closed_flag, rational,
+    )?
+    let out_pts: Vec<typeo_core.Vec3> = Vec.with_capacity(new_n)
+    let out_wts: Vec<f64> = if rational { Vec.with_capacity(new_n) } else { [] }
+    for i in 0..new_n {
+        let (pt, w) = vec4_to_pw(new_grid[i], rational)
+        out_pts.push(pt)
+        if rational { out_wts.push(w) }
+    }
+    .Some(typeo_core.Curve3D.BSplineCurve {
+        degree,
+        control_points: out_pts,
+        weights: out_wts,
+        knots: new_knots,
+        mults: new_mults,
+        closed: new_closed,
+        rational,
+    })
+}
+
+/// Transposes a `(rows x cols)` grid of `Vec4` into `(cols x rows)`.
+priv fn transpose_vec4_grid(grid: [Vec4], rows: u64, cols: u64) -> Vec<Vec4> {
+    let out: Vec<Vec4> = Vec.with_capacity(rows * cols)
+    for c in 0..cols {
+        for r in 0..rows {
+            out.push(grid[r * cols + c])
+        }
+    }
+    out
+}
+
+/// Clamps a 3D Parasolid `B_SURFACE` (`Surface.BSplineSurface`) along both `u` and `v` directions
+/// whenever either direction is periodic or unclamped, preserving exact rational geometry.
+priv fn clamp_nurbs_surface_3d(
+    u_degree: u32,
+    v_degree: u32,
+    u_count: u32,
+    v_count: u32,
+    control_points: [typeo_core.Vec3],
+    weights: [f64],
+    u_knots: [f64],
+    v_knots: [f64],
+    u_mults: [u32],
+    v_mults: [u32],
+    u_periodic: bool,
+    v_periodic: bool,
+    u_closed_flag: bool,
+    v_closed_flag: bool,
+    rational: bool,
+) -> Option<typeo_core.Surface> {
+    let nu = u_count.to_u64()
+    let nv = v_count.to_u64()
+    if nu == 0u64 || nv == 0u64 || control_points.len() != nu * nv { return .None }
+
+    let grid: Vec<Vec4> = Vec.with_capacity(nu * nv)
+    for i in 0..nu * nv {
+        let w = if rational && i < weights.len() { weights[i] } else { 1.0f64 }
+        grid.push(vec4_from_pw(control_points[i], w))
+    }
+
+    // 1. Clamp along U (`nu` rows, `nv` lanes per row).
+    let (nu2, grid_u, uk2, um2, u_closed2) = clamp_direction_rows(
+        u_degree, nu, nv, grid.view_of(), u_knots, u_mults, u_periodic, u_closed_flag, rational,
+    )?
+
+    // 2. Transpose to `(nv x nu2)`, clamp along V (`nv` rows, `nu2` lanes per row), then transpose back.
+    let grid_t = transpose_vec4_grid(grid_u.view_of(), nu2, nv)
+    let (nv2, grid_vt, vk2, vm2, v_closed2) = clamp_direction_rows(
+        v_degree, nv, nu2, grid_t.view_of(), v_knots, v_mults, v_periodic, v_closed_flag, rational,
+    )?
+    let grid_final = transpose_vec4_grid(grid_vt.view_of(), nv2, nu2)
+
+    let out_pts: Vec<typeo_core.Vec3> = Vec.with_capacity(nu2 * nv2)
+    let out_wts: Vec<f64> = if rational { Vec.with_capacity(nu2 * nv2) } else { [] }
+    for i in 0..nu2 * nv2 {
+        let (pt, w) = vec4_to_pw(grid_final[i], rational)
+        out_pts.push(pt)
+        if rational { out_wts.push(w) }
+    }
+    .Some(typeo_core.Surface.BSplineSurface {
+        u_degree,
+        v_degree,
+        u_count: nu2.to_u32(),
+        v_count: nv2.to_u32(),
+        control_points: out_pts,
+        weights: out_wts,
+        u_knots: uk2,
+        v_knots: vk2,
+        u_mults: um2,
+        v_mults: vm2,
+        u_closed: u_closed2,
+        v_closed: v_closed2,
+        rational,
+    })
+}

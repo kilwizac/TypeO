@@ -1,0 +1,1716 @@
+/// Clean-room pure-Blood `BLENDED_EDGE` (type 56: `'R'` rolling-ball & `'E'` cliff-edge fillets,
+/// including recursive `BLENDED_EDGE` & `OFFSET_SURF` supports) rational `(u_deg<=3, v_deg=2)`
+/// NURBS surface fitter and `BLEND_BOUND` (type 59) contact curve refiner (`caps: []`, zero FFI).
+namespace typeo_parasolid
+
+priv const MAX_BLEND_DEPTH: u64 = 12u64
+priv const BLEND_FIT_TOL_MM: f64 = 1.0e-4f64
+priv const BLEND_MAX_SECTIONS: u64 = 80u64
+priv const BLEND_MAX_REFINE_ROUNDS: u64 = 8u64
+priv const BLEND_SPINE_CHORD_TOL_MM: f64 = 5.0e-5f64
+priv const BLEND_EDGE_CHORD_TOL_MM: f64 = 2.0e-4f64
+priv const BLEND_MAX_SUBDIV_DEPTH: u64 = 10u64
+priv const BLEND_SPINE_MAX_POINTS: u64 = 512u64
+priv const BLEND_EDGE_MAX_POINTS: u64 = 256u64
+priv const BLEND_NEWTON_ITERS: u64 = 16u64
+priv const BLEND_NEWTON_TOL_MM: f64 = 1.0e-8f64
+
+/// Reusable per-document cache for surface evaluators, rolling-ball spines, and face ownership maps.
+priv struct BlendCache {
+    priv blend_faces: std.SecureMap<u32, Vec<u32>>
+    priv surfs: std.SecureMap<u32, SurfEval>
+    priv spines: std.SecureMap<u32, CachedSpine>
+    priv failed_surfs: std.SecureMap<u32, ()>
+}
+
+priv fn blend_cache_new() -> BlendCache {
+    let key = std.crypto.SipKey.from_bytes(BREP_SIP_KEY)
+    BlendCache {
+        blend_faces: std.SecureMap.with_key(key),
+        surfs: std.SecureMap.with_key(key),
+        spines: std.SecureMap.with_key(key),
+        failed_surfs: std.SecureMap.with_key(key),
+    }
+}
+
+/// Pre-scans all `NT_FACE` nodes in `doc` to record every face sharing each `NT_BLENDED_EDGE`
+/// (unwrapping any enclosing `NT_OFFSET_SURF` chain so shared blends cover all owning faces).
+priv fn populate_blend_faces(doc: XtDocument, mut cache: BlendCache) {
+    for node in doc.nodes {
+        if node.node_type != NT_FACE { continue }
+        let sidx = node.ptr("surface")
+        if sidx == 0u32 { continue }
+        let target_idx: u32 = match resolve_host_offset_chain(doc, sidx) {
+            .Some((base_idx, _)) => base_idx,
+            .None => sidx,
+        }
+        let .Some(snode) = doc.node_view(target_idx) else { continue }
+        if snode.node_type != NT_BLENDED_EDGE { continue }
+        if cache.blend_faces.get_cloned(target_idx) is .Some(existing) {
+            let list = existing
+            list.push(node.index)
+            cache.blend_faces.insert(target_idx, move list)
+        } else {
+            cache.blend_faces.insert(target_idx, [node.index])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Homogeneous 4D linear solver & global clamped B-spline interpolation (§9.2.1)
+// ---------------------------------------------------------------------------
+
+/// Computes non-decreasing strictly positive chord-length parameters for 3D points.
+priv fn chord_length_params(pts: [typeo_core.Vec3]) -> Vec<f64> {
+    let n = pts.len()
+    let params: Vec<f64> = Vec.with_capacity(n)
+    if n == 0u64 { return params }
+    params.push(0.0f64)
+    for i in 1u64..n {
+        let d = std.f64.max(pts[i].dist(pts[i - 1u64]), 1.0e-12f64)
+        params.push(params[i - 1u64] + d)
+    }
+    params
+}
+
+/// Evaluates the `deg + 1` non-zero B-spline basis values `(first_col, values)` at `u`.
+priv fn bspline_basis_at_flat(flat: [f64], n: u64, deg: u64, u_raw: f64) -> (u64, Vec<f64>) {
+    let u = std.f64.clamp(u_raw, flat[deg], flat[n])
+    let lo: u64 = deg
+    let hi: u64 = n
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if flat[mid] <= u { lo = mid } else { hi = mid }
+    }
+    while lo > deg && flat[lo] == flat[lo + 1u64] { lo -= 1u64 }
+
+    let vals: Vec<f64> = [1.0f64]
+    for d in 1u64..deg + 1u64 {
+        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
+        for j in 0u64..d {
+            let left = flat[lo + 1u64 + j - d]
+            let right = flat[lo + 1u64 + j]
+            let share = if right > left { vals[j] / (right - left) } else { 0.0f64 }
+            next[j] = next[j] + (right - u) * share
+            next[j + 1u64] = next[j + 1u64] + (u - left) * share
+        }
+        vals = move next
+    }
+    (lo - deg, vals)
+}
+
+priv fn vec4_zero() -> Vec4 {
+    Vec4 { x: 0.0f64, y: 0.0f64, z: 0.0f64, w: 0.0f64 }
+}
+
+priv fn vec4_sub_scaled(a: Vec4, b: Vec4, s: f64) -> Vec4 {
+    Vec4 {
+        x: a.x - b.x * s,
+        y: a.y - b.y * s,
+        z: a.z - b.z * s,
+        w: a.w - b.w * s,
+    }
+}
+
+priv fn vec4_scale(a: Vec4, s: f64) -> Vec4 {
+    Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }
+}
+
+priv fn vec4_is_finite(a: Vec4) -> bool {
+    a.x.is_finite() && a.y.is_finite() && a.z.is_finite() && a.w.is_finite()
+}
+
+/// O(n) banded Gaussian elimination with partial pivoting for homogeneous `Vec4` right-hand sides.
+priv fn solve_banded_vec4(
+    n: u64,
+    mut band: Vec<f64>,
+    half_bw: u64,
+    mut rhs: Vec<Vec4>,
+) -> Option<Vec<Vec4>> {
+    let stride = 3u64 * half_bw + 1u64
+    for k in 0..n {
+        let max_r = std.num.min<u64>(n - 1u64, k + half_bw)
+        let piv_r = k
+        let piv_val = band[k * stride + half_bw].abs()
+        for r in k + 1u64..max_r + 1u64 {
+            let col_off = k + half_bw - r
+            let v = band[r * stride + col_off].abs()
+            if v > piv_val {
+                piv_val = v
+                piv_r = r
+            }
+        }
+        if !piv_val.is_finite() || piv_val < 1.0e-15f64 { return .None }
+        if piv_r != k {
+            let max_c = std.num.min<u64>(n - 1u64, k + 2u64 * half_bw)
+            for c in k..max_c + 1u64 {
+                let off_k = c + half_bw - k
+                let off_p = c + half_bw - piv_r
+                let tmp = band[k * stride + off_k]
+                band[k * stride + off_k] = band[piv_r * stride + off_p]
+                band[piv_r * stride + off_p] = tmp
+            }
+            let tmp_rhs = rhs[k]
+            rhs[k] = rhs[piv_r]
+            rhs[piv_r] = tmp_rhs
+        }
+        let diag = band[k * stride + half_bw]
+        let inv_diag = 1.0f64 / diag
+        let max_c = std.num.min<u64>(n - 1u64, k + 2u64 * half_bw)
+        for r in k + 1u64..max_r + 1u64 {
+            let off_rk = k + half_bw - r
+            let factor = band[r * stride + off_rk] * inv_diag
+            if factor == 0.0f64 { continue }
+            band[r * stride + off_rk] = 0.0f64
+            for c in k + 1u64..max_c + 1u64 {
+                let off_kc = c + half_bw - k
+                let off_rc = c + half_bw - r
+                band[r * stride + off_rc] = band[r * stride + off_rc] - factor * band[k * stride + off_kc]
+            }
+            rhs[r] = vec4_sub_scaled(rhs[r], rhs[k], factor)
+        }
+    }
+
+    let sol: Vec<Vec4> = Vec.filled(n, vec4_zero())
+    for rev in 0..n {
+        let i = n - 1u64 - rev
+        let acc = rhs[i]
+        let max_c = std.num.min<u64>(n - 1u64, i + 2u64 * half_bw)
+        for c in i + 1u64..max_c + 1u64 {
+            let a_ic = band[i * stride + (c + half_bw - i)]
+            if a_ic != 0.0f64 {
+                acc = vec4_sub_scaled(acc, sol[c], a_ic)
+            }
+        }
+        let diag = band[i * stride + half_bw]
+        if diag.abs() < 1.0e-15f64 { return .None }
+        let p = vec4_scale(acc, 1.0f64 / diag)
+        if !vec4_is_finite(p) { return .None }
+        sol[i] = p
+    }
+    .Some(sol)
+}
+
+/// Dense Gaussian elimination with partial pivoting fallback for small collocation systems.
+priv fn solve_dense_vec4(n: u64, mut mat: Vec<f64>, mut rhs: Vec<Vec4>) -> Option<Vec<Vec4>> {
+    for col in 0..n {
+        let piv = col
+        let max_v = mat[col * n + col].abs()
+        for r in col + 1u64..n {
+            let av = mat[r * n + col].abs()
+            if av > max_v {
+                max_v = av
+                piv = r
+            }
+        }
+        if !max_v.is_finite() || max_v < 1.0e-15f64 { return .None }
+        if piv != col {
+            for c in col..n {
+                let tmp = mat[col * n + c]
+                mat[col * n + c] = mat[piv * n + c]
+                mat[piv * n + c] = tmp
+            }
+            let tmp_r = rhs[col]
+            rhs[col] = rhs[piv]
+            rhs[piv] = tmp_r
+        }
+        let inv_p = 1.0f64 / mat[col * n + col]
+        for r in col + 1u64..n {
+            let f = mat[r * n + col] * inv_p
+            if f == 0.0f64 { continue }
+            mat[r * n + col] = 0.0f64
+            for c in col + 1u64..n {
+                mat[r * n + c] = mat[r * n + c] - f * mat[col * n + c]
+            }
+            rhs[r] = vec4_sub_scaled(rhs[r], rhs[col], f)
+        }
+    }
+    let sol: Vec<Vec4> = Vec.filled(n, vec4_zero())
+    for rev in 0..n {
+        let r = n - 1u64 - rev
+        let acc = rhs[r]
+        for c in r + 1u64..n {
+            let a_rc = mat[r * n + c]
+            if a_rc != 0.0f64 {
+                acc = vec4_sub_scaled(acc, sol[c], a_rc)
+            }
+        }
+        let diag = mat[r * n + r]
+        if diag.abs() < 1.0e-15f64 { return .None }
+        let v = vec4_scale(acc, 1.0f64 / diag)
+        if !vec4_is_finite(v) { return .None }
+        sol[r] = v
+    }
+    .Some(sol)
+}
+
+/// Global clamped B-spline interpolation (`deg = min(3, m - 1)`) with Piegl & Tiller Eq. 9.8
+/// averaged knots on normalized `[0, 1]`. Returns `(deg, control_points, distinct_knots, mults)`.
+priv fn fit_bspline_vec4(
+    pts: [Vec4],
+    params: [f64],
+) -> Option<(u32, Vec<Vec4>, Vec<f64>, Vec<u32>)> {
+    let m = pts.len()
+    if m < 2u64 || params.len() != m { return .None }
+    let deg: u64 = std.num.min<u64>(3u64, m - 1u64)
+
+    let t0 = params[0]
+    let t1 = params[m - 1u64]
+    let span = t1 - t0
+    let u: Vec<f64> = Vec.with_capacity(m)
+    if span <= 1.0e-15f64 {
+        for i in 0..m {
+            u.push(i.to_f64() / (m - 1u64).to_f64())
+        }
+    } else {
+        for i in 0..m {
+            u.push((params[i] - t0) / span)
+        }
+    }
+    u[0] = 0.0f64
+    u[m - 1u64] = 1.0f64
+    for i in 1u64..m {
+        if !u[i].is_finite() || u[i] <= u[i - 1u64] {
+            // Ensure strict monotonicity even when two parameters collapse under rounding.
+            let nudged = std.f64.min(1.0f64, u[i - 1u64] + 1.0e-12f64)
+            u[i] = nudged
+        }
+    }
+    u[m - 1u64] = 1.0f64
+
+    let distinct: Vec<f64> = Vec.with_capacity(m - deg + 1u64)
+    let mults: Vec<u32> = Vec.with_capacity(m - deg + 1u64)
+    distinct.push(0.0f64)
+    mults.push((deg + 1u64).to_u32())
+    for j in 1u64..m - deg {
+        let acc: f64 = 0.0f64
+        for r in j..j + deg {
+            acc += u[r]
+        }
+        let uk = acc / deg.to_f64()
+        let prev = distinct[distinct.len() - 1u64]
+        if !uk.is_finite() || uk <= prev + 1.0e-14f64 || uk >= 1.0f64 - 1.0e-14f64 {
+            return .None
+        }
+        distinct.push(uk)
+        mults.push(1u32)
+    }
+    distinct.push(1.0f64)
+    mults.push((deg + 1u64).to_u32())
+
+    if deg == 1u64 {
+        let out_pts: Vec<Vec4> = Vec.with_capacity(m)
+        for p in pts { out_pts.push(p) }
+        return .Some((1u32, out_pts, distinct, mults))
+    }
+
+    let flat = expand_flat_knots(distinct.view_of(), mults.view_of())?
+    if flat.len() != m + deg + 1u64 { return .None }
+
+    // Try fast O(n) banded collocation solve first; fall back to dense for small systems if needed.
+    let half_bw: u64 = 4u64
+    let stride = 3u64 * half_bw + 1u64
+    let band: Vec<f64> = Vec.filled(m * stride, 0.0f64)
+    let fits_band: bool = true
+    for k in 0..m {
+        let (first_col, bvals) = bspline_basis_at_flat(flat.view_of(), m, deg, u[k])
+        for j in 0..bvals.len() {
+            let col = first_col + j
+            if col + half_bw < k || col > k + half_bw {
+                fits_band = false
+                break
+            }
+            band[k * stride + (col + half_bw - k)] = bvals[j]
+        }
+        if !fits_band { break }
+    }
+
+    let rhs: Vec<Vec4> = Vec.with_capacity(m)
+    for p in pts { rhs.push(p) }
+
+    if fits_band {
+        if solve_banded_vec4(m, mut band, half_bw, mut rhs) is .Some(poles) {
+            return .Some((deg.to_u32(), poles, distinct, mults))
+        }
+    }
+
+    if m > 128u64 { return .None }
+    let dense: Vec<f64> = Vec.filled(m * m, 0.0f64)
+    for k in 0..m {
+        let (first_col, bvals) = bspline_basis_at_flat(flat.view_of(), m, deg, u[k])
+        for j in 0..bvals.len() {
+            dense[k * m + (first_col + j)] = bvals[j]
+        }
+    }
+    let rhs2: Vec<Vec4> = Vec.with_capacity(m)
+    for p in pts { rhs2.push(p) }
+    let poles = solve_dense_vec4(m, mut dense, mut rhs2)?
+    .Some((deg.to_u32(), poles, distinct, mults))
+}
+
+/// Fits a non-rational clamped chord-length cubic B-spline through 3D points (in mm) and prepares
+/// its precomputed coarse sample table for fast spine projection.
+priv fn fit_cached_bcurve_3d(pts: [typeo_core.Vec3]) -> Option<CachedBCurve> {
+    if pts.len() < 2u64 { return .None }
+    let clean: Vec<typeo_core.Vec3> = Vec.with_capacity(pts.len())
+    clean.push(pts[0])
+    for i in 1u64..pts.len() - 1u64 {
+        if pts[i].dist(clean[clean.len() - 1u64]) > 1.0e-7f64 {
+            clean.push(pts[i])
+        }
+    }
+    let last_pt = pts[pts.len() - 1u64]
+    if last_pt.dist(clean[clean.len() - 1u64]) > 1.0e-9f64 || clean.len() == 1u64 {
+        clean.push(last_pt)
+    } else {
+        let li = clean.len() - 1u64
+        clean[li] = last_pt
+    }
+    if clean.len() < 2u64 { return .None }
+
+    let params = chord_length_params(clean.view_of())
+    let pts4: Vec<Vec4> = Vec.with_capacity(clean.len())
+    for p in clean {
+        pts4.push(Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0f64 })
+    }
+    let (deg_u32, poles4, distinct, mults) = fit_bspline_vec4(pts4.view_of(), params.view_of())?
+    let flat = expand_flat_knots(distinct.view_of(), mults.view_of())?
+    let poles: Vec<typeo_core.Vec3> = Vec.with_capacity(poles4.len())
+    for v in poles4 {
+        poles.push(typeo_core.Vec3.new(v.x, v.y, v.z))
+    }
+    let basis = SplineBasis {
+        degree: deg_u32.to_u64(),
+        count: poles.len(),
+        knots: flat,
+        periodic: false,
+    }
+    .Some(cached_bcurve_from_parts(move basis, move poles, []))
+}
+
+// ---------------------------------------------------------------------------
+// Cached Surface & Spine Evaluation / Projection with Cycle & Depth Guards
+// ---------------------------------------------------------------------------
+
+/// Validates constant-radius `BLENDED_EDGE` parameters. When `allow_zero_radius == true`, accepts
+/// `R == 0` cliff-edge helpers (`'E'` blend supports) in addition to positive-radius blends.
+priv fn read_supported_blend_radius_mm(node: view XtNode, allow_zero_radius: bool) -> Option<f64> {
+    if node.node_type != NT_BLENDED_EDGE { return .None }
+    let btype = node.byte_val("blend_type")
+    if btype != 'R' && btype != 'E' { return .None }
+    let .Some(rng) = node.doubles("range") else { return .None }
+    if rng.len() < 2u64 { return .None }
+    if is_null_double(rng[0]) || is_null_double(rng[1]) || !rng[0].is_finite() || !rng[1].is_finite() {
+        return .None
+    }
+    let r0 = rng[0].abs() * M_TO_MM
+    let r1 = rng[1].abs() * M_TO_MM
+    if (r0 - r1).abs() > 1.0e-4f64 * std.f64.max(1.0f64, r0) { return .None }
+    if !allow_zero_radius && r0 <= 1.0e-9f64 { return .None }
+
+    if node.doubles("thumb_weight") is .Some(tw) {
+        if tw.len() >= 2u64 {
+            if !tw[0].is_finite() || !tw[1].is_finite() { return .None }
+            if (tw[0] - 1.0f64).abs() > 1.0e-6f64 || (tw[1] - 1.0f64).abs() > 1.0e-6f64 {
+                return .None
+            }
+        }
+    }
+    .Some(r0)
+}
+
+/// Builds a [[SurfEval]] for an `NT_BLENDED_EDGE` node (including zero-radius `'E'` cliff helpers
+/// and optional enclosing `OFFSET_SURF` distance/sense) with cycle & depth guards.
+priv fn surf_eval_blended_edge(
+    doc: XtDocument,
+    blend_idx: u32,
+    offset_mm: f64,
+    sense_sign: f64,
+    mut cache: BlendCache,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<SurfEval> {
+    if depth >= MAX_BLEND_DEPTH || active.contains(blend_idx) { return .None }
+    let .Some(bnode) = doc.node_view(blend_idx) else { return .None }
+    let radius = read_supported_blend_radius_mm(bnode, true)?
+    active.insert(blend_idx, ())
+    let sp_ok = ensure_spine(doc, mut cache, blend_idx, depth + 1u64, mut active)
+    let _ = active.remove(blend_idx)
+    if !sp_ok { return .None }
+    let spine = cache.spines.get_cloned(blend_idx)?
+    .Some(SurfEval {
+        geom: SurfGeom.BlendedEdge { spine, radius },
+        offset_mm,
+        sense_sign,
+    })
+}
+
+/// Ensures `surf_idx` has a prepared [[SurfEval]] in `cache.surfs` (supporting nested `OFFSET_SURF`
+/// and recursive `BLENDED_EDGE` chains with cycle & depth guards).
+priv fn ensure_surf(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    surf_idx: u32,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> bool {
+    if surf_idx == 0u32 { return false }
+    if cache.surfs.contains(surf_idx) { return true }
+    if cache.failed_surfs.contains(surf_idx) { return false }
+    if depth >= MAX_BLEND_DEPTH || active.contains(surf_idx) { return false }
+
+    let .Some(top_node) = doc.node_view(surf_idx) else { return false }
+    let sense_sign: f64 = if sense_byte(top_node) == '-' { -1.0f64 } else { 1.0f64 }
+    let .Some((base_idx, offset_mm)) = resolve_host_offset_chain(doc, surf_idx) else {
+        if depth == 0u64 && active.is_empty() { cache.failed_surfs.insert(surf_idx, ()) }
+        return false
+    }
+    let .Some(base_node) = doc.node_view(base_idx) else { return false }
+    if base_idx != surf_idx && active.contains(base_idx) { return false }
+
+    let eval_opt: Option<SurfEval> = if base_node.node_type == NT_BLENDED_EDGE {
+        active.insert(surf_idx, ())
+        if base_idx != surf_idx { active.insert(base_idx, ()) }
+        let res = surf_eval_blended_edge_inner(doc, base_idx, offset_mm, sense_sign, mut cache, depth, mut active)
+        let _ = active.remove(surf_idx)
+        if base_idx != surf_idx { let _ = active.remove(base_idx) }
+        res
+    } else {
+        surf_eval_non_blend(doc, base_idx, offset_mm, sense_sign)
+    }
+
+    if eval_opt is .Some(se) {
+        cache.surfs.insert(surf_idx, move se)
+        return true
+    }
+    if depth == 0u64 && active.is_empty() {
+        cache.failed_surfs.insert(surf_idx, ())
+    }
+    false
+}
+
+priv fn surf_eval_blended_edge_inner(
+    doc: XtDocument,
+    blend_idx: u32,
+    offset_mm: f64,
+    sense_sign: f64,
+    mut cache: BlendCache,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<SurfEval> {
+    let .Some(bnode) = doc.node_view(blend_idx) else { return .None }
+    let radius = read_supported_blend_radius_mm(bnode, true)?
+    if !ensure_spine(doc, mut cache, blend_idx, depth + 1u64, mut active) { return .None }
+    let spine = cache.spines.get_cloned(blend_idx)?
+    .Some(SurfEval {
+        geom: SurfGeom.BlendedEdge { spine, radius },
+        offset_mm,
+        sense_sign,
+    })
+}
+
+/// Projects 3D point `q` (in mm) onto cached XT surface `surf_idx`.
+priv fn project_surface_cached(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    surf_idx: u32,
+    q: typeo_core.Vec3,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<SurfProjection> {
+    if !ensure_surf(doc, mut cache, surf_idx, depth, mut active) { return .None }
+    let .Some(se) = cache.surfs.get_view(surf_idx) else { return .None }
+    se.project_point(doc, q)
+}
+
+/// Two-surface Newton intersection projection onto `s0 ∩ s1` down to `1e-8 mm` (returning `(pt, err)`).
+priv fn project_intersection_exact(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    s0_idx: u32,
+    s1_idx: u32,
+    q_init: typeo_core.Vec3,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<(typeo_core.Vec3, f64)> {
+    if !q_init.is_finite() { return .None }
+    if !ensure_surf(doc, mut cache, s0_idx, depth, mut active) { return .None }
+    if !ensure_surf(doc, mut cache, s1_idx, depth, mut active) { return .None }
+    let .Some(s0) = cache.surfs.get_view(s0_idx) else { return .None }
+    let .Some(s1) = cache.surfs.get_view(s1_idx) else { return .None }
+
+    let cur = q_init
+    let err = std.f64.INFINITY
+    for _iter in 0..BLEND_NEWTON_ITERS {
+        let p0 = s0.project_point(doc, cur)?
+        let p1 = s1.project_point(doc, cur)?
+        let n0 = p0.normal
+        let n1 = p1.normal
+        let d0 = p0.signed_distance
+        let d1 = p1.signed_distance
+        err = std.f64.max(d0.abs(), d1.abs())
+        if err < BLEND_NEWTON_TOL_MM { break }
+        let c = n0.dot(n1)
+        let det = 1.0f64 - c * c
+        if det > 1.0e-6f64 {
+            let a = (-d0 + c * d1) / det
+            let b = (-d1 + c * d0) / det
+            let step = n0.scale(a).add(n1.scale(b))
+            let sn = step.norm()
+            if !sn.is_finite() { break }
+            let clamped = if sn > 5.0f64 { step.scale(5.0f64 / sn) } else { step }
+            cur = cur.add(clamped)
+        } else {
+            // Near-tangent damped alternating projection.
+            cur = cur.sub(n0.scale(0.5f64 * d0).add(n1.scale(0.5f64 * d1)))
+        }
+    }
+    if !cur.is_finite() || !err.is_finite() { return .None }
+    .Some((cur, err))
+}
+
+priv fn subdivide_spine_segment(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    s0_idx: u32,
+    s1_idx: u32,
+    a: typeo_core.Vec3,
+    b: typeo_core.Vec3,
+    chord_tol: f64,
+    lvl: u64,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+    mut out: Vec<typeo_core.Vec3>,
+) {
+    let seg_len = a.dist(b)
+    if lvl >= BLEND_MAX_SUBDIV_DEPTH || seg_len < 1.0e-4f64 || out.len() >= BLEND_SPINE_MAX_POINTS {
+        out.push(b)
+        return
+    }
+    let mid_lin = a.add(b).scale(0.5f64)
+    let .Some((mid_proj, _)) = project_intersection_exact(doc, mut cache, s0_idx, s1_idx, mid_lin, depth, mut active) else {
+        out.push(b)
+        return
+    }
+    let dev = mid_proj.dist(mid_lin)
+    // Branch-jump guard.
+    if dev > seg_len * 0.75f64 {
+        out.push(b)
+        return
+    }
+    if dev <= chord_tol && (seg_len <= 2.0f64 || dev <= 1.0e-6f64) {
+        out.push(b)
+        return
+    }
+    subdivide_spine_segment(doc, mut cache, s0_idx, s1_idx, a, mid_proj, chord_tol, lvl + 1u64, depth, mut active, mut out)
+    subdivide_spine_segment(doc, mut cache, s0_idx, s1_idx, mid_proj, b, chord_tol, lvl + 1u64, depth, mut active, mut out)
+}
+
+/// Ensures `blend_idx`'s spine (`LINE`, `CIRCLE`, `ELLIPSE`, `B_CURVE`, or `INTERSECTION`) is
+/// built and cached in `cache.spines`.
+priv fn ensure_spine(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> bool {
+    if cache.spines.contains(blend_idx) { return true }
+    if depth >= MAX_BLEND_DEPTH { return false }
+    let .Some(bl) = doc.node_view(blend_idx) else { return false }
+    if bl.node_type != NT_BLENDED_EDGE { return false }
+
+    // Unwrap any TRIMMED_CURVE wrapping the spine.
+    let sp_idx = bl.ptr("spine")
+    for _step in 0..MAX_RECURSION_DEPTH {
+        let .Some(cur) = doc.node_view(sp_idx) else { return false }
+        if cur.node_type != NT_TRIMMED_CURVE { break }
+        let next = cur.ptr("basis_curve")
+        if next == 0u32 || next == sp_idx { return false }
+        sp_idx = next
+    }
+    let .Some(sp_node) = doc.node_view(sp_idx) else { return false }
+
+    if sp_node.node_type == NT_LINE {
+        let .Some(p0_m) = sp_node.vec3("pvec") else { return false }
+        let .Some(dir_raw) = sp_node.vec3("direction") else { return false }
+        let .Some(dir) = dir_raw.normalize() else { return false }
+        cache.spines.insert(blend_idx, CachedSpine {
+            geom: CachedSpineGeom.Line { origin: p0_m.scale(M_TO_MM), direction: dir },
+            periodic: false,
+        })
+        return true
+    }
+    if sp_node.node_type == NT_CIRCLE {
+        let .Some(c_m) = sp_node.vec3("centre") else { return false }
+        let .Some(n_raw) = sp_node.vec3("normal") else { return false }
+        let .Some(x_raw) = sp_node.vec3("x_axis") else { return false }
+        let .Some(r_m) = sp_node.double("radius") else { return false }
+        let r_mm = r_m * M_TO_MM
+        if !r_mm.is_finite() || r_mm <= 0.0f64 { return false }
+        let frame = build_frame_mm(c_m, n_raw, x_raw)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        cache.spines.insert(blend_idx, CachedSpine {
+            geom: CachedSpineGeom.Circle { frame, y_axis, radius: r_mm },
+            periodic: true,
+        })
+        return true
+    }
+    if sp_node.node_type == NT_ELLIPSE {
+        let .Some(c_m) = sp_node.vec3("centre") else { return false }
+        let .Some(n_raw) = sp_node.vec3("normal") else { return false }
+        let .Some(x_raw) = sp_node.vec3("x_axis") else { return false }
+        let .Some(a_m) = sp_node.double("major_radius") else { return false }
+        let .Some(b_m) = sp_node.double("minor_radius") else { return false }
+        let a_mm = a_m * M_TO_MM
+        let b_mm = b_m * M_TO_MM
+        if !a_mm.is_finite() || !b_mm.is_finite() || a_mm <= 0.0f64 || b_mm <= 0.0f64 { return false }
+        let frame = build_frame_mm(c_m, n_raw, x_raw)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        cache.spines.insert(blend_idx, CachedSpine {
+            geom: CachedSpineGeom.Ellipse { frame, y_axis, major_radius: a_mm, minor_radius: b_mm },
+            periodic: true,
+        })
+        return true
+    }
+    if sp_node.node_type == NT_B_CURVE {
+        let .Some(bc) = cached_bcurve_from_xt(doc, sp_idx) else { return false }
+        let periodic = bc.basis.periodic
+        cache.spines.insert(blend_idx, CachedSpine {
+            geom: CachedSpineGeom.BSpline { curve: move bc, s0_idx: 0u32, s1_idx: 0u32 },
+            periodic,
+        })
+        return true
+    }
+    if sp_node.node_type != NT_INTERSECTION { return false }
+
+    let s0_idx = sp_node.ptr_at("surface", 0u64)
+    let s1_idx = sp_node.ptr_at("surface", 1u64)
+    if s0_idx == 0u32 || s1_idx == 0u32 { return false }
+    if !ensure_surf(doc, mut cache, s0_idx, depth, mut active) { return false }
+    if !ensure_surf(doc, mut cache, s1_idx, depth, mut active) { return false }
+
+    // Extract raw seed via Law 6 (start.hvec[0] + chart.hvec + end.hvec[0] ONLY — no U-turns!).
+    let .Some((raw_seed, _)) = read_intersection_seed_mm(doc, sp_idx) else { return false }
+    let seed = raw_seed
+
+    // Transversality-gated end extension (never extend past a tangency pinch cusp!).
+    let is_closed_seed = seed.len() >= 3u64 && seed[0].dist(seed[seed.len() - 1u64]) < 1.0e-3f64
+    if seed.len() >= 2u64 && !is_closed_seed {
+        let r_mm = match bl.doubles("range") {
+            .Some(rng) if !rng.is_empty() && rng[0].is_finite() => rng[0].abs() * M_TO_MM,
+            _ => 0.0f64,
+        }
+        let ext_dist = std.f64.clamp(0.2f64 * r_mm, 0.05f64, 0.2f64)
+
+        // Start extension check.
+        if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, seed[0], depth, mut active) is .Some((p_start, err_s)) {
+            if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, seed[1], depth, mut active) is .Some((p_next, _)) {
+                let p0s = project_surface_cached(doc, mut cache, s0_idx, p_start, depth, mut active)
+                let p1s = project_surface_cached(doc, mut cache, s1_idx, p_start, depth, mut active)
+                if p0s is .Some(q0s) && p1s is .Some(q1s) {
+                    let cs = q0s.normal.dot(q1s.normal)
+                    if err_s < 1.0e-5f64 && (1.0f64 - cs * cs) > 0.05f64 {
+                        if p_start.sub(p_next).normalize() is .Some(t_start) {
+                            let cand_pre = p_start.add(t_start.scale(ext_dist))
+                            if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, cand_pre, depth, mut active) is .Some((p_pre, err_pre)) {
+                                let d_pre = p_pre.dist(p_start)
+                                if err_pre < 1.0e-5f64 && d_pre > 0.5f64 * ext_dist && d_pre < 1.5f64 * ext_dist {
+                                    if p_pre.sub(p_start).normalize() is .Some(u_pre) {
+                                        if u_pre.dot(t_start) > 0.9f64 {
+                                            let with_pre: Vec<typeo_core.Vec3> = Vec.with_capacity(seed.len() + 1u64)
+                                            with_pre.push(p_pre)
+                                            for pt in seed { with_pre.push(pt) }
+                                            seed = move with_pre
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // End extension check.
+        let last_i = seed.len() - 1u64
+        if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, seed[last_i], depth, mut active) is .Some((p_end, err_e)) {
+            if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, seed[last_i - 1u64], depth, mut active) is .Some((p_prev, _)) {
+                let p0e = project_surface_cached(doc, mut cache, s0_idx, p_end, depth, mut active)
+                let p1e = project_surface_cached(doc, mut cache, s1_idx, p_end, depth, mut active)
+                if p0e is .Some(q0e) && p1e is .Some(q1e) {
+                    let ce = q0e.normal.dot(q1e.normal)
+                    if err_e < 1.0e-5f64 && (1.0f64 - ce * ce) > 0.05f64 {
+                        if p_end.sub(p_prev).normalize() is .Some(t_end) {
+                            let cand_post = p_end.add(t_end.scale(ext_dist))
+                            if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, cand_post, depth, mut active) is .Some((p_post, err_post)) {
+                                let d_post = p_post.dist(p_end)
+                                if err_post < 1.0e-5f64 && d_post > 0.5f64 * ext_dist && d_post < 1.5f64 * ext_dist {
+                                    if p_post.sub(p_end).normalize() is .Some(u_post) {
+                                        if u_post.dot(t_end) > 0.9f64 {
+                                            seed.push(p_post)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Project all seed points onto s0 ∩ s1 and adaptively subdivide to 5e-5 mm.
+    let refined: Vec<typeo_core.Vec3> = Vec.with_capacity(seed.len())
+    for pt in seed {
+        let q = match project_intersection_exact(doc, mut cache, s0_idx, s1_idx, pt, depth, mut active) {
+            .Some((p_exact, _)) => p_exact,
+            .None => pt,
+        }
+        refined.push(q)
+    }
+    let dense: Vec<typeo_core.Vec3> = Vec.with_capacity(refined.len() * 2u64)
+    dense.push(refined[0])
+    for i in 0..refined.len() - 1u64 {
+        subdivide_spine_segment(
+            doc, mut cache, s0_idx, s1_idx, refined[i], refined[i + 1u64],
+            BLEND_SPINE_CHORD_TOL_MM, 0u64, depth, mut active, mut dense,
+        )
+    }
+    let .Some(bc) = fit_cached_bcurve_3d(dense.view_of()) else { return false }
+    cache.spines.insert(blend_idx, CachedSpine {
+        geom: CachedSpineGeom.BSpline { curve: move bc, s0_idx, s1_idx },
+        periodic: false,
+    })
+    true
+}
+
+/// Evaluates `(C(t), dC/dt)` on `blend_idx`'s spine; when `refine_exact == true`, re-projects
+/// `NT_INTERSECTION` spines onto `s0 ∩ s1` to `< 1e-8 mm`.
+priv fn eval_spine_cached(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    t: f64,
+    refine_exact: bool,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    if !ensure_spine(doc, mut cache, blend_idx, depth, mut active) { return .None }
+    let (p_fast, dp_fast, s0_idx, s1_idx): (typeo_core.Vec3, typeo_core.Vec3, u32, u32) = {
+        let .Some(sp) = cache.spines.get_view(blend_idx) else { return .None }
+        let (p, dp) = cached_spine_eval_fast(sp, t)?
+        let (i0, i1) = match sp.geom {
+            .BSpline { s0_idx, s1_idx, .. } => (s0_idx, s1_idx),
+            _ => (0u32, 0u32),
+        }
+        (p, dp, i0, i1)
+    }
+    if refine_exact && s0_idx != 0u32 && s1_idx != 0u32 {
+        if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, p_fast, depth, mut active) is .Some((p_ex, _)) {
+            return .Some((p_ex, dp_fast))
+        }
+    }
+    .Some((p_fast, dp_fast))
+}
+
+/// Projects 3D point `q` onto `blend_idx`'s spine, returning `(t*, C(t*), dC/dt)`.
+priv fn project_onto_spine_cached(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    q: typeo_core.Vec3,
+    refine_exact: bool,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<(f64, typeo_core.Vec3, typeo_core.Vec3)> {
+    if !ensure_spine(doc, mut cache, blend_idx, depth, mut active) { return .None }
+    let (t_star, p_fast, dp_fast, s0_idx, s1_idx): (f64, typeo_core.Vec3, typeo_core.Vec3, u32, u32) = {
+        let .Some(sp) = cache.spines.get_view(blend_idx) else { return .None }
+        let (t, p, dp) = cached_spine_project_fast(sp, q)?
+        let (i0, i1) = match sp.geom {
+            .BSpline { s0_idx, s1_idx, .. } => (s0_idx, s1_idx),
+            _ => (0u32, 0u32),
+        }
+        (t, p, dp, i0, i1)
+    }
+    if refine_exact && s0_idx != 0u32 && s1_idx != 0u32 {
+        if project_intersection_exact(doc, mut cache, s0_idx, s1_idx, p_fast, depth, mut active) is .Some((p_ex, _)) {
+            return .Some((t_star, p_ex, dp_fast))
+        }
+    }
+    .Some((t_star, p_fast, dp_fast))
+}
+
+// ---------------------------------------------------------------------------
+// BLENDED_EDGE Rational (u_deg<=3, v_deg=2) NURBS Surface Fitting
+// ---------------------------------------------------------------------------
+
+priv fn eval_blend_section(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    s0_idx: u32,
+    s1_idx: u32,
+    r_mm: f64,
+    t: f64,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<(typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3, f64)> {
+    let (c, dc) = eval_spine_cached(doc, mut cache, blend_idx, t, true, 0u64, mut active)?
+    let q0 = project_surface_cached(doc, mut cache, s0_idx, c, 0u64, mut active)?
+    let q1 = project_surface_cached(doc, mut cache, s1_idx, c, 0u64, mut active)?
+    let e0 = (c.dist(q0.point) - r_mm).abs()
+    let e1 = (c.dist(q1.point) - r_mm).abs()
+    let r_err = std.f64.max(e0, e1)
+    if !c.is_finite() || !dc.is_finite() || !q0.point.is_finite() || !q1.point.is_finite() {
+        return .None
+    }
+    .Some((c, dc, q0.point, q1.point, r_err))
+}
+
+/// Evaluates the exact point on the circular arc from `p0` to `p1` around `c` of radius `r_mm`
+/// at uniform angular fraction `v in [0, 1]`.
+priv fn arc_point_exact(
+    c: typeo_core.Vec3,
+    r_mm: f64,
+    p0: typeo_core.Vec3,
+    p1: typeo_core.Vec3,
+    dc: typeo_core.Vec3,
+    v: f64,
+) -> typeo_core.Vec3 {
+    let u0 = p0.sub(c).normalize() ?? typeo_core.VEC3_X
+    let u1 = p1.sub(c).normalize() ?? u0
+    let cos_th = std.f64.clamp(u0.dot(u1), -1.0f64, 1.0f64)
+    let th = std.f64.acos(cos_th)
+    if th < 1.0e-9f64 {
+        return p0.scale(1.0f64 - v).add(p1.scale(v))
+    }
+    let ang = v * th
+    let e2_raw = u1.sub(u0.scale(cos_th))
+    let e2 = match e2_raw.normalize() {
+        .Some(u) => u,
+        .None => dc.cross(u0).normalize() ?? typeo_core.VEC3_Y,
+    }
+    let (sa, ca) = ang.sin_cos()
+    c.add(u0.scale(ca).add(e2.scale(sa)).scale(r_mm))
+}
+
+/// Evaluates the exact point on the circular arc at rational quadratic Bezier parameter `v in [0, 1]`,
+/// matching the NURBS `v`-parameterization so adaptive `u`-refinement measures pure geometric error.
+priv fn arc_point_rational(
+    c: typeo_core.Vec3,
+    r_mm: f64,
+    p0: typeo_core.Vec3,
+    p1: typeo_core.Vec3,
+    dc: typeo_core.Vec3,
+    v: f64,
+    split_v: bool,
+) -> typeo_core.Vec3 {
+    let u0 = p0.sub(c).normalize() ?? typeo_core.VEC3_X
+    let u1 = p1.sub(c).normalize() ?? u0
+    let cos_th = std.f64.clamp(u0.dot(u1), -1.0f64, 1.0f64)
+    let th = std.f64.acos(cos_th)
+    if th < 1.0e-9f64 {
+        return p0.scale(1.0f64 - v).add(p1.scale(v))
+    }
+    if !split_v {
+        let w1 = (0.5f64 * th).cos()
+        let mid_dir = u0.add(u1).normalize() ?? u0
+        let q1 = c.add(mid_dir.scale(r_mm / std.f64.max(w1, 1.0e-6f64)))
+        let om = 1.0f64 - v
+        let b0 = om * om
+        let b1 = 2.0f64 * v * om * w1
+        let b2 = v * v
+        let w = b0 + b1 + b2
+        return p0.scale(b0).add(q1.scale(b1)).add(p1.scale(b2)).scale(1.0f64 / w)
+    }
+    let pm = arc_point_exact(c, r_mm, p0, p1, dc, 0.5f64)
+    let um = pm.sub(c).normalize() ?? u0
+    let w_half = (0.25f64 * th).cos()
+    let (lv, pa, pb, pc): (f64, typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3) = if v <= 0.5f64 {
+        let q01 = c.add((u0.add(um).normalize() ?? u0).scale(r_mm / std.f64.max(w_half, 1.0e-6f64)))
+        (2.0f64 * v, p0, q01, pm)
+    } else {
+        let q12 = c.add((um.add(u1).normalize() ?? um).scale(r_mm / std.f64.max(w_half, 1.0e-6f64)))
+        (2.0f64 * (v - 0.5f64), pm, q12, p1)
+    }
+    let om = 1.0f64 - lv
+    let b0 = om * om
+    let b1 = 2.0f64 * lv * om * w_half
+    let b2 = lv * lv
+    let w = b0 + b1 + b2
+    pa.scale(b0).add(pb.scale(b1)).add(pc.scale(b2)).scale(1.0f64 / w)
+}
+
+/// Evaluates a rational B-spline surface directly from borrowed basis + pole/weight slices.
+priv fn eval_rational_surface_point(
+    u_basis: SplineBasis,
+    v_basis: SplineBasis,
+    poles: [typeo_core.Vec3],
+    weights: [f64],
+    u: f64,
+    v: f64,
+) -> typeo_core.Vec3 {
+    let bu = spline_basis_at(u_basis, u)
+    let bv = spline_basis_at(v_basis, v)
+    let sum = typeo_core.VEC3_ZERO
+    let total: f64 = 0.0f64
+    for i in 0..bu.values.len() {
+        for j in 0..bv.values.len() {
+            let k = (bu.first + i) * v_basis.count + bv.first + j
+            let w = if k < weights.len() { weights[k] } else { 1.0f64 }
+            let b = bu.values[i] * bv.values[j] * w
+            sum = sum.add(poles[k].scale(b))
+            total += b
+        }
+    }
+    if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+}
+
+priv struct BuiltBlendNurbs {
+    priv u_degree: u32
+    priv v_degree: u32
+    priv u_count: u32
+    priv v_count: u32
+    priv poles: Vec<typeo_core.Vec3>
+    priv weights: Vec<f64>
+    priv u_knots: Vec<f64>
+    priv v_knots: Vec<f64>
+    priv u_mults: Vec<u32>
+    priv v_mults: Vec<u32>
+    priv u_params: Vec<f64>
+    priv u_pts: Vec<typeo_core.Vec3>
+    priv max_radius_err: f64
+}
+
+priv fn build_blend_nurbs_from_params(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    s0_idx: u32,
+    s1_idx: u32,
+    r_mm: f64,
+    ts: [f64],
+    swap_v: bool,
+    split_v: bool,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<BuiltBlendNurbs> {
+    let m = ts.len()
+    if m < 2u64 { return .None }
+    let nv: u64 = if split_v { 5u64 } else { 3u64 }
+
+    let col0: Vec<Vec4> = Vec.with_capacity(m)
+    let col1: Vec<Vec4> = Vec.with_capacity(m)
+    let col2: Vec<Vec4> = Vec.with_capacity(m)
+    let col3: Vec<Vec4> = if split_v { Vec.with_capacity(m) } else { [] }
+    let col4: Vec<Vec4> = if split_v { Vec.with_capacity(m) } else { [] }
+    let u_pts: Vec<typeo_core.Vec3> = Vec.with_capacity(m)
+    let max_radius_err: f64 = 0.0f64
+
+    for t in ts {
+        let (c, dc, raw_p0, raw_p1, r_err) = eval_blend_section(
+            doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, t, mut active,
+        )?
+        if r_err > max_radius_err { max_radius_err = r_err }
+        let (p0, p1) = if swap_v { (raw_p1, raw_p0) } else { (raw_p0, raw_p1) }
+        u_pts.push(c.add(p0.add(p1).scale(0.5f64)).scale(0.5f64))
+
+        let u0 = p0.sub(c).normalize() ?? typeo_core.VEC3_X
+        let u1 = p1.sub(c).normalize() ?? u0
+        let cos_th = std.f64.clamp(u0.dot(u1), -1.0f64, 1.0f64)
+        let th = std.f64.acos(cos_th)
+
+        if !split_v {
+            let w1 = (0.5f64 * th).cos()
+            let mid_dir = u0.add(u1).normalize() ?? u0
+            let q1 = c.add(mid_dir.scale(r_mm / std.f64.max(w1, 1.0e-6f64)))
+            col0.push(vec4_from_pw(p0, 1.0f64))
+            col1.push(vec4_from_pw(q1, w1))
+            col2.push(vec4_from_pw(p1, 1.0f64))
+        } else {
+            let pm = arc_point_exact(c, r_mm, p0, p1, dc, 0.5f64)
+            let um = pm.sub(c).normalize() ?? u0
+            let w_half = (0.25f64 * th).cos()
+            let q01 = c.add((u0.add(um).normalize() ?? u0).scale(r_mm / std.f64.max(w_half, 1.0e-6f64)))
+            let q12 = c.add((um.add(u1).normalize() ?? um).scale(r_mm / std.f64.max(w_half, 1.0e-6f64)))
+            col0.push(vec4_from_pw(p0, 1.0f64))
+            col1.push(vec4_from_pw(q01, w_half))
+            col2.push(vec4_from_pw(pm, 1.0f64))
+            col3.push(vec4_from_pw(q12, w_half))
+            col4.push(vec4_from_pw(p1, 1.0f64))
+        }
+    }
+
+    let u_params = chord_length_params(u_pts.view_of())
+    let (u_deg, hp0, u_knots, u_mults) = fit_bspline_vec4(col0.view_of(), u_params.view_of())?
+    let (_, hp1, _, _) = fit_bspline_vec4(col1.view_of(), u_params.view_of())?
+    let (_, hp2, _, _) = fit_bspline_vec4(col2.view_of(), u_params.view_of())?
+    let hp3: Vec<Vec4> = if split_v {
+        let (_, h, _, _) = fit_bspline_vec4(col3.view_of(), u_params.view_of())?
+        h
+    } else {
+        []
+    }
+    let hp4: Vec<Vec4> = if split_v {
+        let (_, h, _, _) = fit_bspline_vec4(col4.view_of(), u_params.view_of())?
+        h
+    } else {
+        []
+    }
+
+    let nu = hp0.len()
+    let poles: Vec<typeo_core.Vec3> = Vec.with_capacity(nu * nv)
+    let weights: Vec<f64> = Vec.with_capacity(nu * nv)
+    for i in 0..nu {
+        for j in 0..nv {
+            let hv: Vec4 = if j == 0u64 {
+                hp0[i]
+            } else if j == 1u64 {
+                hp1[i]
+            } else if j == 2u64 {
+                hp2[i]
+            } else if j == 3u64 {
+                hp3[i]
+            } else {
+                hp4[i]
+            }
+            if !vec4_is_finite(hv) || hv.w <= 1.0e-9f64 { return .None }
+            let pt = typeo_core.Vec3.new(hv.x / hv.w, hv.y / hv.w, hv.z / hv.w)
+            if !pt.is_finite() { return .None }
+            poles.push(pt)
+            weights.push(hv.w)
+        }
+    }
+
+    let v_knots: Vec<f64> = if split_v { [0.0f64, 0.5f64, 1.0f64] } else { [0.0f64, 1.0f64] }
+    let v_mults: Vec<u32> = if split_v { [3u32, 2u32, 3u32] } else { [3u32, 3u32] }
+
+    .Some(BuiltBlendNurbs {
+        u_degree: u_deg,
+        v_degree: 2u32,
+        u_count: nu.to_u32(),
+        v_count: nv.to_u32(),
+        poles,
+        weights,
+        u_knots,
+        v_knots,
+        u_mults,
+        v_mults,
+        u_params,
+        u_pts,
+        max_radius_err,
+    })
+}
+
+priv fn vertex_point_mm(doc: XtDocument, vtx_idx: u32) -> Option<typeo_core.Vec3> {
+    if vtx_idx == 0u32 { return .None }
+    let vnode = doc.node_view(vtx_idx)?
+    let pnode = doc.node_view(vnode.ptr("point"))?
+    let p = pnode.vec3("pvec")?.scale(M_TO_MM)
+    if p.is_finite() { .Some(p) } else { .None }
+}
+
+/// Resolves an edge's canonical `(start_vtx_idx, end_vtx_idx)` from its representative halfedge.
+priv fn edge_vertex_indices(doc: XtDocument, edge_idx: u32, fallback_fin_idx: u32) -> (u32, u32) {
+    let .Some(enode) = doc.node_view(edge_idx) else { return (0u32, 0u32) }
+    let rep_idx = if enode.ptr("halfedge") != 0u32 { enode.ptr("halfedge") } else { fallback_fin_idx }
+    let .Some(rep) = doc.node_view(rep_idx) else { return (0u32, 0u32) }
+    let head = rep.ptr("vertex")
+    let tail: u32 = {
+        let back = rep.ptr("backward")
+        if back != 0u32 {
+            if doc.node_view(back) is .Some(bf) {
+                let bv = bf.ptr("vertex")
+                if bv != 0u32 { bv } else { head }
+            } else {
+                head
+            }
+        } else {
+            let oth = rep.ptr("other")
+            if oth != 0u32 {
+                if doc.node_view(oth) is .Some(ofin) {
+                    let ov = ofin.ptr("vertex")
+                    if ov != 0u32 { ov } else { head }
+                } else {
+                    head
+                }
+            } else {
+                head
+            }
+        }
+    }
+    if sense_byte(rep) == '-' { (head, tail) } else { (tail, head) }
+}
+
+/// Unwraps `NT_TRIMMED_CURVE` chains returning `(base_curve_idx, combined_sense)`.
+priv fn unwrap_curve_sense(doc: XtDocument, curve_idx: u32) -> Option<(u32, u8)> {
+    let cur = curve_idx
+    let combined: u8 = '+'
+    for _step in 0..MAX_RECURSION_DEPTH {
+        let .Some(node) = doc.node_view(cur) else { return .None }
+        if sense_byte(node) == '-' {
+            combined = if combined == '+' { '-' } else { '+' }
+        }
+        if node.node_type != NT_TRIMMED_CURVE {
+            return .Some((cur, combined))
+        }
+        let next = node.ptr("basis_curve")
+        if next == 0u32 || next == cur { return .None }
+        cur = next
+    }
+    .None
+}
+
+/// Collects all bounding loop vertices and interior curve sample points across all faces sharing
+/// a `BLENDED_EDGE` surface so the fitted NURBS spans 100% of every owning face (including open
+/// >180° circular arcs and closed 360° ring blends).
+priv fn collect_blend_face_samples(doc: XtDocument, face_indices: [u32]) -> Vec<typeo_core.Vec3> {
+    let pts: Vec<typeo_core.Vec3> = []
+    for fidx in face_indices {
+        let .Some(fnode) = doc.node_view(fidx) else { continue }
+        let lseen = make_visited_set()
+        let lidx = fnode.ptr("loop")
+        let lsteps: u64 = 0u64
+        while lidx != 0u32 && lsteps < MAX_CHAIN_STEPS {
+            if lseen.contains(lidx) { break }
+            lseen.insert(lidx, ())
+            lsteps += 1u64
+            let .Some(lnode) = doc.node_view(lidx) else { break }
+            let start_he = lnode.ptr("halfedge")
+            let he = start_he
+            let hseen = make_visited_set()
+            let hsteps: u64 = 0u64
+            while he != 0u32 && hsteps < MAX_CHAIN_STEPS {
+                if hseen.contains(he) { break }
+                hseen.insert(he, ())
+                hsteps += 1u64
+                let .Some(hnode) = doc.node_view(he) else { break }
+                let vh = hnode.ptr("vertex")
+                if vertex_point_mm(doc, vh) is .Some(vp) {
+                    pts.push(vp)
+                }
+                let eidx = hnode.ptr("edge")
+                if doc.node_view(eidx) is .Some(enode) {
+                    let (sv_idx, ev_idx) = edge_vertex_indices(doc, eidx, he)
+                    let cidx = enode.ptr("curve")
+                    if cidx != 0u32 {
+                        if unwrap_curve_sense(doc, cidx) is .Some((base_cidx, csense)) {
+                            if doc.node_view(base_cidx) is .Some(cn) {
+                                if cn.node_type == NT_INTERSECTION {
+                                    if read_intersection_seed_mm(doc, base_cidx) is .Some((raw, chord_err)) {
+                                        if vertex_point_mm(doc, sv_idx) is .Some(p_sv) {
+                                            if vertex_point_mm(doc, ev_idx) is .Some(p_ev) {
+                                                let (p_from, p_to) = if csense == '-' { (p_ev, p_sv) } else { (p_sv, p_ev) }
+                                                let trimmed = trim_intersection_seed(raw.view_of(), chord_err, p_from, p_to)
+                                                for tp in trimmed { pts.push(tp) }
+                                            }
+                                        } else {
+                                            for rp in raw { pts.push(rp) }
+                                        }
+                                    }
+                                } else if cn.node_type == NT_CIRCLE || cn.node_type == NT_ELLIPSE {
+                                    if cn.vec3("centre") is .Some(c_m) {
+                                        if cn.vec3("normal") is .Some(n_r) {
+                                            if cn.vec3("x_axis") is .Some(x_r) {
+                                                let frame = build_frame_mm(c_m, n_r, x_r)
+                                                let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+                                                let (ra, rb): (f64, f64) = if cn.node_type == NT_CIRCLE {
+                                                    let r = (cn.double("radius") ?? 0.0f64) * M_TO_MM
+                                                    (r, r)
+                                                } else {
+                                                    (
+                                                        (cn.double("major_radius") ?? 0.0f64) * M_TO_MM,
+                                                        (cn.double("minor_radius") ?? 0.0f64) * M_TO_MM,
+                                                    )
+                                                }
+                                                if ra > 1.0e-9f64 && rb > 1.0e-9f64 {
+                                                    let is_ring = sv_idx == 0u32 || ev_idx == 0u32 || sv_idx == ev_idx
+                                                    if is_ring {
+                                                        // Full 360-deg ring edge: dense samples ensure max_gap < 0.05 rad.
+                                                        let n_ring: u64 = 160u64
+                                                        for k in 0..n_ring {
+                                                            let a = std.f64.TAU * k.to_f64() / n_ring.to_f64()
+                                                            let (sa, ca) = a.sin_cos()
+                                                            pts.push(frame.origin.add(frame.ref_direction.scale(ra * ca)).add(y_axis.scale(rb * sa)))
+                                                        }
+                                                    } else if vertex_point_mm(doc, sv_idx) is .Some(p_sv) {
+                                                        if vertex_point_mm(doc, ev_idx) is .Some(p_ev) {
+                                                            let d0 = p_sv.sub(frame.origin)
+                                                            let d1 = p_ev.sub(frame.origin)
+                                                            let a0 = wrap_angle_tau(std.f64.atan2(d0.dot(y_axis) / rb, d0.dot(frame.ref_direction) / ra))
+                                                            let a1 = wrap_angle_tau(std.f64.atan2(d1.dot(y_axis) / rb, d1.dot(frame.ref_direction) / ra))
+                                                            let sweep = if csense == '+' { wrap_angle_tau(a1 - a0) } else { wrap_angle_tau(a0 - a1) }
+                                                            let sgn = if csense == '+' { 1.0f64 } else { -1.0f64 }
+                                                            if sweep > 1.0e-6f64 {
+                                                                let n_arc = std.num.clamp<u64>((sweep * 10.0f64).to_u64() + 1u64, 4u64, 64u64)
+                                                                for k in 1u64..n_arc {
+                                                                    let a = a0 + sgn * sweep * k.to_f64() / n_arc.to_f64()
+                                                                    let (sa, ca) = a.sin_cos()
+                                                                    pts.push(frame.origin.add(frame.ref_direction.scale(ra * ca)).add(y_axis.scale(rb * sa)))
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if cn.node_type == NT_B_CURVE {
+                                    if cached_bcurve_from_xt(doc, base_cidx) is .Some(bc) {
+                                        if sv_idx == 0u32 || ev_idx == 0u32 || sv_idx == ev_idx {
+                                            for i in 0..bc.samples.len() {
+                                                pts.push(bc.samples[i].1)
+                                            }
+                                        } else if vertex_point_mm(doc, sv_idx) is .Some(p_sv) {
+                                            if vertex_point_mm(doc, ev_idx) is .Some(p_ev) {
+                                                if cached_bcurve_project_point(bc, p_sv, .None, false, .None) is .Some((ts0, _, _)) {
+                                                    if cached_bcurve_project_point(bc, p_ev, .None, false, .None) is .Some((ts1, _, _)) {
+                                                        for k in 1u64..8u64 {
+                                                            let tk = ts0 + (ts1 - ts0) * k.to_f64() / 8.0f64
+                                                            pts.push(cached_bcurve_eval_point(bc.basis, bc.poles.view_of(), bc.weights.view_of(), tk))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let fin_c = hnode.ptr("curve")
+                        if fin_c != 0u32 {
+                            if sample_fin_curve_mm(doc, fin_c) is .Some(fpts) {
+                                for fp in fpts { pts.push(fp) }
+                            }
+                        }
+                    }
+                }
+                he = hnode.ptr("forward")
+                if he == start_he { break }
+            }
+            lidx = lnode.ptr("next")
+        }
+    }
+    pts
+}
+
+priv fn valid_blend_section_at(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    s0_idx: u32,
+    s1_idx: u32,
+    r_mm: f64,
+    t_cand: f64,
+    mut active: std.SecureMap<u32, ()>,
+) -> bool {
+    let .Some((_, _, _, _, r_err)) = eval_blend_section(
+        doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, t_cand, mut active,
+    ) else {
+        return false
+    }
+    r_err < 1.0e-4f64
+}
+
+/// Fits a supported constant-radius `BLENDED_EDGE` (`'R'` rolling-ball or `'E'` cliff-edge,
+/// `|range[0]| == |range[1]| > 0`, `thumb_weight == [1, 1]`) to an exact rational `(u_deg<=3, v_deg=2)`
+/// `typeo_core.Surface.BSplineSurface` oriented with outward natural normal `+(Q - C)/R`.
+///
+/// Returns `.None` for unsupported variants (variable-radius, unequal range magnitudes, non-unit
+/// `thumb_weight`, cyclic/missing supports, or degenerate geometry) so callers fall back cleanly
+/// to `Surface.ProceduralApprox { kind: "ROLLING_BALL_BLEND", fallback: .None }`.
+priv fn fit_blended_edge_surface(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+) -> Option<typeo_core.Surface> {
+    let .Some(bnode) = doc.node_view(blend_idx) else { return .None }
+    let r_mm = read_supported_blend_radius_mm(bnode, false)?
+    let s0_idx = bnode.ptr_at("surface", 0u64)
+    let s1_idx = bnode.ptr_at("surface", 1u64)
+    let spine_ptr = bnode.ptr("spine")
+    if s0_idx == 0u32 || s1_idx == 0u32 || spine_ptr == 0u32 { return .None }
+    if s0_idx == blend_idx || s1_idx == blend_idx { return .None }
+
+    let active = make_visited_set()
+    active.insert(blend_idx, ())
+    let sp_ok = ensure_spine(doc, mut cache, blend_idx, 0u64, mut active)
+    let s0_ok = sp_ok && ensure_surf(doc, mut cache, s0_idx, 0u64, mut active)
+    let s1_ok = s0_ok && ensure_surf(doc, mut cache, s1_idx, 0u64, mut active)
+    let _ = active.remove(blend_idx)
+    if !s1_ok { return .None }
+
+    // Collect bounding loop vertices and curve samples from all faces sharing this blend.
+    let face_list = cache.blend_faces.get_cloned(blend_idx) ?? []
+    let sample_pts = collect_blend_face_samples(doc, face_list.view_of())
+    if sample_pts.is_empty() { return .None }
+
+    let raw_ts: Vec<f64> = Vec.with_capacity(sample_pts.len())
+    for pt in sample_pts {
+        if project_onto_spine_cached(doc, mut cache, blend_idx, pt, false, 0u64, mut active) is .Some((t_s, _, _)) {
+            if t_s.is_finite() { raw_ts.push(t_s) }
+        }
+    }
+    if raw_ts.is_empty() { return .None }
+
+    // Inspect spine periodicity and parameter domain bounds.
+    let (is_periodic, has_dom_bounds, dom_lo, dom_hi): (bool, bool, f64, f64) = {
+        let .Some(sp) = cache.spines.get_view(blend_idx) else { return .None }
+        match sp.geom {
+            .Circle { .. } | .Ellipse { .. } => (true, true, 0.0f64, std.f64.TAU),
+            .BSpline { curve, .. } => (
+                sp.periodic,
+                true,
+                curve.basis.knots[curve.basis.degree],
+                curve.basis.knots[curve.basis.count],
+            ),
+            .Line { .. } => (false, false, 0.0f64, 0.0f64),
+        }
+    }
+
+    let t_min: f64 = 0.0f64
+    let t_max: f64 = 0.0f64
+    let full_ring: bool = false
+    let pad_factors: [f64; 3] = [1.0f64, 0.25f64, 0.05f64]
+
+    if is_periodic && (dom_hi - dom_lo) > 1.0e-12f64 {
+        let period = dom_hi - dom_lo
+        let angs: Vec<f64> = Vec.with_capacity(raw_ts.len())
+        for t in raw_ts {
+            let wrapped = wrap_or_clamp(t, dom_lo, dom_hi, true)
+            angs.push(wrapped)
+        }
+        angs.sort_by { a, b =>
+            if a < b {
+                Ordering.Less
+            } else if a > b {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        let max_gap: f64 = -1.0f64
+        let gap_idx: u64 = 0u64
+        let na = angs.len()
+        for i in 0..na {
+            let nxt = if i + 1u64 == na { angs[0] + period } else { angs[i + 1u64] }
+            let gap = nxt - angs[i]
+            if gap > max_gap {
+                max_gap = gap
+                gap_idx = i
+            }
+        }
+        if max_gap < 0.05f64 * (period / std.f64.TAU) {
+            // Full 360-deg closed periodic ring blend.
+            t_min = dom_lo
+            t_max = dom_hi
+            full_ring = true
+        } else {
+            let t_start = angs[(gap_idx + 1u64) % na]
+            let t_end = if angs[gap_idx] < t_start { angs[gap_idx] + period } else { angs[gap_idx] }
+            let base_pad = std.f64.min(0.05f64 * std.f64.max(t_end - t_start, 0.05f64), 0.15f64 * max_gap)
+            t_min = t_start
+            t_max = t_end
+            for fp in pad_factors {
+                let cand = t_start - base_pad * fp
+                if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) {
+                    t_min = cand
+                    break
+                }
+            }
+            for fp in pad_factors {
+                let cand = t_end + base_pad * fp
+                if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) {
+                    t_max = cand
+                    break
+                }
+            }
+        }
+    } else {
+        let t_lo = raw_ts[0]
+        let t_hi = raw_ts[0]
+        for t in raw_ts {
+            if t < t_lo { t_lo = t }
+            if t > t_hi { t_hi = t }
+        }
+        let span = std.f64.max(t_hi - t_lo, 1.0e-4f64)
+        let base_pad = if has_dom_bounds {
+            std.f64.min(0.02f64 * span, 0.02f64 * (dom_hi - dom_lo))
+        } else {
+            std.f64.min(0.02f64 * span, 0.2f64)
+        }
+        t_min = t_lo
+        t_max = t_hi
+        for fp in pad_factors {
+            let cand_raw = t_lo - base_pad * fp
+            let cand = if has_dom_bounds { std.f64.max(dom_lo, cand_raw) } else { cand_raw }
+            if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) {
+                t_min = cand
+                break
+            }
+        }
+        for fp in pad_factors {
+            let cand_raw = t_hi + base_pad * fp
+            let cand = if has_dom_bounds { std.f64.min(dom_hi, cand_raw) } else { cand_raw }
+            if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) {
+                t_max = cand
+                break
+            }
+        }
+    }
+
+    if !t_min.is_finite() || !t_max.is_finite() || t_max <= t_min + 1.0e-12f64 {
+        return .None
+    }
+
+    // Initial u-samples (9 for full 360-deg rings, 5 otherwise).
+    let n_init: u64 = if full_ring { 9u64 } else { 5u64 }
+    let ts: Vec<f64> = Vec.with_capacity(n_init)
+    for i in 0..n_init {
+        ts.push(t_min + (t_max - t_min) * i.to_f64() / (n_init - 1u64).to_f64())
+    }
+
+    // Determine v-swap so (dS/du x dS/dv) . (Q - C) > 0 (Law 4 outward natural normal),
+    // choosing the interior sample with strongest non-pinched normal signal, and check max arc angle.
+    let best_orient_abs: f64 = -1.0f64
+    let best_orient_val: f64 = 0.0f64
+    let max_th: f64 = 0.0f64
+    for i in 0..ts.len() {
+        let (ci, dci, p0i, p1i, r_err) = eval_blend_section(
+            doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, ts[i], mut active,
+        )?
+        // Reject wildly inconsistent / degenerate blend geometry rather than fitting garbage.
+        if r_err > std.f64.max(0.05f64, 0.05f64 * r_mm) { return .None }
+        let u0 = p0i.sub(ci).normalize() ?? typeo_core.VEC3_X
+        let u1 = p1i.sub(ci).normalize() ?? u0
+        let cos_th = std.f64.clamp(u0.dot(u1), -1.0f64, 1.0f64)
+        let th = std.f64.acos(cos_th)
+        if th > max_th { max_th = th }
+
+        let n_test = dci.cross(p1i.sub(p0i))
+        let orient_val = n_test.dot(u0.add(u1))
+        if orient_val.abs() > best_orient_abs {
+            best_orient_abs = orient_val.abs()
+            best_orient_val = orient_val
+        }
+    }
+    let swap_v = best_orient_val < 0.0f64
+    let split_v = max_th > 2.2f64
+
+    let cur_built = build_blend_nurbs_from_params(
+        doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, ts.view_of(), swap_v, split_v, mut active,
+    )?
+    if cur_built.max_radius_err > std.f64.max(0.05f64, 0.05f64 * r_mm) { return .None }
+
+    // Adaptive u-refinement loop comparing against rational-parameterized circular arc (_arc_point_rational).
+    let v_checks: [f64; 5] = [0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64]
+    for _round in 0..BLEND_MAX_REFINE_ROUNDS {
+        let flat_u = expand_flat_knots(cur_built.u_knots.view_of(), cur_built.u_mults.view_of())?
+        let flat_v = expand_flat_knots(cur_built.v_knots.view_of(), cur_built.v_mults.view_of())?
+        let u_basis = SplineBasis {
+            degree: cur_built.u_degree.to_u64(),
+            count: cur_built.u_count.to_u64(),
+            knots: flat_u,
+            periodic: false,
+        }
+        let v_basis = SplineBasis {
+            degree: cur_built.v_degree.to_u64(),
+            count: cur_built.v_count.to_u64(),
+            knots: flat_v,
+            periodic: false,
+        }
+        let u_p0 = cur_built.u_params[0]
+        let u_p_last = cur_built.u_params[cur_built.u_params.len() - 1u64]
+        let u_span = std.f64.max(u_p_last - u_p0, 1.0e-12f64)
+
+        let new_ts: Vec<f64> = Vec.with_capacity(ts.len() * 2u64)
+        new_ts.push(ts[0])
+        let inserted: bool = false
+
+        for i in 0..ts.len() - 1u64 {
+            let t_mid = 0.5f64 * (ts[i] + ts[i + 1u64])
+            let .Some((cm, dcm, raw_p0m, raw_p1m, _)) = eval_blend_section(
+                doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, t_mid, mut active,
+            ) else {
+                new_ts.push(ts[i + 1u64])
+                continue
+            }
+            let (p0m, p1m) = if swap_v { (raw_p1m, raw_p0m) } else { (raw_p0m, raw_p1m) }
+            let pm_ref = cm.add(p0m.add(p1m).scale(0.5f64)).scale(0.5f64)
+            let da = cur_built.u_pts[i].dist(pm_ref)
+            let db = pm_ref.dist(cur_built.u_pts[i + 1u64])
+            let frac = if (da + db) > 1.0e-12f64 { da / (da + db) } else { 0.5f64 }
+            let u_mid = (cur_built.u_params[i] + frac * (cur_built.u_params[i + 1u64] - cur_built.u_params[i]) - u_p0) / u_span
+
+            let seg_err: f64 = 0.0f64
+            for vf in v_checks {
+                let p_nurbs = eval_rational_surface_point(
+                    u_basis, v_basis, cur_built.poles.view_of(), cur_built.weights.view_of(), u_mid, vf,
+                )
+                let p_exact = arc_point_rational(cm, r_mm, p0m, p1m, dcm, vf, split_v)
+                let d = p_nurbs.dist(p_exact)
+                if d > seg_err { seg_err = d }
+            }
+            if seg_err > BLEND_FIT_TOL_MM && new_ts.len() < BLEND_MAX_SECTIONS {
+                new_ts.push(t_mid)
+                inserted = true
+            }
+            new_ts.push(ts[i + 1u64])
+        }
+
+        if !inserted { break }
+        let .Some(next_built) = build_blend_nurbs_from_params(
+            doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, new_ts.view_of(), swap_v, split_v, mut active,
+        ) else {
+            break
+        }
+        ts = move new_ts
+        cur_built = move next_built
+    }
+
+    // Final invariant sanity check.
+    let nu = cur_built.u_count.to_u64()
+    let nv = cur_built.v_count.to_u64()
+    if nu < cur_built.u_degree.to_u64() + 1u64 || nv < cur_built.v_degree.to_u64() + 1u64 {
+        return .None
+    }
+    if cur_built.poles.len() != nu * nv || cur_built.weights.len() != nu * nv {
+        return .None
+    }
+
+    .Some(typeo_core.Surface.BSplineSurface {
+        u_degree: cur_built.u_degree,
+        v_degree: cur_built.v_degree,
+        u_count: cur_built.u_count,
+        v_count: cur_built.v_count,
+        control_points: cur_built.poles,
+        weights: cur_built.weights,
+        u_knots: cur_built.u_knots,
+        v_knots: cur_built.v_knots,
+        u_mults: cur_built.u_mults,
+        v_mults: cur_built.v_mults,
+        u_closed: full_ring,
+        v_closed: false,
+        rational: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// BLEND_BOUND (type 59) Contact Curve Refinement (Law 5)
+// ---------------------------------------------------------------------------
+
+priv fn eval_blend_bound_contact(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    contact_surf_idx: u32,
+    q: typeo_core.Vec3,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<typeo_core.Vec3> {
+    let (_, c_star, _) = project_onto_spine_cached(doc, mut cache, blend_idx, q, true, 0u64, mut active)?
+    let proj = project_surface_cached(doc, mut cache, contact_surf_idx, c_star, 0u64, mut active)?
+    if proj.point.is_finite() { .Some(proj.point) } else { .None }
+}
+
+priv fn subdivide_blend_bound_segment(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    contact_surf_idx: u32,
+    a: typeo_core.Vec3,
+    b: typeo_core.Vec3,
+    lvl: u64,
+    mut active: std.SecureMap<u32, ()>,
+    mut out: Vec<typeo_core.Vec3>,
+) {
+    let seg_len = a.dist(b)
+    if lvl >= BLEND_MAX_SUBDIV_DEPTH || seg_len < 1.0e-4f64 || out.len() >= BLEND_EDGE_MAX_POINTS {
+        out.push(b)
+        return
+    }
+    let m_lin = a.add(b).scale(0.5f64)
+    let .Some(m_c) = eval_blend_bound_contact(doc, mut cache, blend_idx, contact_surf_idx, m_lin, mut active) else {
+        out.push(b)
+        return
+    }
+    let dev = m_c.dist(m_lin)
+    if dev > seg_len * 0.75f64 {
+        out.push(b)
+        return
+    }
+    if dev <= BLEND_EDGE_CHORD_TOL_MM && (seg_len <= 2.0f64 || dev <= 1.0e-6f64) {
+        if dev > 1.0e-5f64 && lvl == 0u64 && out.len() + 2u64 < BLEND_EDGE_MAX_POINTS {
+            out.push(m_c)
+        }
+        out.push(b)
+        return
+    }
+    subdivide_blend_bound_segment(doc, mut cache, blend_idx, contact_surf_idx, a, m_c, lvl + 1u64, mut active, mut out)
+    subdivide_blend_bound_segment(doc, mut cache, blend_idx, contact_surf_idx, m_c, b, lvl + 1u64, mut active, mut out)
+}
+
+/// If either `s0_idx` or `s1_idx` is an `NT_BLEND_BOUND` (type 59), refines the trimmed contact
+/// curve polyline via Law 5 (`boundary == 0 -> blend.surface[1]`, `boundary == 1 -> blend.surface[0]`;
+/// `project_onto_spine -> project_surface(contact_surf, C*)`), immune to grazing-angle singularity.
+/// Returns `.None` if neither surface is a resolvable `NT_BLEND_BOUND`.
+priv fn try_refine_blend_bound_points(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    s0_idx: u32,
+    s1_idx: u32,
+    trimmed: [typeo_core.Vec3],
+    pin_ends: bool,
+) -> Option<Vec<typeo_core.Vec3>> {
+    if trimmed.len() < 2u64 { return .None }
+    let bb_idx: u32 = {
+        if doc.node_view(s0_idx) is .Some(n0) {
+            if n0.node_type == NT_BLEND_BOUND {
+                s0_idx
+            } else if doc.node_view(s1_idx) is .Some(n1) {
+                if n1.node_type == NT_BLEND_BOUND { s1_idx } else { 0u32 }
+            } else {
+                0u32
+            }
+        } else if doc.node_view(s1_idx) is .Some(n1) {
+            if n1.node_type == NT_BLEND_BOUND { s1_idx } else { 0u32 }
+        } else {
+            0u32
+        }
+    }
+    if bb_idx == 0u32 { return .None }
+    let bb = doc.node_view(bb_idx)?
+    let blend_idx = bb.ptr("blend")
+    let b_val = bb.int("boundary")?
+    if b_val != 0i32 && b_val != 1i32 { return .None }
+    let bnode = doc.node_view(blend_idx)?
+    if bnode.node_type != NT_BLENDED_EDGE { return .None }
+    let contact_slot: u64 = if b_val == 0i32 { 1u64 } else { 0u64 }
+    let contact_surf_idx = bnode.ptr_at("surface", contact_slot)
+    if contact_surf_idx == 0u32 { return .None }
+
+    let active = make_visited_set()
+    if !ensure_spine(doc, mut cache, blend_idx, 0u64, mut active) { return .None }
+    if !ensure_surf(doc, mut cache, contact_surf_idx, 0u64, mut active) { return .None }
+
+    let n = trimmed.len()
+    let refined: Vec<typeo_core.Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        if pin_ends && (i == 0u64 || i == n - 1u64) {
+            refined.push(trimmed[i])
+        } else {
+            let q = eval_blend_bound_contact(doc, mut cache, blend_idx, contact_surf_idx, trimmed[i], mut active) ?? trimmed[i]
+            refined.push(q)
+        }
+    }
+
+    let dense: Vec<typeo_core.Vec3> = Vec.with_capacity(n * 2u64)
+    dense.push(refined[0])
+    for i in 0..n - 1u64 {
+        subdivide_blend_bound_segment(
+            doc, mut cache, blend_idx, contact_surf_idx,
+            refined[i], refined[i + 1u64], 0u64, mut active, mut dense,
+        )
+    }
+    .Some(dense)
+}

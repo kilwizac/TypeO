@@ -1,0 +1,814 @@
+/// Pure-Blood synthetic unit tests for `BLENDED_EDGE` (type 56) & `BLEND_BOUND` (type 59)
+/// rational NURBS fitting, canal-surface projection, and `SWEPT_SURF` G1 tangent extrapolation:
+/// 1. Linear solver, global clamped B-spline interpolation, and rational quadratic circular arc exactness
+/// 2. `SWEPT_SURF` `B_CURVE` G1 linear tangent extrapolation past `[t0, t1]` + `OFFSET_SURF` parity
+/// 3. `'R'` rolling-ball plane-plane blends (convex, concave, and `>126°` split-v) with outward normal check
+/// 4. `'R'` rolling-ball plane-cylinder blends (partial 90°, open 270°, and full 360° closed ring)
+/// 5. `'R'` cylinder-cylinder blend (`INTERSECTION` spine + `LIMIT type == 'T'` 2-hvec hairpin trap)
+/// 6. `'E'` cliff-edge blend with zero-radius `R == 0` cliff helper & `SurfEval` canal-surface projection
+/// 7. Recursive depth-2 blend-on-blend + `OFFSET_SURF` support + cyclic blend termination guard
+/// 8. `BLEND_BOUND` contact curve refinement (`boundary == 0 -> surface[1]`, `boundary == 1 -> surface[0]`)
+/// 9. Unsupported blend rejection (`'V'`, unequal ranges, non-unit `thumb_weight`, unknown type, degenerate)
+namespace typeo_parasolid
+
+priv fn emit_blend_node(
+    mut b: XtBuilder,
+    idx: u32,
+    sense: u8,
+    blend_type: u8,
+    s0: u32,
+    s1: u32,
+    spine: u32,
+    r0_m: f64,
+    r1_m: f64,
+    tw0: f64,
+    tw1: f64,
+) {
+    xt_begin_node(mut b, NT_BLENDED_EDGE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    b.w.push_u8(blend_type)
+    xt_ptr(mut b, s0)
+    xt_ptr(mut b, s1)
+    xt_ptr(mut b, spine)
+    xt_f64(mut b, r0_m)
+    xt_f64(mut b, r1_m)
+    xt_f64(mut b, tw0)
+    xt_f64(mut b, tw1)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+}
+
+priv fn emit_blend_bound_node(mut b: XtBuilder, idx: u32, boundary: u16, blend_idx: u32) {
+    xt_begin_node(mut b, NT_BLEND_BOUND, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), '+')
+    b.w.push_u16_be(boundary)
+    xt_ptr(mut b, blend_idx)
+}
+
+priv fn emit_intersection_node(
+    mut b: XtBuilder,
+    idx: u32,
+    sense: u8,
+    s0: u32,
+    s1: u32,
+    chart: u32,
+    start_lim: u32,
+    end_lim: u32,
+) {
+    xt_begin_node(mut b, NT_INTERSECTION, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_ptr(mut b, s0)
+    xt_ptr(mut b, s1)
+    xt_ptr(mut b, chart)
+    xt_ptr(mut b, start_lim)
+    xt_ptr(mut b, end_lim)
+}
+
+priv fn eval_core_bspline_surf(s: typeo_core.Surface, u: f64, v: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    match s {
+        .BSplineSurface {
+            u_degree, v_degree, u_count, v_count, control_points, weights,
+            u_knots, v_knots, u_mults, v_mults, ..
+        } => {
+            let flat_u = expand_flat_knots(u_knots.view_of(), u_mults.view_of())?
+            let flat_v = expand_flat_knots(v_knots.view_of(), v_mults.view_of())?
+            let ss = SplineSurface {
+                u: SplineBasis { degree: u_degree.to_u64(), count: u_count.to_u64(), knots: flat_u, periodic: false },
+                v: SplineBasis { degree: v_degree.to_u64(), count: v_count.to_u64(), knots: flat_v, periodic: false },
+                poles: control_points.clone(),
+                weights: weights.clone(),
+            }
+            spline_surface_point_and_normal(ss, u, v)
+        },
+        _ => .None,
+    }
+}
+
+priv fn unwrap_curve_to_bspline(model: typeo_core.BRepModel, cid: typeo_core.Curve3DId) -> Option<typeo_core.Curve3D> {
+    let idx = cid.to_u64()
+    for _hop in 0..8u64 {
+        if idx >= model.curves_3d.len() { return .None }
+        match model.curves_3d[idx] {
+            .ProceduralApprox { fallback: .Some(fid), .. } => { idx = fid.to_u64() },
+            .BSplineCurve { .. } => return .Some(model.curves_3d[idx].clone()),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+test "global clamped B-spline interpolation and rational quadratic circular arc exactness" {
+    // 1. Cubic interpolation on a 9-point 3D helix.
+    let pts3: Vec<typeo_core.Vec3> = []
+    let pts4: Vec<Vec4> = []
+    for i in 0..9u64 {
+        let ang = std.f64.PI * i.to_f64() / 4.0f64
+        let (sa, ca) = ang.sin_cos()
+        let p = typeo_core.Vec3.new(10.0f64 * ca, 10.0f64 * sa, 2.0f64 * i.to_f64())
+        pts3.push(p)
+        pts4.push(Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0f64 })
+    }
+    let params = chord_length_params(pts3.view_of())
+    let .Some((deg, poles4, knots, mults)) = fit_bspline_vec4(pts4.view_of(), params.view_of()) else {
+        assert false
+        return
+    }
+    assert deg == 3u32
+    let .Some(flat) = expand_flat_knots(knots.view_of(), mults.view_of()) else { assert false; return }
+    let span = params[params.len() - 1u64] - params[0]
+    for i in 0..pts3.len() {
+        let u = (params[i] - params[0]) / span
+        let ev = eval_bspline_vec4(3u64, flat.view_of(), poles4.view_of(), u)
+        let ep = typeo_core.Vec3.new(ev.x, ev.y, ev.z)
+        assert ep.dist(pts3[i]) < 1.0e-11f64
+    }
+
+    // 2. Degree-1 (m=2) and Degree-2 (m=3) interpolation.
+    let .Some((d1, _, _, _)) = fit_bspline_vec4([pts4[0], pts4[1]], [0.0f64, 1.0f64]) else { assert false; return }
+    assert d1 == 1u32
+    let .Some((d2, p2, k2, m2)) = fit_bspline_vec4([pts4[0], pts4[1], pts4[2]], [0.0f64, 0.5f64, 1.0f64]) else {
+        assert false
+        return
+    }
+    assert d2 == 2u32
+    let .Some(flat2) = expand_flat_knots(k2.view_of(), m2.view_of()) else { assert false; return }
+    let mid2 = eval_bspline_vec4(2u64, flat2.view_of(), p2.view_of(), 0.5f64)
+    assert typeo_core.Vec3.new(mid2.x, mid2.y, mid2.z).dist(pts3[1]) < 1.0e-11f64
+
+    // 3. Rational quadratic circular arc exactness: 90 deg (split_v=false), 150 deg (split_v=true), 0 deg pinch.
+    let c = typeo_core.Vec3.new(1.0f64, 2.0f64, 3.0f64)
+    let r = 4.0f64
+    let dc = typeo_core.VEC3_Z
+    let p0_90 = c.add(typeo_core.Vec3.new(r, 0.0f64, 0.0f64))
+    let p1_90 = c.add(typeo_core.Vec3.new(0.0f64, r, 0.0f64))
+    for k in 0..11u64 {
+        let vf = k.to_f64() / 10.0f64
+        let pr = arc_point_rational(c, r, p0_90, p1_90, dc, vf, false)
+        assert (pr.dist(c) - r).abs() < 1.0e-12f64
+    }
+    let a150 = 150.0f64 * std.f64.PI / 180.0f64
+    let (s150, c150) = a150.sin_cos()
+    let p1_150 = c.add(typeo_core.Vec3.new(r * c150, r * s150, 0.0f64))
+    for k in 0..11u64 {
+        let vf = k.to_f64() / 10.0f64
+        let pr = arc_point_rational(c, r, p0_90, p1_150, dc, vf, true)
+        assert (pr.dist(c) - r).abs() < 1.0e-12f64
+    }
+    let p_pinch = arc_point_rational(c, r, p0_90, p0_90, dc, 0.5f64, false)
+    assert p_pinch.dist(p0_90) < 1.0e-12f64
+}
+
+test "SWEPT_SURF B_CURVE G1 linear tangent extrapolation past knot bounds with OFFSET_SURF" {
+    let b = xt_builder_new()
+    // Quadratic Bezier curve in XY from (0,0,0) -> control (0.010,0,0) -> (0.010,0.010,0) (m).
+    // At t=0: point (0,0,0), tangent along +X (1,0,0).
+    // At t=1: point (10,10,0) mm, tangent along +Y (0,1,0).
+    xt_begin_node(mut b, NT_B_CURVE, .None, 10u32)
+    xt_common_geom(mut b, 10i32, '+')
+    xt_ptr(mut b, 11u32)
+    xt_ptr(mut b, 0u32)
+
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 11u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(3u32)
+    b.w.push_u16_be(3u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    xt_ptr(mut b, 12u32)
+    xt_ptr(mut b, 13u32)
+    xt_ptr(mut b, 14u32)
+
+    emit_bspline_vertices(mut b, 12u32, [
+        0.0f64, 0.0f64, 0.0f64,
+        0.010f64, 0.0f64, 0.0f64,
+        0.010f64, 0.010f64, 0.0f64,
+    ])
+    emit_knot_mult(mut b, 13u32, [3i16, 3i16])
+    emit_knot_set(mut b, 14u32, [0.0f64, 1.0f64])
+
+    // 20: SWEPT_SURF extruded along +Z (natural normal at t=1 is (+Y x +Z) = +X).
+    xt_begin_node(mut b, NT_SWEPT_SURF, .None, 20u32)
+    xt_common_geom(mut b, 20i32, '+')
+    xt_ptr(mut b, 10u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 1.0f64)
+
+    // 21: OFFSET_SURF (+2mm along +X normal at t=1) over SWEPT_SURF 20.
+    emit_offset_surf(mut b, 21u32, '+', 20u32, 0.002f64)
+
+    let doc = parse_xt(xt_finish(move b).view_of())?
+
+    // Query 1.5 mm past t=1 along +Y tangent ray, 3 mm off along +X normal: Q = (13, 11.5, 5).
+    let .Some(s_sw) = SurfEval.from_xt(doc, 20u32) else { assert false; return }
+    let .Some(p_sw) = s_sw.project_point(doc, typeo_core.Vec3.new(13.0f64, 11.5f64, 5.0f64)) else {
+        assert false
+        return
+    }
+    // Without G1 extrapolation this would clamp at (10, 10, 5) with 1.5 mm Y error!
+    assert p_sw.point.approx_eq(typeo_core.Vec3.new(10.0f64, 11.5f64, 5.0f64), 1.0e-9f64)
+    assert p_sw.normal.approx_eq(typeo_core.VEC3_X, 1.0e-9f64)
+    assert (p_sw.signed_distance - 3.0f64).abs() < 1.0e-9f64
+
+    // Also test before t=0 along -X tangent ray: Q = (-2.0, -4.0, 7.0), tangent +X, normal (+X x +Z) = -Y.
+    let .Some(p_pre) = s_sw.project_point(doc, typeo_core.Vec3.new(-2.0f64, -4.0f64, 7.0f64)) else {
+        assert false
+        return
+    }
+    assert p_pre.point.approx_eq(typeo_core.Vec3.new(-2.0f64, 0.0f64, 7.0f64), 1.0e-9f64)
+    assert p_pre.normal.approx_eq(typeo_core.VEC3_Y.neg(), 1.0e-9f64)
+
+    // OFFSET_SURF(+2mm) over SWEPT_SURF at Q = (15.0, 11.5, 5.0) -> (12.0, 11.5, 5.0).
+    let .Some(s_off) = SurfEval.from_xt(doc, 21u32) else { assert false; return }
+    let .Some(p_off) = s_off.project_point(doc, typeo_core.Vec3.new(15.0f64, 11.5f64, 5.0f64)) else {
+        assert false
+        return
+    }
+    assert p_off.point.approx_eq(typeo_core.Vec3.new(12.0f64, 11.5f64, 5.0f64), 1.0e-9f64)
+    assert (p_off.signed_distance - 3.0f64).abs() < 1.0e-9f64
+}
+
+test "R rolling-ball plane-plane blends: convex and concave orientation" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+
+    // 2 faces: Face 10 = convex round (R=2mm), Face 11 = concave fillet (R=3mm, blend.sense='-').
+    emit_face(mut b, 10u32, 0u32, 11u32, 100u32, 2u32, 50u32, '+')
+    emit_face(mut b, 11u32, 0u32, 0u32,  110u32, 2u32, 60u32, '+')
+
+    // --- Face 10: convex outer round between x=10mm and y=10mm, R=2mm, spine (8,8,z) ---
+    emit_plane(mut b, 51u32, '+', 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 52u32, '+', 0.0f64, 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 53u32, '+', 0.008f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_blend_node(mut b, 50u32, '+', 'R', 51u32, 52u32, 53u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    // 4 vertices at z=0 and z=20mm on x=10 (y=8) and y=10 (x=8).
+    emit_point(mut b, 200u32, 0.010f64, 0.008f64, 0.0f64)
+    emit_point(mut b, 201u32, 0.010f64, 0.008f64, 0.020f64)
+    emit_point(mut b, 202u32, 0.008f64, 0.010f64, 0.020f64)
+    emit_point(mut b, 203u32, 0.008f64, 0.010f64, 0.0f64)
+    emit_vertex(mut b, 210u32, 200u32, 1.0e-6f64)
+    emit_vertex(mut b, 211u32, 201u32, 1.0e-6f64)
+    emit_vertex(mut b, 212u32, 202u32, 1.0e-6f64)
+    emit_vertex(mut b, 213u32, 203u32, 1.0e-6f64)
+    emit_line(mut b, 220u32, '+', 0.010f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_circle(mut b, 221u32, '+', 0.008f64, 0.008f64, 0.020f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.002f64)
+    emit_line(mut b, 222u32, '+', 0.008f64, 0.010f64, 0.020f64, 0.0f64, 0.0f64, -1.0f64)
+    emit_circle(mut b, 223u32, '-', 0.008f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.002f64)
+    emit_loop(mut b, 100u32, 230u32, 10u32, 0u32)
+    emit_fin(mut b, 230u32, 100u32, 231u32, 233u32, 211u32, 0u32, 240u32, 0u32, '+')
+    emit_fin(mut b, 231u32, 100u32, 232u32, 230u32, 212u32, 0u32, 241u32, 0u32, '+')
+    emit_fin(mut b, 232u32, 100u32, 233u32, 231u32, 213u32, 0u32, 242u32, 0u32, '+')
+    emit_fin(mut b, 233u32, 100u32, 230u32, 232u32, 210u32, 0u32, 243u32, 0u32, '+')
+    emit_edge(mut b, 240u32, 230u32, 220u32, 1.0e-6f64)
+    emit_edge(mut b, 241u32, 231u32, 221u32, 1.0e-6f64)
+    emit_edge(mut b, 242u32, 232u32, 222u32, 1.0e-6f64)
+    emit_edge(mut b, 243u32, 233u32, 223u32, 1.0e-6f64)
+
+    // --- Face 11: concave inner fillet between x=0 and y=0, R=3mm, spine (3,3,z), blend.sense='-' ---
+    emit_plane(mut b, 61u32, '+', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 62u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 63u32, '+', 0.003f64, 0.003f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_blend_node(mut b, 60u32, '-', 'R', 61u32, 62u32, 63u32, -0.003f64, -0.003f64, 1.0f64, 1.0f64)
+    emit_point(mut b, 250u32, 0.0f64, 0.003f64, 0.0f64)
+    emit_point(mut b, 251u32, 0.0f64, 0.003f64, 0.015f64)
+    emit_point(mut b, 252u32, 0.003f64, 0.0f64, 0.015f64)
+    emit_point(mut b, 253u32, 0.003f64, 0.0f64, 0.0f64)
+    emit_vertex(mut b, 260u32, 250u32, 1.0e-6f64)
+    emit_vertex(mut b, 261u32, 251u32, 1.0e-6f64)
+    emit_vertex(mut b, 262u32, 252u32, 1.0e-6f64)
+    emit_vertex(mut b, 263u32, 253u32, 1.0e-6f64)
+    emit_line(mut b, 270u32, '+', 0.0f64, 0.003f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 271u32, '+', 0.003f64, 0.0f64, 0.015f64, 0.0f64, 0.0f64, -1.0f64)
+    emit_loop(mut b, 110u32, 280u32, 11u32, 0u32)
+    emit_fin(mut b, 280u32, 110u32, 281u32, 281u32, 261u32, 0u32, 290u32, 0u32, '+')
+    emit_fin(mut b, 281u32, 110u32, 280u32, 280u32, 263u32, 0u32, 291u32, 0u32, '+')
+    emit_edge(mut b, 290u32, 280u32, 270u32, 1.0e-6f64)
+    emit_edge(mut b, 291u32, 281u32, 271u32, 1.0e-6f64)
+
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let model = xt_to_brep(doc)?
+
+    // Face 0 (convex round R=2mm): rational BSplineSurface, v_count=3, same_sense=true, zero warnings!
+    let f0 = model.faces[0]
+    assert f0.same_sense == true
+    let s0 = model.surfaces[f0.surface.to_u64()]
+    match s0 {
+        .BSplineSurface { v_degree, v_count, rational, .. } => {
+            assert v_degree == 2u32
+            assert v_count == 3u32
+            assert rational
+        },
+        _ => assert false,
+    }
+    for iu in 0..5u64 {
+        let u = iu.to_f64() / 4.0f64
+        for iv in 0..5u64 {
+            let v = iv.to_f64() / 4.0f64
+            let .Some((pt, nat_n)) = eval_core_bspline_surf(s0, u, v) else { assert false; return }
+            let center = typeo_core.Vec3.new(8.0f64, 8.0f64, pt.z)
+            assert (pt.dist(center) - 2.0f64).abs() < 1.0e-7f64
+            let radial = pt.sub(center).normalize() ?? typeo_core.VEC3_X
+            assert nat_n.dot(radial) > 0.9999f64
+        }
+    }
+
+    // Face 1 (concave fillet R=3mm, blend.sense='-', face.sense='+'): same_sense=false, natural normal STILL outward!
+    let f1 = model.faces[1]
+    assert f1.same_sense == false
+    let s1 = model.surfaces[f1.surface.to_u64()]
+    match s1 {
+        .BSplineSurface { v_degree, v_count, rational, .. } => {
+            assert v_degree == 2u32
+            assert v_count == 3u32
+            assert rational
+        },
+        _ => assert false,
+    }
+    let .Some((p1_mid, n1_mid)) = eval_core_bspline_surf(s1, 0.5f64, 0.5f64) else { assert false; return }
+    let c1 = typeo_core.Vec3.new(3.0f64, 3.0f64, p1_mid.z)
+    assert (p1_mid.dist(c1) - 3.0f64).abs() < 1.0e-7f64
+    let rad1 = p1_mid.sub(c1).normalize() ?? typeo_core.VEC3_X
+    assert n1_mid.dot(rad1) > 0.9999f64
+
+    // Face 2 (150-deg wide round): test directly via fit_blended_edge_surface with 2-vertex loop -> v_count=5.
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+}
+
+test "R rolling-ball wide 150-deg blend uses split_v=true with 5 v-poles" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 20u32, 2u32, 50u32, '+')
+
+    let a150 = 150.0f64 * std.f64.PI / 180.0f64
+    let (s150, c150) = a150.sin_cos()
+    emit_plane(mut b, 51u32, '+', 0.002f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 52u32, '+', 0.002f64 * c150, 0.002f64 * s150, 0.0f64, c150, s150, 0.0f64, -s150, c150, 0.0f64)
+    emit_line(mut b, 53u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_blend_node(mut b, 50u32, '+', 'R', 51u32, 52u32, 53u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+
+    emit_point(mut b, 60u32, 0.002f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 61u32, 0.002f64, 0.0f64, 0.012f64)
+    emit_vertex(mut b, 62u32, 60u32, 1.0e-6f64)
+    emit_vertex(mut b, 63u32, 61u32, 1.0e-6f64)
+    emit_line(mut b, 64u32, '+', 0.002f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 65u32, '+', 0.002f64, 0.0f64, 0.012f64, 0.0f64, 0.0f64, -1.0f64)
+    emit_loop(mut b, 20u32, 70u32, 10u32, 0u32)
+    emit_fin(mut b, 70u32, 20u32, 71u32, 71u32, 63u32, 0u32, 72u32, 0u32, '+')
+    emit_fin(mut b, 71u32, 20u32, 70u32, 70u32, 62u32, 0u32, 73u32, 0u32, '+')
+    emit_edge(mut b, 72u32, 70u32, 64u32, 1.0e-6f64)
+    emit_edge(mut b, 73u32, 71u32, 65u32, 1.0e-6f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    let s0 = model.surfaces[model.faces[0].surface.to_u64()]
+    match s0 {
+        .BSplineSurface { v_degree, v_count, v_knots, v_mults, rational, .. } => {
+            assert v_degree == 2u32
+            assert v_count == 5u32
+            assert rational
+            assert v_knots.len() == 3u64
+            assert v_mults[1] == 2u32
+        },
+        _ => assert false,
+    }
+    for iv in 0..9u64 {
+        let v = iv.to_f64() / 8.0f64
+        let .Some((pt, nat_n)) = eval_core_bspline_surf(s0, 0.5f64, v) else { assert false; return }
+        let c = typeo_core.Vec3.new(0.0f64, 0.0f64, pt.z)
+        assert (pt.dist(c) - 2.0f64).abs() < 1.0e-7f64
+        let rad = pt.sub(c).normalize() ?? typeo_core.VEC3_X
+        assert nat_n.dot(rad) > 0.9999f64
+    }
+}
+
+test "R rolling-ball plane-cylinder blends: 90 deg, 270 deg open arc, and full 360 deg closed ring" {
+    // Cylinder R=10mm along Z, Plane z=0 -> rolling-ball R=2mm centered on CIRCLE(r=12mm, z=2mm).
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 11u32, 100u32, 2u32, 50u32, '+')
+    emit_face(mut b, 11u32, 0u32, 12u32, 110u32, 2u32, 55u32, '+')
+    emit_face(mut b, 12u32, 0u32, 0u32,  120u32, 2u32, 56u32, '+')
+
+    emit_cylinder(mut b, 40u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 41u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_circle(mut b, 42u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.012f64)
+
+    // 50: 90-deg blend, 55: 270-deg blend, 56: full 360-deg ring blend.
+    emit_blend_node(mut b, 50u32, '+', 'R', 40u32, 41u32, 42u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    emit_blend_node(mut b, 55u32, '+', 'R', 40u32, 41u32, 42u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    emit_blend_node(mut b, 56u32, '+', 'R', 40u32, 41u32, 42u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+
+    // Contact circles: bottom r=12 z=0 (60), top r=10 z=2 (61).
+    emit_circle(mut b, 60u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.012f64)
+    emit_circle(mut b, 61u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.010f64)
+
+    // Face 10 (90 deg: angle 0 -> pi/2)
+    emit_point(mut b, 200u32, 0.012f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 201u32, 0.0f64, 0.012f64, 0.0f64)
+    emit_vertex(mut b, 210u32, 200u32, 1.0e-6f64)
+    emit_vertex(mut b, 211u32, 201u32, 1.0e-6f64)
+    emit_loop(mut b, 100u32, 220u32, 10u32, 0u32)
+    emit_fin(mut b, 220u32, 100u32, 221u32, 221u32, 211u32, 0u32, 230u32, 0u32, '+')
+    emit_fin(mut b, 221u32, 100u32, 220u32, 220u32, 210u32, 0u32, 231u32, 0u32, '-')
+    emit_edge(mut b, 230u32, 220u32, 60u32, 1.0e-6f64)
+    emit_edge(mut b, 231u32, 221u32, 60u32, 1.0e-6f64)
+
+    // Face 11 (270 deg: angle 0 -> 3pi/2 along '+' circle!)
+    emit_point(mut b, 202u32, 0.0f64, -0.012f64, 0.0f64)
+    emit_vertex(mut b, 212u32, 202u32, 1.0e-6f64)
+    emit_loop(mut b, 110u32, 222u32, 11u32, 0u32)
+    emit_fin(mut b, 222u32, 110u32, 223u32, 223u32, 212u32, 0u32, 232u32, 0u32, '+')
+    emit_fin(mut b, 223u32, 110u32, 222u32, 222u32, 210u32, 0u32, 233u32, 0u32, '-')
+    emit_edge(mut b, 232u32, 222u32, 60u32, 1.0e-6f64)
+    emit_edge(mut b, 233u32, 223u32, 60u32, 1.0e-6f64)
+
+    // Face 12 (full 360 deg vertexless ring edges on bottom & top contact circles!)
+    emit_loop(mut b, 120u32, 224u32, 12u32, 121u32)
+    emit_fin(mut b, 224u32, 120u32, 224u32, 224u32, 0u32, 0u32, 234u32, 0u32, '+')
+    emit_edge(mut b, 234u32, 224u32, 60u32, 1.0e-6f64)
+    emit_loop(mut b, 121u32, 225u32, 12u32, 0u32)
+    emit_fin(mut b, 225u32, 121u32, 225u32, 225u32, 0u32, 0u32, 235u32, 0u32, '-')
+    emit_edge(mut b, 235u32, 225u32, 61u32, 1.0e-6f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+
+    // Check 90-deg blend: midpoint lies in first quadrant (x > 0, y > 0) with exact radius 2.0 mm!
+    let s90 = model.surfaces[model.faces[0].surface.to_u64()]
+    let .Some((p90, n90)) = eval_core_bspline_surf(s90, 0.5f64, 0.5f64) else { assert false; return }
+    assert p90.x > 0.0f64 && p90.y > 0.0f64
+    let r90 = std.f64.hypot(p90.x, p90.y)
+    let c90 = typeo_core.Vec3.new(12.0f64 * p90.x / r90, 12.0f64 * p90.y / r90, 2.0f64)
+    assert (p90.dist(c90) - 2.0f64).abs() < 1.0e-4f64
+    assert n90.dot(p90.sub(c90).normalize() ?? typeo_core.VEC3_Z) > 0.999f64
+
+    // Check 270-deg blend: midpoint lies around 135 deg (x < 0, y > 0), NOT in the 90-deg gap (x > 0, y < 0)!
+    let s270 = model.surfaces[model.faces[1].surface.to_u64()]
+    let .Some((p270, _)) = eval_core_bspline_surf(s270, 0.5f64, 0.5f64) else { assert false; return }
+    assert p270.x < 0.0f64 && p270.y > 0.0f64
+    let r270 = std.f64.hypot(p270.x, p270.y)
+    let c270 = typeo_core.Vec3.new(12.0f64 * p270.x / r270, 12.0f64 * p270.y / r270, 2.0f64)
+    assert (p270.dist(c270) - 2.0f64).abs() < 1.0e-4f64
+
+    // Check full 360-deg ring blend: u_closed == true, seam matches, constant radius 2.0 mm all around!
+    let s360 = model.surfaces[model.faces[2].surface.to_u64()]
+    match s360 {
+        .BSplineSurface { u_closed, .. } => assert u_closed,
+        _ => assert false,
+    }
+    let .Some((p360_a, _)) = eval_core_bspline_surf(s360, 0.0f64, 0.5f64) else { assert false; return }
+    let .Some((p360_b, _)) = eval_core_bspline_surf(s360, 1.0f64, 0.5f64) else { assert false; return }
+    assert p360_a.dist(p360_b) < 1.0e-6f64
+    for k in 0..8u64 {
+        let u = k.to_f64() / 8.0f64
+        let .Some((pk, _)) = eval_core_bspline_surf(s360, u, 0.5f64) else { assert false; return }
+        let rk = std.f64.hypot(pk.x, pk.y)
+        let ck = typeo_core.Vec3.new(12.0f64 * pk.x / rk, 12.0f64 * pk.y / rk, 2.0f64)
+        assert (pk.dist(ck) - 2.0f64).abs() < 1.0e-4f64
+    }
+}
+
+test "R cylinder-cylinder blend with INTERSECTION spine and 2-hvec LIMIT type=='T' hairpin guard" {
+    // Cylinder A along Z (R_a=10mm), Cylinder B along X (R_b=6mm), rolling ball R=1.5mm.
+    // Spine is INTERSECTION of offset cyl A (R=11.5mm) and offset cyl B (R=7.5mm) in x > 0, z > 0.
+    // Exact spine point for y in [-6, 6]: x = sqrt(11.5^2 - y^2), z = sqrt(7.5^2 - y^2).
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 100u32, 2u32, 50u32, '+')
+
+    emit_cylinder(mut b, 30u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 31u32, '+', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.006f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_cylinder(mut b, 32u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0115f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 33u32, '+', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0075f64, 0.0f64, 1.0f64, 0.0f64)
+
+    // Seed points along y in [-4, 4] mm with intentional 2-hvec LIMIT 'T' nodes duplicating chart ends!
+    let chart_pts: Vec<typeo_core.Vec3> = []
+    for i in 0..5u64 {
+        let ym = -0.003f64 + 0.0015f64 * i.to_f64()
+        let xm = (0.0115f64 * 0.0115f64 - ym * ym).sqrt()
+        let zm = (0.0075f64 * 0.0075f64 - ym * ym).sqrt()
+        chart_pts.push(typeo_core.Vec3.new(xm, ym, zm))
+    }
+    let y_s = -0.004f64
+    let p_lim_s = typeo_core.Vec3.new((0.0115f64 * 0.0115f64 - y_s * y_s).sqrt(), y_s, (0.0075f64 * 0.0075f64 - y_s * y_s).sqrt())
+    let y_e = 0.004f64
+    let p_lim_e = typeo_core.Vec3.new((0.0115f64 * 0.0115f64 - y_e * y_e).sqrt(), y_e, (0.0075f64 * 0.0075f64 - y_e * y_e).sqrt())
+
+    emit_chart_node(mut b, 41u32, 1.0e-5f64, chart_pts.view_of())
+    // Law 6 trap: hvec[0] = true terminator, hvec[1] = duplicate of neighboring chart point!
+    emit_limit_node(mut b, 42u32, 'T', [p_lim_s, chart_pts[0]])
+    emit_limit_node(mut b, 43u32, 'T', [p_lim_e, chart_pts[chart_pts.len() - 1u64]])
+    emit_intersection_node(mut b, 40u32, '+', 32u32, 33u32, 41u32, 42u32, 43u32)
+
+    emit_blend_node(mut b, 50u32, '+', 'R', 30u32, 31u32, 40u32, 0.0015f64, 0.0015f64, 1.0f64, 1.0f64)
+
+    // Two contact vertices at y = -4mm and y = +4mm on Cylinder A (r=10mm).
+    let scale_a = 0.010f64 / 0.0115f64
+    emit_point(mut b, 60u32, p_lim_s.x * scale_a, p_lim_s.y * scale_a, p_lim_s.z)
+    emit_point(mut b, 61u32, p_lim_e.x * scale_a, p_lim_e.y * scale_a, p_lim_e.z)
+    emit_vertex(mut b, 62u32, 60u32, 1.0e-6f64)
+    emit_vertex(mut b, 63u32, 61u32, 1.0e-6f64)
+    emit_line(mut b, 64u32, '+', p_lim_s.x * scale_a, p_lim_s.y * scale_a, p_lim_s.z, 0.0f64, 1.0f64, 0.0f64)
+    emit_line(mut b, 65u32, '+', p_lim_e.x * scale_a, p_lim_e.y * scale_a, p_lim_e.z, 0.0f64, -1.0f64, 0.0f64)
+    emit_loop(mut b, 100u32, 70u32, 10u32, 0u32)
+    emit_fin(mut b, 70u32, 100u32, 71u32, 71u32, 63u32, 0u32, 72u32, 0u32, '+')
+    emit_fin(mut b, 71u32, 100u32, 70u32, 70u32, 62u32, 0u32, 73u32, 0u32, '+')
+    emit_edge(mut b, 72u32, 70u32, 64u32, 1.0e-6f64)
+    emit_edge(mut b, 73u32, 71u32, 65u32, 1.0e-6f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    let s0 = model.surfaces[model.faces[0].surface.to_u64()]
+    match s0 {
+        .BSplineSurface { v_degree, rational, .. } => {
+            assert v_degree == 2u32
+            assert rational
+        },
+        _ => assert false,
+    }
+    // Check that fitted surface points maintain constant distance R=1.5mm from spine curve!
+    let .Some((pm, nm)) = eval_core_bspline_surf(s0, 0.5f64, 0.5f64) else { assert false; return }
+    // At y=0 (midpoint), exact spine center is (11.5, 0, 7.5), contact points are (10, 0, 7.5) and (11.5, 0, 6).
+    let c_mid = typeo_core.Vec3.new(11.5f64, 0.0f64, 7.5f64)
+    assert (pm.dist(c_mid) - 1.5f64).abs() < 2.0e-4f64
+    assert nm.dot(pm.sub(c_mid).normalize() ?? typeo_core.VEC3_X) > 0.999f64
+    assert !model.validate().has_errors()
+}
+
+test "E cliff-edge blend with zero-radius R==0 cliff helper and SurfEval canal projection" {
+    // Plane z=0 and circular cliff edge (r=10mm, z=2mm) represented as zero-radius BLENDED_EDGE (R=0).
+    // 'E' blend (R=2.5mm) has exact spine circle at z=2.5mm, r = 10 + sqrt(2.5^2 - 0.5^2) = 10 + sqrt(6) mm!
+    let r_spine_m = (10.0f64 + 6.0f64.sqrt()) / 1000.0f64
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 100u32, 2u32, 50u32, '+')
+
+    emit_plane(mut b, 30u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_circle(mut b, 31u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.010f64)
+    // Zero-radius cliff helper (range = [0, 0]):
+    emit_blend_node(mut b, 32u32, '+', 'R', 30u32, 30u32, 31u32, 0.0f64, 0.0f64, 1.0f64, 1.0f64)
+    // 'E' blend spine:
+    emit_circle(mut b, 33u32, '+', 0.0f64, 0.0f64, 0.0025f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, r_spine_m)
+    // 'E' cliff-edge blend with opposite-sign equal-magnitude range [0.0025, -0.0025]:
+    emit_blend_node(mut b, 50u32, '+', 'E', 32u32, 30u32, 33u32, 0.0025f64, -0.0025f64, 1.0f64, 1.0f64)
+
+    emit_point(mut b, 60u32, r_spine_m, 0.0f64, 0.0f64)
+    emit_point(mut b, 61u32, 0.0f64, r_spine_m, 0.0f64)
+    emit_vertex(mut b, 62u32, 60u32, 1.0e-6f64)
+    emit_vertex(mut b, 63u32, 61u32, 1.0e-6f64)
+    emit_circle(mut b, 64u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, r_spine_m)
+    emit_loop(mut b, 100u32, 70u32, 10u32, 0u32)
+    emit_fin(mut b, 70u32, 100u32, 71u32, 71u32, 63u32, 0u32, 72u32, 0u32, '+')
+    emit_fin(mut b, 71u32, 100u32, 70u32, 70u32, 62u32, 0u32, 73u32, 0u32, '-')
+    emit_edge(mut b, 72u32, 70u32, 64u32, 1.0e-6f64)
+    emit_edge(mut b, 73u32, 71u32, 64u32, 1.0e-6f64)
+
+    let doc = parse_xt(xt_finish(move b).view_of())?
+
+    // 1. Verify SurfEval on zero-radius cliff helper (node 32) projects directly to cliff circle.
+    let .Some(se_cliff) = SurfEval.from_xt(doc, 32u32) else { assert false; return }
+    let .Some(pr_cliff) = se_cliff.project_point(doc, typeo_core.Vec3.new(15.0f64, 0.0f64, 4.0f64)) else {
+        assert false
+        return
+    }
+    assert pr_cliff.point.approx_eq(typeo_core.Vec3.new(10.0f64, 0.0f64, 2.0f64), 1.0e-9f64)
+
+    // 2. Verify SurfEval on 'E' blend (node 50) uses exact canal-surface projection & outward normal.
+    let .Some(se_eblend) = SurfEval.from_xt(doc, 50u32) else { assert false; return }
+    let c0 = typeo_core.Vec3.new(r_spine_m * 1000.0f64, 0.0f64, 2.5f64)
+    let q_probe = c0.add(typeo_core.Vec3.new(0.0f64, 0.0f64, -4.0f64))
+    let .Some(pr_eb) = se_eblend.project_point(doc, q_probe) else { assert false; return }
+    assert pr_eb.point.approx_eq(typeo_core.Vec3.new(r_spine_m * 1000.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+    assert pr_eb.natural_normal.approx_eq(typeo_core.VEC3_Z.neg(), 1.0e-9f64)
+    assert (pr_eb.signed_distance - 1.5f64).abs() < 1.0e-9f64
+
+    // 3. Verify xt_to_brep fits the 'E' blend to an exact rational BSplineSurface contacting both plane & cliff!
+    let model = xt_to_brep(doc)?
+    let surf = model.surfaces[model.faces[0].surface.to_u64()]
+    let .Some((p_v0, _)) = eval_core_bspline_surf(surf, 0.5f64, 0.0f64) else { assert false; return }
+    let .Some((p_v1, _)) = eval_core_bspline_surf(surf, 0.5f64, 1.0f64) else { assert false; return }
+    let .Some((p_vm, nm)) = eval_core_bspline_surf(surf, 0.5f64, 0.5f64) else { assert false; return }
+    // One boundary sits on plane z=0 (r=10+sqrt(6)), the other sits on cliff circle (r=10, z=2).
+    let d0_plane = p_v0.z.abs()
+    let d1_plane = p_v1.z.abs()
+    assert std.f64.min(d0_plane, d1_plane) < 1.0e-4f64
+    let cliff_pt = if d0_plane < d1_plane { p_v1 } else { p_v0 }
+    assert (std.f64.hypot(cliff_pt.x, cliff_pt.y) - 10.0f64).abs() < 1.0e-4f64
+    assert (cliff_pt.z - 2.0f64).abs() < 1.0e-4f64
+    let rm = std.f64.hypot(p_vm.x, p_vm.y)
+    let cm = typeo_core.Vec3.new(r_spine_m * 1000.0f64 * p_vm.x / rm, r_spine_m * 1000.0f64 * p_vm.y / rm, 2.5f64)
+    assert (p_vm.dist(cm) - 2.5f64).abs() < 1.0e-4f64
+    assert nm.dot(p_vm.sub(cm).normalize() ?? typeo_core.VEC3_Z) > 0.999f64
+}
+
+test "recursive depth-2 blend-on-blend with OFFSET_SURF support and cyclic blend guard" {
+    // Blend 1 (depth 1): convex round between x=10 and y=10, R1=3mm, spine LINE (7,7,z).
+    // Support 2: OFFSET_SURF(+1mm) over plane z=0 ('+') -> plane z=1mm.
+    // Blend 2 (depth 2): rolling ball R2=1mm tangent to Blend 1 (outside, dist 3+1=4mm from (7,7,z))
+    //                    and Support 2 (z=1mm) -> spine CIRCLE centered at (7,7,2) of radius 4mm!
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 11u32, 100u32, 2u32, 50u32, '+')
+    emit_face(mut b, 11u32, 0u32, 0u32,  100u32, 2u32, 90u32, '+')
+
+    emit_plane(mut b, 30u32, '+', 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 31u32, '+', 0.0f64, 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 32u32, '+', 0.007f64, 0.007f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_blend_node(mut b, 40u32, '+', 'R', 30u32, 31u32, 32u32, 0.003f64, 0.003f64, 1.0f64, 1.0f64)
+
+    emit_plane(mut b, 41u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_offset_surf(mut b, 42u32, '+', 41u32, 0.001f64)
+
+    emit_circle(mut b, 43u32, '+', 0.007f64, 0.007f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.004f64)
+    emit_blend_node(mut b, 50u32, '+', 'R', 40u32, 42u32, 43u32, 0.001f64, 0.001f64, 1.0f64, 1.0f64)
+
+    // Cyclic blend 90 -> references itself (90) as support! Must safely reject and fall back to ProceduralApprox.
+    emit_blend_node(mut b, 90u32, '+', 'R', 90u32, 42u32, 43u32, 0.001f64, 0.001f64, 1.0f64, 1.0f64)
+
+    emit_point(mut b, 60u32, 0.011f64, 0.007f64, 0.001f64)
+    emit_point(mut b, 61u32, 0.007f64, 0.011f64, 0.001f64)
+    emit_vertex(mut b, 62u32, 60u32, 1.0e-6f64)
+    emit_vertex(mut b, 63u32, 61u32, 1.0e-6f64)
+    emit_circle(mut b, 64u32, '+', 0.007f64, 0.007f64, 0.001f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.004f64)
+    emit_loop(mut b, 100u32, 70u32, 10u32, 0u32)
+    emit_fin(mut b, 70u32, 100u32, 71u32, 71u32, 63u32, 0u32, 72u32, 0u32, '+')
+    emit_fin(mut b, 71u32, 100u32, 70u32, 70u32, 62u32, 0u32, 73u32, 0u32, '-')
+    emit_edge(mut b, 72u32, 70u32, 64u32, 1.0e-6f64)
+    emit_edge(mut b, 73u32, 71u32, 64u32, 1.0e-6f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+
+    // Face 0 (depth-2 blend 50): fitted to exact rational BSplineSurface with R2 = 1.0 mm!
+    let s50 = model.surfaces[model.faces[0].surface.to_u64()]
+    let .Some((pm, nm)) = eval_core_bspline_surf(s50, 0.5f64, 0.5f64) else { assert false; return }
+    let dx = pm.x - 7.0f64
+    let dy = pm.y - 7.0f64
+    let dxy = std.f64.hypot(dx, dy)
+    let cm = typeo_core.Vec3.new(7.0f64 + 4.0f64 * dx / dxy, 7.0f64 + 4.0f64 * dy / dxy, 2.0f64)
+    assert (pm.dist(cm) - 1.0f64).abs() < 1.0e-4f64
+    assert nm.dot(pm.sub(cm).normalize() ?? typeo_core.VEC3_Z) > 0.999f64
+
+    // Face 1 (cyclic blend 90): safely mapped to ProceduralApprox { fallback: .None }.
+    let s90_rejected = match model.surfaces[model.faces[1].surface.to_u64()] {
+        .ProceduralApprox { kind, fallback: .None } => kind == "ROLLING_BALL_BLEND",
+        _ => false,
+    }
+    assert s90_rejected
+}
+
+test "BLEND_BOUND contact curve refinement maps boundary 0->surface[1] and 1->surface[0]" {
+    // Plane-cylinder blend: surface[0] = CYLINDER (r=10mm), surface[1] = PLANE (z=0),
+    // spine = CIRCLE (r=12mm, z=2mm), R=2mm.
+    // Edge A: INTERSECTION([BLEND_BOUND(boundary=0, blend), PLANE]) -> refines onto r=12mm, z=0!
+    // Edge B: INTERSECTION([CYLINDER, BLEND_BOUND(boundary=1, blend)]) -> refines onto r=10mm, z=2mm!
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 100u32, 2u32, 50u32, '+')
+
+    emit_cylinder(mut b, 40u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 41u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_circle(mut b, 42u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.012f64)
+    emit_blend_node(mut b, 50u32, '+', 'R', 40u32, 41u32, 42u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+
+    emit_blend_bound_node(mut b, 51u32, 0u16, 50u32)
+    emit_blend_bound_node(mut b, 52u32, 1u16, 50u32)
+
+    // Coarse 2-point chords spanning 90 deg (huge ~3.5mm straight-line chord error before Law 5 refinement!).
+    emit_chart_node(mut b, 61u32, 0.001f64, [
+        typeo_core.Vec3.new(0.012f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(0.0f64, 0.012f64, 0.0f64),
+    ])
+    emit_intersection_node(mut b, 60u32, '+', 51u32, 41u32, 61u32, 0u32, 0u32)
+
+    emit_chart_node(mut b, 63u32, 0.001f64, [
+        typeo_core.Vec3.new(0.0f64, 0.010f64, 0.002f64),
+        typeo_core.Vec3.new(0.010f64, 0.0f64, 0.002f64),
+    ])
+    emit_intersection_node(mut b, 62u32, '+', 40u32, 52u32, 63u32, 0u32, 0u32)
+
+    emit_point(mut b, 70u32, 0.012f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 71u32, 0.0f64, 0.012f64, 0.0f64)
+    emit_point(mut b, 72u32, 0.0f64, 0.010f64, 0.002f64)
+    emit_point(mut b, 73u32, 0.010f64, 0.0f64, 0.002f64)
+    emit_vertex(mut b, 80u32, 70u32, 1.0e-6f64)
+    emit_vertex(mut b, 81u32, 71u32, 1.0e-6f64)
+    emit_vertex(mut b, 82u32, 72u32, 1.0e-6f64)
+    emit_vertex(mut b, 83u32, 73u32, 1.0e-6f64)
+
+    emit_circle(mut b, 85u32, '+', 0.0f64, 0.012f64, 0.002f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, -1.0f64, 0.002f64)
+    emit_circle(mut b, 86u32, '+', 0.012f64, 0.0f64, 0.002f64, 0.0f64, 1.0f64, 0.0f64, -1.0f64, 0.0f64, 0.0f64, 0.002f64)
+
+    emit_loop(mut b, 100u32, 90u32, 10u32, 0u32)
+    emit_fin(mut b, 90u32, 100u32, 91u32, 93u32, 81u32, 0u32, 95u32, 0u32, '+')
+    emit_fin(mut b, 91u32, 100u32, 92u32, 90u32, 82u32, 0u32, 96u32, 0u32, '+')
+    emit_fin(mut b, 92u32, 100u32, 93u32, 91u32, 83u32, 0u32, 97u32, 0u32, '+')
+    emit_fin(mut b, 93u32, 100u32, 90u32, 92u32, 80u32, 0u32, 98u32, 0u32, '+')
+    emit_edge(mut b, 95u32, 90u32, 60u32, 1.0e-6f64)
+    emit_edge(mut b, 96u32, 91u32, 85u32, 1.0e-6f64)
+    emit_edge(mut b, 97u32, 92u32, 62u32, 1.0e-6f64)
+    emit_edge(mut b, 98u32, 93u32, 86u32, 1.0e-6f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+
+    // Edge 0 (Edge A, boundary=0 -> surface[1] = PLANE z=0): must lie on exact circle r=12mm, z=0!
+    let .Some(cid_a) = model.edges[0].curve else { assert false; return }
+    let .Some(curve_a) = unwrap_curve_to_bspline(model, cid_a) else { assert false; return }
+    match curve_a {
+        .BSplineCurve { degree, control_points, knots, mults, .. } => {
+            assert degree == 3u32
+            assert control_points.len() >= 8u64
+            let .Some(flat) = expand_flat_knots(knots.view_of(), mults.view_of()) else { assert false; return }
+            for k in 0..9u64 {
+                let u = k.to_f64() / 8.0f64
+                let pt = eval_cubic_bspline(flat.view_of(), control_points.view_of(), u)
+                assert (std.f64.hypot(pt.x, pt.y) - 12.0f64).abs() < 2.0e-4f64
+                assert pt.z.abs() < 1.0e-6f64
+            }
+        },
+        _ => assert false,
+    }
+
+    // Edge 2 (Edge B, boundary=1 -> surface[0] = CYLINDER r=10mm): must lie on exact circle r=10mm, z=2mm!
+    let .Some(cid_b) = model.edges[2].curve else { assert false; return }
+    let .Some(curve_b) = unwrap_curve_to_bspline(model, cid_b) else { assert false; return }
+    match curve_b {
+        .BSplineCurve { degree, control_points, knots, mults, .. } => {
+            assert degree == 3u32
+            assert control_points.len() >= 8u64
+            let .Some(flat) = expand_flat_knots(knots.view_of(), mults.view_of()) else { assert false; return }
+            for k in 0..9u64 {
+                let u = k.to_f64() / 8.0f64
+                let pt = eval_cubic_bspline(flat.view_of(), control_points.view_of(), u)
+                assert (std.f64.hypot(pt.x, pt.y) - 10.0f64).abs() < 2.0e-4f64
+                assert (pt.z - 2.0f64).abs() < 1.0e-6f64
+            }
+        },
+        _ => assert false,
+    }
+    assert !model.validate().has_errors()
+}
+
+test "unsupported BLENDED_EDGE variants map to ProceduralApprox without silent drops" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+
+    emit_plane(mut b, 30u32, '+', 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 31u32, '+', 0.0f64, 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 32u32, '+', 0.008f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+
+    // 5 unsupported variants:
+    // 50: variable-radius 'V'
+    emit_blend_node(mut b, 50u32, '+', 'V', 30u32, 31u32, 32u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    // 51: unequal range magnitudes [0.002, 0.004]
+    emit_blend_node(mut b, 51u32, '+', 'R', 30u32, 31u32, 32u32, 0.002f64, 0.004f64, 1.0f64, 1.0f64)
+    // 52: non-unit thumb_weight [0.5, 0.5] (conic/rho blend)
+    emit_blend_node(mut b, 52u32, '+', 'R', 30u32, 31u32, 32u32, 0.002f64, 0.002f64, 0.5f64, 0.5f64)
+    // 53: unknown blend_type 'X'
+    emit_blend_node(mut b, 53u32, '+', 'X', 30u32, 31u32, 32u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    // 54: degenerate zero-radius face [0.0, 0.0]
+    emit_blend_node(mut b, 54u32, '+', 'R', 30u32, 31u32, 32u32, 0.0f64, 0.0f64, 1.0f64, 1.0f64)
+
+    emit_point(mut b, 60u32, 0.010f64, 0.008f64, 0.0f64)
+    emit_point(mut b, 61u32, 0.010f64, 0.008f64, 0.020f64)
+    emit_vertex(mut b, 62u32, 60u32, 1.0e-6f64)
+    emit_vertex(mut b, 63u32, 61u32, 1.0e-6f64)
+    emit_line(mut b, 64u32, '+', 0.010f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 65u32, '+', 0.010f64, 0.008f64, 0.020f64, 0.0f64, 0.0f64, -1.0f64)
+    emit_loop(mut b, 100u32, 70u32, 10u32, 0u32)
+    emit_fin(mut b, 70u32, 100u32, 71u32, 71u32, 63u32, 0u32, 72u32, 0u32, '+')
+    emit_fin(mut b, 71u32, 100u32, 70u32, 70u32, 62u32, 0u32, 73u32, 0u32, '+')
+    emit_edge(mut b, 72u32, 70u32, 64u32, 1.0e-6f64)
+    emit_edge(mut b, 73u32, 71u32, 65u32, 1.0e-6f64)
+
+    emit_face(mut b, 10u32, 0u32, 11u32, 100u32, 2u32, 50u32, '+')
+    emit_face(mut b, 11u32, 0u32, 12u32, 100u32, 2u32, 51u32, '+')
+    emit_face(mut b, 12u32, 0u32, 13u32, 100u32, 2u32, 52u32, '+')
+    emit_face(mut b, 13u32, 0u32, 14u32, 100u32, 2u32, 53u32, '+')
+    emit_face(mut b, 14u32, 0u32, 0u32,  100u32, 2u32, 54u32, '+')
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    assert model.faces.len() == 5u64
+    for i in 0..5u64 {
+        let is_unfitted = match model.surfaces[model.faces[i].surface.to_u64()] {
+            .ProceduralApprox { kind, fallback: .None } => kind == "ROLLING_BALL_BLEND",
+            _ => false,
+        }
+        assert is_unfitted
+    }
+    let warn_count: u64 = 0u64
+    for d in model.diagnostics.entries {
+        if d.code == "PARASOLID_PROCEDURAL_ENTITY" { warn_count += 1u64 }
+    }
+    assert warn_count == 5u64
+}

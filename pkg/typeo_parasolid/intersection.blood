@@ -1,0 +1,895 @@
+/// Per-edge `NT_INTERSECTION` (type 38) trimming, vertex snapping, 2-surface Newton refinement
+/// onto `surface[0] ∩ surface[1]`, and chord-length-parameterized `Curve3D.BSplineCurve` fitting
+/// (`caps: []`, zero FFI).
+namespace typeo_parasolid
+
+priv const INTERSECTION_CHORD_TOL_MM: f64 = 2.0e-4f64
+priv const INTERSECTION_MAX_SUBDIV_DEPTH: u64 = 10u64
+priv const INTERSECTION_MAX_POINTS: u64 = 256u64
+priv const INTERSECTION_NEWTON_ITERS: u64 = 12u64
+priv const INTERSECTION_NEWTON_TOL_MM: f64 = 1.0e-7f64
+
+/// Builds a degree-1 chord-length-parameterized `Curve3D.BSplineCurve` interpolating `pts` exactly.
+pub fn build_chord_linear_bspline(pts: [typeo_core.Vec3]) -> Option<typeo_core.Curve3D> {
+    if pts.len() < 2u64 { return .None }
+    // Deduplicate consecutive coincident interior points while keeping exact start/end.
+    let clean: Vec<typeo_core.Vec3> = Vec.with_capacity(pts.len())
+    clean.push(pts[0])
+    for i in 1u64..pts.len() - 1u64 {
+        if pts[i].dist(clean[clean.len() - 1u64]) > 1.0e-9f64 {
+            clean.push(pts[i])
+        }
+    }
+    let last_pt = pts[pts.len() - 1u64]
+    if clean.len() == 1u64 || last_pt.dist(clean[clean.len() - 1u64]) > 1.0e-9f64 {
+        clean.push(last_pt)
+    } else {
+        let last_i = clean.len() - 1u64
+        clean[last_i] = last_pt
+    }
+    if clean.len() < 2u64 {
+        clean.push(last_pt)
+    }
+
+    let n = clean.len()
+    let cum: Vec<f64> = Vec.with_capacity(n)
+    cum.push(0.0f64)
+    for i in 1u64..n {
+        cum.push(cum[i - 1u64] + clean[i].dist(clean[i - 1u64]))
+    }
+    let total = cum[n - 1u64]
+    let knots: Vec<f64> = Vec.with_capacity(n)
+    let mults: Vec<u32> = Vec.with_capacity(n)
+    if total <= 1.0e-12f64 {
+        // Degenerate zero-length curve: emit minimal 2-point clamped linear segment.
+        return .Some(typeo_core.Curve3D.BSplineCurve {
+            degree: 1u32,
+            control_points: [clean[0], clean[n - 1u64]],
+            weights: [],
+            knots: [0.0f64, 1.0f64],
+            mults: [2u32, 2u32],
+            closed: false,
+            rational: false,
+        })
+    }
+    for i in 0..n {
+        let u = if i == n - 1u64 { 1.0f64 } else { cum[i] / total }
+        // Guarantee strictly increasing knots even under floating-point rounding.
+        let safe_u = if i > 0u64 && u <= knots[i - 1u64] {
+            knots[i - 1u64] + 1.0e-12f64
+        } else {
+            u
+        }
+        knots.push(safe_u)
+        mults.push(if i == 0u64 || i == n - 1u64 { 2u32 } else { 1u32 })
+    }
+    // Re-normalize final knot to exact 1.0 if nudged.
+    let end_u = knots[n - 1u64]
+    if end_u != 1.0f64 && end_u > 0.0f64 {
+        for i in 0..n { knots[i] = knots[i] / end_u }
+        knots[n - 1u64] = 1.0f64
+    }
+    let closed = clean[0].dist(clean[n - 1u64]) <= 1.0e-7f64 && total > 1.0e-6f64
+    .Some(typeo_core.Curve3D.BSplineCurve {
+        degree: 1u32,
+        control_points: clean,
+        weights: [],
+        knots,
+        mults,
+        closed,
+        rational: false,
+    })
+}
+
+/// Evaluates a non-rational clamped cubic B-spline with flat knot vector `flat` at parameter `t`.
+priv fn eval_cubic_bspline(flat: [f64], poles: [typeo_core.Vec3], t: f64) -> typeo_core.Vec3 {
+    let n = poles.len()
+    let lo: u64 = 3u64
+    let hi: u64 = n
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if flat[mid] <= t { lo = mid } else { hi = mid }
+    }
+    while lo > 3u64 && flat[lo] == flat[lo + 1u64] { lo -= 1u64 }
+
+    let vals: Vec<f64> = [1.0f64]
+    for d in 1u64..4u64 {
+        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
+        for j in 0u64..d {
+            let left = flat[lo + 1u64 + j - d]
+            let right = flat[lo + 1u64 + j]
+            let share = if right > left { vals[j] / (right - left) } else { 0.0f64 }
+            next[j] = next[j] + (right - t) * share
+            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+        }
+        vals = move next
+    }
+    let out = typeo_core.VEC3_ZERO
+    let first = lo - 3u64
+    for j in 0..4u64 {
+        out = out.add(poles[first + j].scale(vals[j]))
+    }
+    out
+}
+
+/// Evaluates the 4 non-zero cubic B-spline basis values `(first_col, [b0, b1, b2, b3])` at `t`.
+priv fn cubic_basis_at(flat: [f64], n: u64, t: f64) -> (u64, [f64; 4]) {
+    let lo: u64 = 3u64
+    let hi: u64 = n
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if flat[mid] <= t { lo = mid } else { hi = mid }
+    }
+    while lo > 3u64 && flat[lo] == flat[lo + 1u64] { lo -= 1u64 }
+
+    let vals: Vec<f64> = [1.0f64]
+    for d in 1u64..4u64 {
+        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
+        for j in 0u64..d {
+            let left = flat[lo + 1u64 + j - d]
+            let right = flat[lo + 1u64 + j]
+            let share = if right > left { vals[j] / (right - left) } else { 0.0f64 }
+            next[j] = next[j] + (right - t) * share
+            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+        }
+        vals = move next
+    }
+    (lo - 3u64, [vals[0], vals[1], vals[2], vals[3]])
+}
+
+/// Solves a small/medium banded linear system `A * X = RHS` (`n` rows, `m` bandwidth half-width <= 6,
+/// stored in a dense `n x n` or banded format; since `n <= 256` and we only touch rows within the
+/// narrow band, banded Gaussian elimination with partial pivoting runs in O(n) time).
+priv fn solve_banded_vec3(
+    n: u64,
+    mut band: Vec<f64>,
+    half_bw: u64,
+    mut rhs: Vec<typeo_core.Vec3>,
+) -> Option<Vec<typeo_core.Vec3>> {
+    // Band storage: entry (r, c) with c in [r - half_bw, r + 2*half_bw] is stored at
+    // row `r`, offset `(c + half_bw - r)` in width `3 * half_bw + 1` (extra upper fill-in for pivoting).
+    let stride = 3u64 * half_bw + 1u64
+    for k in 0..n {
+        let max_r = std.num.min<u64>(n - 1u64, k + half_bw)
+        let piv_r = k
+        let piv_val = band[k * stride + half_bw].abs()
+        for r in k + 1u64..max_r + 1u64 {
+            let col_off = k + half_bw - r
+            let v = band[r * stride + col_off].abs()
+            if v > piv_val {
+                piv_val = v
+                piv_r = r
+            }
+        }
+        if !piv_val.is_finite() || piv_val < 1.0e-12f64 { return .None }
+        if piv_r != k {
+            // Swap rows k and piv_r in shifted band coordinates.
+            let max_c = std.num.min<u64>(n - 1u64, k + 2u64 * half_bw)
+            for c in k..max_c + 1u64 {
+                let off_k = c + half_bw - k
+                let off_p = c + half_bw - piv_r
+                let tmp = band[k * stride + off_k]
+                band[k * stride + off_k] = band[piv_r * stride + off_p]
+                band[piv_r * stride + off_p] = tmp
+            }
+            let tmp_rhs = rhs[k]
+            rhs[k] = rhs[piv_r]
+            rhs[piv_r] = tmp_rhs
+        }
+        let diag = band[k * stride + half_bw]
+        let max_c = std.num.min<u64>(n - 1u64, k + 2u64 * half_bw)
+        for r in k + 1u64..max_r + 1u64 {
+            let off_rk = k + half_bw - r
+            let factor = band[r * stride + off_rk] / diag
+            if factor == 0.0f64 { continue }
+            band[r * stride + off_rk] = 0.0f64
+            for c in k + 1u64..max_c + 1u64 {
+                let off_kc = c + half_bw - k
+                let off_rc = c + half_bw - r
+                band[r * stride + off_rc] = band[r * stride + off_rc] - factor * band[k * stride + off_kc]
+            }
+            rhs[r] = rhs[r].sub(rhs[k].scale(factor))
+        }
+    }
+
+    // Back substitution.
+    let sol: Vec<typeo_core.Vec3> = Vec.filled(n, typeo_core.VEC3_ZERO)
+    for rev in 0..n {
+        let i = n - 1u64 - rev
+        let acc = rhs[i]
+        let max_c = std.num.min<u64>(n - 1u64, i + 2u64 * half_bw)
+        for c in i + 1u64..max_c + 1u64 {
+            let a_ic = band[i * stride + (c + half_bw - i)]
+            if a_ic != 0.0f64 {
+                acc = acc.sub(sol[c].scale(a_ic))
+            }
+        }
+        let diag = band[i * stride + half_bw]
+        if diag.abs() < 1.0e-12f64 { return .None }
+        let p = acc.scale(1.0f64 / diag)
+        if !p.is_finite() { return .None }
+        sol[i] = p
+    }
+    .Some(sol)
+}
+
+/// Attempts smooth C2 cubic B-spline global interpolation (Piegl & Tiller §9.2.1) with chord-length
+/// parameters and averaged knots. Returns `.None` if `pts` has fewer than 4 points, contains sharp
+/// corners/kinks, is ill-conditioned, or exhibits overshoot relative to segment chords.
+priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: f64) -> Option<typeo_core.Curve3D> {
+    if pts.len() < 3u64 || pts.len() > 512u64 { return .None }
+
+    // Deduplicate consecutive near-coincident points while preserving exact endpoints.
+    let q: Vec<typeo_core.Vec3> = Vec.with_capacity(pts.len())
+    q.push(pts[0])
+    for i in 1u64..pts.len() - 1u64 {
+        if pts[i].dist(q[q.len() - 1u64]) > 1.0e-7f64 {
+            q.push(pts[i])
+        }
+    }
+    let last_pt = pts[pts.len() - 1u64]
+    if last_pt.dist(q[q.len() - 1u64]) > 1.0e-7f64 {
+        q.push(last_pt)
+    } else if q.len() >= 2u64 {
+        let li = q.len() - 1u64
+        q[li] = last_pt
+    }
+    let n = q.len()
+    if n < 3u64 { return .None }
+
+    // Reject sharp interior corners (turn > ~28 deg) so smooth interpolation never rings at kinks.
+    for i in 1u64..n - 1u64 {
+        let d_prev = q[i].sub(q[i - 1u64]).normalize()?
+        let d_next = q[i + 1u64].sub(q[i]).normalize()?
+        if d_prev.dot(d_next) < 0.88f64 { return .None }
+    }
+
+    // Chord-length parameterization t[0..n] in [0, 1].
+    let t: Vec<f64> = Vec.with_capacity(n)
+    t.push(0.0f64)
+    for i in 1u64..n {
+        t.push(t[i - 1u64] + q[i].dist(q[i - 1u64]))
+    }
+    let total = t[n - 1u64]
+    if total <= 1.0e-9f64 { return .None }
+    for i in 0..n { t[i] = t[i] / total }
+    t[n - 1u64] = 1.0f64
+    for i in 1u64..n {
+        if t[i] - t[i - 1u64] <= 1.0e-7f64 { return .None }
+    }
+
+    // Exact smooth quadratic Bezier interpolation for 3 smooth points (avoids deg-1 polyline faceting).
+    if n == 3u64 {
+        let u1 = t[1]
+        if u1 < 0.05f64 || u1 > 0.95f64 { return .None }
+        let om = 1.0f64 - u1
+        let denom = 2.0f64 * u1 * om
+        let p1 = q[1].sub(q[0].scale(om * om)).sub(q[2].scale(u1 * u1)).scale(1.0f64 / denom)
+        if !p1.is_finite() { return .None }
+        let seg0 = q[0].dist(q[1])
+        let seg1 = q[1].dist(q[2])
+        let tm0 = 0.5f64 * u1
+        let pm0 = q[0].scale((1.0f64 - tm0) * (1.0f64 - tm0)).add(p1.scale(2.0f64 * tm0 * (1.0f64 - tm0))).add(q[2].scale(tm0 * tm0))
+        let tm1 = 0.5f64 * (u1 + 1.0f64)
+        let pm1 = q[0].scale((1.0f64 - tm1) * (1.0f64 - tm1)).add(p1.scale(2.0f64 * tm1 * (1.0f64 - tm1))).add(q[2].scale(tm1 * tm1))
+        if pm0.dist(q[0].add(q[1]).scale(0.5f64)) > std.f64.max(max_overshoot_mm, 0.25f64 * seg0) { return .None }
+        if pm1.dist(q[1].add(q[2]).scale(0.5f64)) > std.f64.max(max_overshoot_mm, 0.25f64 * seg1) { return .None }
+        let closed = q[0].dist(q[2]) <= 1.0e-7f64 && total > 1.0e-6f64
+        return .Some(typeo_core.Curve3D.BSplineCurve {
+            degree: 2u32,
+            control_points: [q[0], p1, q[2]],
+            weights: [],
+            knots: [0.0f64, 1.0f64],
+            mults: [3u32, 3u32],
+            closed,
+            rational: false,
+        })
+    }
+
+    // Averaged clamped cubic knot vector (Piegl & Tiller Eq. 9.8).
+    let distinct_k: Vec<f64> = Vec.with_capacity(n - 2u64)
+    let mults: Vec<u32> = Vec.with_capacity(n - 2u64)
+    distinct_k.push(0.0f64)
+    mults.push(4u32)
+    for j in 1u64..n - 3u64 {
+        let uk = (t[j] + t[j + 1u64] + t[j + 2u64]) / 3.0f64
+        if uk <= distinct_k[distinct_k.len() - 1u64] + 1.0e-12f64 || uk >= 1.0f64 - 1.0e-12f64 {
+            return .None
+        }
+        distinct_k.push(uk)
+        mults.push(1u32)
+    }
+    distinct_k.push(1.0f64)
+    mults.push(4u32)
+
+    let flat = expand_flat_knots(distinct_k.view_of(), mults.view_of())?
+    if flat.len() != n + 4u64 { return .None }
+
+    // Assemble banded collocation matrix N_{j,3}(t_i) * P_j = Q_i.
+    let half_bw: u64 = 4u64
+    let stride = 3u64 * half_bw + 1u64
+    let band: Vec<f64> = Vec.filled(n * stride, 0.0f64)
+    let rhs: Vec<typeo_core.Vec3> = Vec.with_capacity(n)
+    for i in 0..n { rhs.push(q[i]) }
+
+    for i in 0..n {
+        if i == 0u64 {
+            band[half_bw] = 1.0f64
+        } else if i == n - 1u64 {
+            band[i * stride + half_bw] = 1.0f64
+        } else {
+            let (first_c, bvals) = cubic_basis_at(flat.view_of(), n, t[i])
+            for j in 0..4u64 {
+                let col = first_c + j
+                if col + half_bw < i || col > i + half_bw { return .None }
+                band[i * stride + (col + half_bw - i)] = bvals[j]
+            }
+        }
+    }
+
+    let poles = solve_banded_vec3(n, mut band, half_bw, mut rhs)?
+    // Enforce bit-exact endpoints.
+    poles[0] = q[0]
+    poles[n - 1u64] = q[n - 1u64]
+
+    // Verify zero ringing/overshoot on every segment midpoint.
+    for i in 0..n - 1u64 {
+        let seg_len = q[i].dist(q[i + 1u64])
+        let tm = 0.5f64 * (t[i] + t[i + 1u64])
+        let pm = eval_cubic_bspline(flat.view_of(), poles.view_of(), tm)
+        if !pm.is_finite() { return .None }
+        let chord_mid = q[i].add(q[i + 1u64]).scale(0.5f64)
+        let allowed = std.f64.max(max_overshoot_mm, 0.25f64 * seg_len)
+        if pm.dist(chord_mid) > allowed { return .None }
+    }
+
+    let closed = poles[0].dist(poles[n - 1u64]) <= 1.0e-7f64 && total > 1.0e-6f64
+    .Some(typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32,
+        control_points: poles,
+        weights: [],
+        knots: distinct_k,
+        mults,
+        closed,
+        rational: false,
+    })
+}
+
+/// Builds a chord-length-parameterized `Curve3D.BSplineCurve` from sampled points in mm:
+/// prefers smooth C2 cubic interpolation when >= 4 smooth points pass the overshoot check,
+/// falling back cleanly to exact degree-1 chord-length `BSplineCurve` otherwise.
+pub fn build_chord_bspline_curve(pts: [typeo_core.Vec3], prefer_cubic: bool) -> Option<typeo_core.Curve3D> {
+    if prefer_cubic {
+        if try_build_chord_cubic_bspline(pts, 4.0f64 * INTERSECTION_CHORD_TOL_MM) is .Some(cubic) {
+            return .Some(cubic)
+        }
+    }
+    build_chord_linear_bspline(pts)
+}
+
+/// Projects point `p_init` (in mm) onto `s0 ∩ s1` via damped 2-surface Newton iteration orthogonal
+/// to `N0 x N1`, guarded against near-tangency (`|N0 x N1|^2 < 1e-6`) and large drift (`max_move`).
+pub fn project_onto_surface_intersection(
+    doc: XtDocument,
+    s0: SurfEval,
+    s1: SurfEval,
+    p_init: typeo_core.Vec3,
+    max_move: f64,
+) -> Option<typeo_core.Vec3> {
+    if !p_init.is_finite() || max_move <= 0.0f64 { return .None }
+    let p = p_init
+    let q0 = s0.project_point(doc, p)?
+    let q1 = s1.project_point(doc, p)?
+    let cur_err = std.f64.max(q0.distance, q1.distance)
+    let best_p = p
+    let best_err = cur_err
+    let u0 = q0.u
+    let v0 = q0.v
+    let u1 = q1.u
+    let v1 = q1.v
+
+    for _iter in 0..INTERSECTION_NEWTON_ITERS {
+        if cur_err <= INTERSECTION_NEWTON_TOL_MM { return .Some(p) }
+        let n0 = q0.natural_normal
+        let n1 = q1.natural_normal
+        let d0 = p.sub(q0.point).dot(n0)
+        let d1 = p.sub(q1.point).dot(n1)
+        let c = n0.dot(n1)
+        let det = 1.0f64 - c * c
+
+        let delta: typeo_core.Vec3 = if det >= 1.0e-6f64 {
+            let alpha = (-d0 + c * d1) / det
+            let beta = (-d1 + c * d0) / det
+            n0.scale(alpha).add(n1.scale(beta))
+        } else {
+            // Near-tangent surfaces: average direct projections gently without dividing by tiny det.
+            q0.point.add(q1.point).scale(0.5f64).sub(p)
+        }
+        if !delta.is_finite() { break }
+        let step_norm = delta.norm()
+        if step_norm <= 1.0e-12f64 { break }
+        let clamped_delta = if step_norm > max_move {
+            delta.scale(max_move / step_norm)
+        } else {
+            delta
+        }
+
+        // Backtracking line search ensuring strictly decreasing residual within max_move of p_init.
+        let scale: f64 = 1.0f64
+        let accepted = for _bt in 0..5u64 {
+            let cand = p.add(clamped_delta.scale(scale))
+            if cand.dist(p_init) <= max_move * 1.05f64 {
+                if s0.project_point_with_hint(doc, cand, u0, v0) is .Some(nq0) {
+                    if s1.project_point_with_hint(doc, cand, u1, v1) is .Some(nq1) {
+                        let nerr = std.f64.max(nq0.distance, nq1.distance)
+                        if nerr < cur_err {
+                            p = cand
+                            q0 = move nq0
+                            q1 = move nq1
+                            u0 = q0.u; v0 = q0.v
+                            u1 = q1.u; v1 = q1.v
+                            cur_err = nerr
+                            if nerr < best_err {
+                                best_err = nerr
+                                best_p = cand
+                            }
+                            break true
+                        }
+                    }
+                }
+            }
+            scale *= 0.5f64
+        } else {
+            false
+        }
+        if !accepted { break }
+    }
+    if best_err <= 1.0e-4f64 { .Some(best_p) } else { .None }
+}
+
+/// Reads an `INTERSECTION`'s oriented seed polyline in mm: optional `LIMIT start.hvec[0]` +
+/// `CHART.hvec[0..n]` + optional `LIMIT end.hvec[0]`, returning `(points, chordal_error_mm)`.
+priv fn read_intersection_seed_mm(doc: XtDocument, inter_idx: u32) -> Option<(Vec<typeo_core.Vec3>, f64)> {
+    let node = doc.node_view(inter_idx)?
+    if node.node_type != NT_INTERSECTION { return .None }
+    let ch = doc.node_view(node.ptr("chart"))?
+    let hv = ch.doubles("hvec")?
+    let n_pts = hv.len() / 3u64
+    if n_pts == 0u64 { return .None }
+    let chord_err_mm = (ch.double("chordal_error") ?? 1.0e-4f64).abs() * M_TO_MM
+
+    let raw: Vec<typeo_core.Vec3> = Vec.with_capacity(n_pts + 2u64)
+
+    // Prepend LIMIT start point if present and distinct from chart[0].
+    let start_lim = node.ptr("start")
+    if doc.node_view(start_lim) is .Some(ls) {
+        if ls.doubles("hvec") is .Some(lhv) {
+            if lhv.len() >= 3u64 && !is_null_double(lhv[0]) && !is_null_double(lhv[1]) && !is_null_double(lhv[2]) {
+                let lp = typeo_core.Vec3.new(lhv[0] * M_TO_MM, lhv[1] * M_TO_MM, lhv[2] * M_TO_MM)
+                if lp.is_finite() { raw.push(lp) }
+            }
+        }
+    }
+
+    for i in 0..n_pts {
+        let b = i * 3u64
+        if is_null_double(hv[b]) || is_null_double(hv[b + 1u64]) || is_null_double(hv[b + 2u64]) { continue }
+        let p = typeo_core.Vec3.new(hv[b] * M_TO_MM, hv[b + 1u64] * M_TO_MM, hv[b + 2u64] * M_TO_MM)
+        if !p.is_finite() { continue }
+        if raw.is_empty() || p.dist(raw[raw.len() - 1u64]) > 1.0e-7f64 {
+            raw.push(p)
+        }
+    }
+
+    // Append LIMIT end point if present and distinct from chart[last].
+    let end_lim = node.ptr("end")
+    if doc.node_view(end_lim) is .Some(le) {
+        if le.doubles("hvec") is .Some(lhv) {
+            if lhv.len() >= 3u64 && !is_null_double(lhv[0]) && !is_null_double(lhv[1]) && !is_null_double(lhv[2]) {
+                let lp = typeo_core.Vec3.new(lhv[0] * M_TO_MM, lhv[1] * M_TO_MM, lhv[2] * M_TO_MM)
+                if lp.is_finite() && (raw.is_empty() || lp.dist(raw[raw.len() - 1u64]) > 1.0e-7f64) {
+                    raw.push(lp)
+                }
+            }
+        }
+    }
+
+    if raw.len() < 2u64 { return .None }
+    .Some((raw, chord_err_mm))
+}
+
+/// Projection of point `p` onto a polyline segment `[a, b]` with arc-length offset `s_a`.
+@derive(Copy, Eq, Show)
+priv struct PolyProj {
+    priv seg_idx: u64
+    priv s: f64
+    priv dist: f64
+}
+
+/// Projects `p` onto every segment of `pts` (with cumulative arc lengths `cum_s`), returning all
+/// candidate projections within `min_dist + tol` (always preserving both endpoints on closed loops).
+priv fn project_onto_polyline_candidates(
+    pts: [typeo_core.Vec3],
+    cum_s: [f64],
+    p: typeo_core.Vec3,
+    extra_tol: f64,
+) -> Vec<PolyProj> {
+    let n = pts.len()
+    let all: Vec<PolyProj> = Vec.with_capacity(n)
+    let min_d = std.f64.INFINITY
+
+    for i in 0..n - 1u64 {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let ab = b.sub(a)
+        let len_sq = ab.norm_sq()
+        let u = if len_sq > 1.0e-24f64 {
+            std.f64.clamp(p.sub(a).dot(ab) / len_sq, 0.0f64, 1.0f64)
+        } else {
+            0.0f64
+        }
+        let q = a.add(ab.scale(u))
+        let d = p.dist(q)
+        let s = cum_s[i] + u * (cum_s[i + 1u64] - cum_s[i])
+        if d < min_d { min_d = d }
+        all.push(PolyProj { seg_idx: i, s, dist: d })
+    }
+
+    let cutoff = min_d + extra_tol
+    let out: Vec<PolyProj> = []
+    for cand in all {
+        if cand.dist <= cutoff {
+            out.push(cand)
+        }
+    }
+    // Explicitly include exact s=0 and s=L endpoints when they lie within cutoff (essential for
+    // closed loops whose start/end vertex meets both hvec[0] and hvec[last]!).
+    let d_start = p.dist(pts[0])
+    if d_start <= cutoff {
+        out.push(PolyProj { seg_idx: 0u64, s: 0.0f64, dist: d_start })
+    }
+    let d_end = p.dist(pts[n - 1u64])
+    if d_end <= cutoff {
+        out.push(PolyProj { seg_idx: n - 2u64, s: cum_s[n - 1u64], dist: d_end })
+    }
+    out
+}
+
+/// Extracts the forward sub-polyline of `raw` from arc-length `s_from` to `s_to` (wrapping modulo
+/// `total_len` when `is_closed && s_from > s_to`), snapping exact endpoints to `p_from` and `p_to`.
+priv fn slice_polyline_forward(
+    raw: [typeo_core.Vec3],
+    cum_s: [f64],
+    s_from: f64,
+    s_to: f64,
+    is_closed: bool,
+    p_from: typeo_core.Vec3,
+    p_to: typeo_core.Vec3,
+) -> Vec<typeo_core.Vec3> {
+    let n = raw.len()
+    let total = cum_s[n - 1u64]
+    let out: Vec<typeo_core.Vec3> = []
+    out.push(p_from)
+
+    let arc_len = if s_to >= s_from { s_to - s_from } else { (total - s_from) + s_to }
+    let end_eps = std.f64.min(1.0e-4f64, 0.01f64 * arc_len)
+
+    if s_to >= s_from {
+        for i in 0..n {
+            if cum_s[i] > s_from + end_eps && cum_s[i] < s_to - end_eps {
+                let pt = raw[i]
+                if pt.dist(out[out.len() - 1u64]) > 1.0e-5f64 && pt.dist(p_to) > 1.0e-5f64 {
+                    out.push(pt)
+                }
+            }
+        }
+    } else if is_closed {
+        // Wrap around the closed seam: (s_from .. total] then [0 .. s_to).
+        for i in 0..n {
+            if cum_s[i] > s_from + end_eps && cum_s[i] < total - 1.0e-7f64 {
+                let pt = raw[i]
+                if pt.dist(out[out.len() - 1u64]) > 1.0e-5f64 && pt.dist(p_to) > 1.0e-5f64 {
+                    out.push(pt)
+                }
+            }
+        }
+        // Include seam vertex raw[0] if not coincident with p_from or p_to.
+        if s_from < total - end_eps && s_to > end_eps {
+            let seam = raw[0]
+            if seam.dist(out[out.len() - 1u64]) > 1.0e-5f64 && seam.dist(p_to) > 1.0e-5f64 {
+                out.push(seam)
+            }
+        }
+        for i in 1u64..n {
+            if cum_s[i] < s_to - end_eps {
+                let pt = raw[i]
+                if pt.dist(out[out.len() - 1u64]) > 1.0e-5f64 && pt.dist(p_to) > 1.0e-5f64 {
+                    out.push(pt)
+                }
+            }
+        }
+    }
+
+    out.push(p_to)
+    out
+}
+
+/// Trims an `INTERSECTION`'s oriented `LIMIT + CHART` seed polyline to the exact forward sub-arc
+/// `[p_from -> p_to]` (or full rotated closed loop when `p_from == p_to`).
+///
+/// Correctly resolves closed/looping charts where `p_from` matches both `raw[0]` and `raw[last]`
+/// (such as `c-5212044-01-o-3d` `EDGE#3946` / `INTERSECTION#3945`) by enforcing forward arc-length
+/// ordering along the oriented chart rather than picking the complementary 270° arc.
+pub fn trim_intersection_seed(
+    raw: [typeo_core.Vec3],
+    chord_err_mm: f64,
+    p_from: typeo_core.Vec3,
+    p_to: typeo_core.Vec3,
+) -> Vec<typeo_core.Vec3> {
+    let n = raw.len()
+    if n < 2u64 { return [p_from, p_to] }
+
+    let cum_s: Vec<f64> = Vec.with_capacity(n)
+    cum_s.push(0.0f64)
+    for i in 1u64..n {
+        cum_s.push(cum_s[i - 1u64] + raw[i].dist(raw[i - 1u64]))
+    }
+    let total = cum_s[n - 1u64]
+    if total <= 1.0e-9f64 { return [p_from, p_to] }
+
+    let close_tol = std.f64.max(1.0e-2f64, 2.5f64 * chord_err_mm)
+    let is_closed = raw[0].dist(raw[n - 1u64]) <= close_tol && total > close_tol
+    let extra_tol = std.f64.max(0.05f64, 0.5f64 * chord_err_mm)
+
+    // Case 1: closed single-vertex loop edge (`p_from ≈ p_to`).
+    if p_from.dist(p_to) <= 1.0e-6f64 {
+        if !is_closed {
+            let out: Vec<typeo_core.Vec3> = Vec.with_capacity(n)
+            out.push(p_from)
+            for i in 1u64..n - 1u64 { out.push(raw[i]) }
+            out.push(p_to)
+            return out
+        }
+        // Rotate closed chart to start and end cleanly at `p_from`.
+        let cands = project_onto_polyline_candidates(raw, cum_s.view_of(), p_from, 1.0e-6f64)
+        let s_seam = if !cands.is_empty() { cands[0].s } else { 0.0f64 }
+        let out: Vec<typeo_core.Vec3> = []
+        out.push(p_from)
+        let end_eps = 1.0e-4f64
+        for i in 0..n - 1u64 {
+            if cum_s[i] > s_seam + end_eps {
+                let pt = raw[i]
+                if pt.dist(out[out.len() - 1u64]) > 1.0e-5f64 { out.push(pt) }
+            }
+        }
+        for i in 0..n - 1u64 {
+            if cum_s[i] < s_seam - end_eps {
+                let pt = raw[i]
+                if pt.dist(out[out.len() - 1u64]) > 1.0e-5f64 && pt.dist(p_to) > 1.0e-5f64 { out.push(pt) }
+            }
+        }
+        out.push(p_to)
+        return out
+    }
+
+    // Case 2: open edge (`p_from != p_to`). Find best forward pair `(s_from, s_to)`.
+    let from_cands = project_onto_polyline_candidates(raw, cum_s.view_of(), p_from, extra_tol)
+    let to_cands = project_onto_polyline_candidates(raw, cum_s.view_of(), p_to, extra_tol)
+    let chord_dist = p_from.dist(p_to)
+
+    let found_fwd: bool = false
+    let best_sf: f64 = 0.0f64
+    let best_st: f64 = total
+    let best_score: f64 = std.f64.INFINITY
+
+    for cf in from_cands {
+        for ct in to_cands {
+            let valid_arc: bool = if ct.s > cf.s + 1.0e-9f64 {
+                true
+            } else if is_closed && cf.s > ct.s + 1.0e-9f64 {
+                true
+            } else {
+                false
+            }
+            if !valid_arc { continue }
+            let arc_len = if ct.s >= cf.s { ct.s - cf.s } else { (total - cf.s) + ct.s }
+            // Arc length along the curve cannot be dramatically shorter than the straight chord.
+            if arc_len < chord_dist * 0.5f64 && arc_len < total - 1.0e-6f64 { continue }
+            let wrap_pen = if ct.s < cf.s { 1.0e-3f64 } else { 0.0f64 }
+            let score = (cf.dist + ct.dist) * 100.0f64 + arc_len * 1.0e-4f64 + wrap_pen
+            if !found_fwd || score < best_score {
+                found_fwd = true
+                best_score = score
+                best_sf = cf.s
+                best_st = ct.s
+            }
+        }
+    }
+
+    if found_fwd {
+        return slice_polyline_forward(raw, cum_s.view_of(), best_sf, best_st, is_closed, p_from, p_to)
+    }
+
+    // Fallback for short single-segment or inverted open charts: pick nearest single projections.
+    let sf = if !from_cands.is_empty() { from_cands[0].s } else { 0.0f64 }
+    let st = if !to_cands.is_empty() { to_cands[0].s } else { total }
+    if sf <= st {
+        return slice_polyline_forward(raw, cum_s.view_of(), sf, st, false, p_from, p_to)
+    }
+    if !is_closed {
+        // Open chart running opposite to expected order: slice [st, sf] and reverse so endpoints match.
+        let rev_pts = slice_polyline_forward(raw, cum_s.view_of(), st, sf, false, p_to, p_from)
+        rev_pts.reverse()
+        return rev_pts
+    }
+    [p_from, p_to]
+}
+
+/// Recursively subdivides chord `[a, b]` onto `s0 ∩ s1` until chord deviation <= `INTERSECTION_CHORD_TOL_MM`.
+priv fn subdivide_intersection_segment(
+    doc: XtDocument,
+    s0: SurfEval,
+    s1: SurfEval,
+    a: typeo_core.Vec3,
+    b: typeo_core.Vec3,
+    depth: u64,
+    mut out: Vec<typeo_core.Vec3>,
+) {
+    let seg_len = a.dist(b)
+    if depth >= INTERSECTION_MAX_SUBDIV_DEPTH
+        || seg_len <= 1.0e-4f64
+        || out.len() >= INTERSECTION_MAX_POINTS
+    {
+        out.push(b)
+        return
+    }
+    let mid_chord = a.add(b).scale(0.5f64)
+    let max_move = 0.45f64 * seg_len
+    let .Some(mid_exact) = project_onto_surface_intersection(doc, s0, s1, mid_chord, max_move) else {
+        out.push(b)
+        return
+    }
+    // Reject sideways slide along near-tangent grazing curves.
+    if mid_exact.dist(a) >= 0.90f64 * seg_len || mid_exact.dist(b) >= 0.90f64 * seg_len {
+        out.push(b)
+        return
+    }
+    let dev = mid_exact.dist(mid_chord)
+    if dev <= INTERSECTION_CHORD_TOL_MM && (seg_len <= 2.0f64 || dev <= 1.0e-6f64) {
+        if dev > 1.0e-5f64 && depth == 0u64 && out.len() + 2u64 < INTERSECTION_MAX_POINTS {
+            out.push(mid_exact)
+        }
+        out.push(b)
+        return
+    }
+    subdivide_intersection_segment(doc, s0, s1, a, mid_exact, depth + 1u64, mut out)
+    subdivide_intersection_segment(doc, s0, s1, mid_exact, b, depth + 1u64, mut out)
+}
+
+/// Refines interior points of `seed` onto `s0 ∩ s1` and adaptively subdivides long/curved chords
+/// to `< 5e-4 mm`, preserving exact endpoints `seed[0]` and `seed[last]`.
+pub fn refine_intersection_points(
+    doc: XtDocument,
+    s0: SurfEval,
+    s1: SurfEval,
+    seed: [typeo_core.Vec3],
+    chord_err_mm: f64,
+) -> Vec<typeo_core.Vec3> {
+    let n = seed.len()
+    if n < 2u64 {
+        let copy: Vec<typeo_core.Vec3> = []
+        for p in seed { copy.push(p) }
+        return copy
+    }
+    // Step 1: tighten interior seed points onto S0 ∩ S1.
+    let tight: Vec<typeo_core.Vec3> = Vec.with_capacity(n)
+    tight.push(seed[0])
+    let max_pt_move = std.f64.max(0.25f64, 2.0f64 * chord_err_mm)
+    for i in 1u64..n - 1u64 {
+        let local_cap = std.f64.min(
+            max_pt_move,
+            0.45f64 * std.f64.min(seed[i].dist(seed[i - 1u64]), seed[i].dist(seed[i + 1u64])),
+        )
+        let refined = if local_cap > 1.0e-6f64 {
+            project_onto_surface_intersection(doc, s0, s1, seed[i], local_cap) ?? seed[i]
+        } else {
+            seed[i]
+        }
+        tight.push(refined)
+    }
+    tight.push(seed[n - 1u64])
+
+    // Step 2: adaptive midpoint subdivision to INTERSECTION_CHORD_TOL_MM.
+    let out: Vec<typeo_core.Vec3> = Vec.with_capacity(n * 2u64)
+    out.push(tight[0])
+    for i in 0..tight.len() - 1u64 {
+        subdivide_intersection_segment(doc, s0, s1, tight[i], tight[i + 1u64], 0u64, mut out)
+    }
+    out
+}
+
+/// Unwraps a curve index if it is an `NT_INTERSECTION` or a `NT_TRIMMED_CURVE` chain over one.
+/// Returns `(inter_idx, combined_sense)`.
+priv fn unwrap_intersection_curve(doc: XtDocument, curve_idx: u32) -> Option<(u32, u8)> {
+    let cur = curve_idx
+    let combined: u8 = '+'
+    for _step in 0..MAX_RECURSION_DEPTH {
+        let .Some(node) = doc.node_view(cur) else { return .None }
+        let s = sense_byte(node)
+        if s == '-' { combined = if combined == '+' { '-' } else { '+' } }
+        if node.node_type == NT_INTERSECTION {
+            return .Some((cur, combined))
+        }
+        if node.node_type != NT_TRIMMED_CURVE { return .None }
+        let next = node.ptr("basis_curve")
+        if next == 0u32 || next == cur { return .None }
+        cur = next
+    }
+    .None
+}
+
+/// Builds a per-edge trimmed, `S0 ∩ S1`-refined, chord-length `BSplineCurve` wrapped in
+/// `Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback }` for an `NT_INTERSECTION` edge.
+priv fn build_intersection_curve_for_edge(
+    doc: XtDocument,
+    inter_idx: u32,
+    combined_sense: u8,
+    edge_ends: Option<(typeo_core.Vec3, typeo_core.Vec3)>,
+    mut ctx: BrepCtx,
+) -> typeo_core.Curve3DId {
+    let fallback: Option<typeo_core.Curve3DId> = if read_intersection_seed_mm(doc, inter_idx) is .Some((raw, chord_err_mm)) {
+        // Trim per-edge in INTERSECTION's forward direction (when combined_sense == '-', the edge
+        // traverses the intersection backwards, so the curve itself runs end_vertex -> start_vertex).
+        let trimmed: Vec<typeo_core.Vec3> = match edge_ends {
+            .Some((sv_pt, ev_pt)) => {
+                let (p_from, p_to) = if combined_sense == '-' { (ev_pt, sv_pt) } else { (sv_pt, ev_pt) }
+                trim_intersection_seed(raw.view_of(), chord_err_mm, p_from, p_to)
+            },
+            .None => raw,
+        }
+
+        // Refine onto BLEND_BOUND contact surface (Law 5) or surface[0] ∩ surface[1] via cached SurfEval.
+        let refined: Vec<typeo_core.Vec3> = if doc.node_view(inter_idx) is .Some(inode) {
+            let s0_idx = inode.ptr_at("surface", 0u64)
+            let s1_idx = inode.ptr_at("surface", 1u64)
+            if try_refine_blend_bound_points(doc, mut ctx.blend_cache, s0_idx, s1_idx, trimmed.view_of(), edge_ends.is_some()) is .Some(bb_pts) {
+                bb_pts
+            } else {
+                let active = make_visited_set()
+                let ok0 = ensure_surf(doc, mut ctx.blend_cache, s0_idx, 0u64, mut active)
+                let ok1 = ok0 && ensure_surf(doc, mut ctx.blend_cache, s1_idx, 0u64, mut active)
+                if ok1 {
+                    let s0_v = ctx.blend_cache.surfs.get_view(s0_idx)
+                    let s1_v = ctx.blend_cache.surfs.get_view(s1_idx)
+                    match (s0_v, s1_v) {
+                        (.Some(s0), .Some(s1)) => refine_intersection_points(doc, s0, s1, trimmed.view_of(), chord_err_mm),
+                        _ => trimmed,
+                    }
+                } else {
+                    trimmed
+                }
+            }
+        } else {
+            trimmed
+        }
+
+        if build_chord_bspline_curve(refined.view_of(), true) is .Some(c3d) {
+            .Some(ctx.model.add_curve_3d(move c3d))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    if !ctx.warned_intersections.contains(inter_idx) {
+        ctx.warned_intersections.insert(inter_idx, ())
+        ctx.model.diagnostics.push(
+            typeo_core.Diagnostic.warn(
+                "PARASOLID_PROCEDURAL_ENTITY",
+                "procedural Parasolid curve INTERSECTION mapped to ProceduralApprox",
+            ).with_entity(inter_idx.to_u64()),
+        )
+    }
+    ctx.model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback })
+}

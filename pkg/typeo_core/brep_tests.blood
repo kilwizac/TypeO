@@ -76,3 +76,38 @@ test "vertex_overlap separates an edited copy of a body from a separate body" {
     assert BRepModel.new(true).vertex_overlap(original) == 0.0f64
     assert original.vertex_overlap(BRepModel.new(true)) == 0.0f64
 }
+
+test "BRepModel.validate checks Surface.Offset bounds, finiteness, and cycles" {
+    // 1. Valid single and nested offset chain passes cleanly.
+    let ok = BRepModel.new(true)
+    let p = ok.add_surface(Surface.Plane { frame: Axis2Placement3D.standard() })
+    let o1 = ok.add_surface(Surface.Offset { basis: p, distance: 2.5f64 })
+    let _o2 = ok.add_surface(Surface.Offset { basis: o1, distance: -1.0f64 })
+    assert ok.validate().is_empty()
+
+    // 2. Out-of-bounds basis and non-finite distance are rejected.
+    let bad_ref = BRepModel.new(true)
+    let _ = bad_ref.add_surface(Surface.Offset { basis: SurfaceId { index: 42u32 }, distance: std.f64.NAN })
+    let d_ref = bad_ref.validate()
+    assert d_ref.error_count() == 2u64
+    assert d_ref.entries[0].code == "brep.bad_offset_distance"
+    assert d_ref.entries[1].code == "brep.bad_offset_surface"
+
+    // 3. Self-cycle (0 -> 0) is rejected.
+    let self_cyc = BRepModel.new(true)
+    let _ = self_cyc.add_surface(Surface.Offset { basis: SurfaceId { index: 0u32 }, distance: 1.0f64 })
+    let d_self = self_cyc.validate()
+    assert d_self.error_count() == 1u64
+    assert d_self.entries[0].code == "brep.cyclic_offset_surface"
+
+    // 4. Mutual 2-cycle (0 -> 1 -> 0) and lasso cycle (0 -> 1 -> 2 -> 1) are rejected.
+    let lasso = BRepModel.new(true)
+    let _ = lasso.add_surface(Surface.Offset { basis: SurfaceId { index: 1u32 }, distance: 1.0f64 })
+    let _ = lasso.add_surface(Surface.Offset { basis: SurfaceId { index: 2u32 }, distance: 2.0f64 })
+    let _ = lasso.add_surface(Surface.Offset { basis: SurfaceId { index: 1u32 }, distance: 3.0f64 })
+    let d_lasso = lasso.validate()
+    assert d_lasso.error_count() == 3u64
+    for entry in d_lasso.entries {
+        assert entry.code == "brep.cyclic_offset_surface"
+    }
+}

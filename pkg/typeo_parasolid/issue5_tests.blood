@@ -1,0 +1,621 @@
+/// Unit tests for Issue #5 geometry fixes:
+/// 1. Reusable pure-Blood `SurfEval` evaluation and closest-point projection across all 9 surface types
+/// 2. Closed/looping `INTERSECTION` per-edge trimming, shared intersections, `TRIMMED_CURVE` wrapping,
+///    and `S0 ∩ S1` damped Newton refinement + adaptive subdivision
+/// 3. Tolerant-edge `SP_CURVE` endpoint snapping, chord-length B-spline parameterization, and sense rules
+/// 4. Periodic & unclamped NURBS clamping (`B_SURFACE` & `B_CURVE`) via exact Boehm knot insertion
+/// 5. `planar_loop_aabb_area` unwrapping `Curve3D.ProceduralApprox`
+namespace typeo_parasolid
+
+priv fn emit_cone_node(
+    mut b: XtBuilder,
+    idx: u32,
+    sense: u8,
+    p: typeo_core.Vec3,
+    ax: typeo_core.Vec3,
+    r_m: f64,
+    half_angle_rad: f64,
+    xref: typeo_core.Vec3,
+) {
+    xt_begin_node(mut b, NT_CONE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, p.x, p.y, p.z)
+    xt_vec3(mut b, ax.x, ax.y, ax.z)
+    xt_f64(mut b, r_m)
+    xt_f64(mut b, half_angle_rad.sin())
+    xt_f64(mut b, half_angle_rad.cos())
+    xt_vec3(mut b, xref.x, xref.y, xref.z)
+}
+
+priv fn emit_sphere_node(
+    mut b: XtBuilder,
+    idx: u32,
+    sense: u8,
+    c: typeo_core.Vec3,
+    r_m: f64,
+) {
+    xt_begin_node(mut b, NT_SPHERE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, c.x, c.y, c.z)
+    xt_f64(mut b, r_m)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+}
+
+priv fn emit_torus_node(
+    mut b: XtBuilder,
+    idx: u32,
+    sense: u8,
+    c: typeo_core.Vec3,
+    r_maj_m: f64,
+    r_min_m: f64,
+) {
+    xt_begin_node(mut b, NT_TORUS, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, c.x, c.y, c.z)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, r_maj_m)
+    xt_f64(mut b, r_min_m)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+}
+
+priv fn emit_limit_node(mut b: XtBuilder, idx: u32, kind: u8, pts_m: [typeo_core.Vec3]) {
+    xt_begin_node(mut b, NT_LIMIT, .Some(pts_m.len().to_u32()), idx)
+    b.w.push_u8(kind)
+    for p in pts_m {
+        xt_vec3(mut b, p.x, p.y, p.z)
+    }
+}
+
+priv fn emit_chart_node(mut b: XtBuilder, idx: u32, chord_err_m: f64, pts_m: [typeo_core.Vec3]) {
+    xt_begin_node(mut b, NT_CHART, .Some(pts_m.len().to_u32()), idx)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 1.0f64)
+    b.w.push_u32_be(pts_m.len().to_u32())
+    xt_f64(mut b, chord_err_m)
+    xt_f64(mut b, 0.1f64)
+    xt_f64(mut b, 1.0e-6f64)
+    xt_f64(mut b, 1.0e-6f64)
+    for p in pts_m {
+        xt_vec3(mut b, p.x, p.y, p.z)
+    }
+}
+
+test "SurfEval evaluates and projects accurately across all 9 Parasolid surface types and offsets" {
+    let b = xt_builder_new()
+    // 10: PLANE z=0, sense '-'
+    emit_plane(mut b, 10u32, '-', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    // 11: CYLINDER R=10mm along Z, sense '+'
+    emit_cylinder(mut b, 11u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    // 12: CONE R=5mm at z=0, half-angle=30 deg along Z, sense '+'
+    emit_cone_node(mut b, 12u32, '+', typeo_core.VEC3_ZERO, typeo_core.VEC3_Z, 0.005f64, std.f64.PI / 6.0f64, typeo_core.VEC3_X)
+    // 13: SPHERE R=8mm at origin, sense '+'
+    emit_sphere_node(mut b, 13u32, '+', typeo_core.VEC3_ZERO, 0.008f64)
+    // 14: TORUS Rmaj=15mm, Rmin=4mm at origin, sense '+'
+    emit_torus_node(mut b, 14u32, '+', typeo_core.VEC3_ZERO, 0.015f64, 0.004f64)
+    // 15: B_SURFACE parabolic arch P(u,v) = (40u, 20v, 20v(1-v))
+    xt_begin_node(mut b, NT_B_SURFACE, .None, 15u32)
+    xt_common_geom(mut b, 15i32, '+')
+    xt_ptr(mut b, 16u32); xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_SURF, .None, 16u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u16_be(1u16); b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32); b.w.push_u32_be(3u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u32_be(2u32); b.w.push_u32_be(2u32)
+    for _ in 0..4u64 { b.w.push_u8(0u8) }
+    b.w.push_u16_be(3u16)
+    xt_ptr(mut b, 17u32); xt_ptr(mut b, 18u32); xt_ptr(mut b, 19u32); xt_ptr(mut b, 20u32); xt_ptr(mut b, 20u32)
+    emit_bspline_vertices(mut b, 17u32, [
+        0.0f64, 0.0f64, 0.0f64,   0.0f64, 0.01f64, 0.01f64,   0.0f64, 0.02f64, 0.0f64,
+        0.04f64, 0.0f64, 0.0f64,  0.04f64, 0.01f64, 0.01f64,  0.04f64, 0.02f64, 0.0f64,
+    ])
+    emit_knot_mult(mut b, 18u32, [2i16, 2i16])
+    emit_knot_mult(mut b, 19u32, [3i16, 3i16])
+    emit_knot_set(mut b, 20u32, [0.0f64, 1.0f64])
+    // 21: SWEPT_SURF over CIRCLE R=10mm ('+') with non-1 scale=0.0005 (must NOT shrink v!)
+    emit_circle(mut b, 22u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.010f64)
+    xt_begin_node(mut b, NT_SWEPT_SURF, .None, 21u32)
+    xt_common_geom(mut b, 21i32, '+')
+    xt_ptr(mut b, 22u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 0.0005f64)
+    // 23: OFFSET_SURF(+2mm, sense '+') over SWEPT_SURF 21 -> R = 12mm
+    emit_offset_surf(mut b, 23u32, '+', 21u32, 0.002f64)
+    // 24: SPUN_SURF over LINE x=0.01 along Z
+    emit_line(mut b, 25u32, '+', 0.010f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    xt_begin_node(mut b, NT_SPUN_SURF, .None, 24u32)
+    xt_common_geom(mut b, 24i32, '+')
+    xt_ptr(mut b, 25u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut b, 0.010f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.010f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, std.f64.TAU)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 1.0f64)
+    // 26: OFFSET_SURF(+3mm, sense '+') over PLANE 10 ('-') => shifted to z = -3mm
+    emit_offset_surf(mut b, 26u32, '+', 10u32, 0.003f64)
+    // 27: cyclic OFFSET_SURF (27 -> 27) returns .None
+    emit_offset_surf(mut b, 27u32, '+', 27u32, 0.001f64)
+
+    let doc = parse_xt(xt_finish(move b).view_of())?
+
+    // Plane (sense '-'): effective normal is -Z.
+    let .Some(s_pl) = SurfEval.from_xt(doc, 10u32) else { assert false; return }
+    let .Some(p_pl) = s_pl.project_point(doc, typeo_core.Vec3.new(3.0f64, 4.0f64, 7.0f64)) else { assert false; return }
+    assert p_pl.point.approx_eq(typeo_core.Vec3.new(3.0f64, 4.0f64, 0.0f64), 1.0e-9f64)
+    assert p_pl.normal.approx_eq(typeo_core.VEC3_Z.neg(), 1.0e-9f64)
+    assert (p_pl.signed_distance - (-7.0f64)).abs() < 1.0e-9f64
+
+    // Cylinder R=10mm
+    let .Some(s_cyl) = SurfEval.from_xt(doc, 11u32) else { assert false; return }
+    let .Some(p_cyl) = s_cyl.project_point(doc, typeo_core.Vec3.new(15.0f64, 0.0f64, 8.0f64)) else { assert false; return }
+    assert p_cyl.point.approx_eq(typeo_core.Vec3.new(10.0f64, 0.0f64, 8.0f64), 1.0e-9f64)
+    assert (p_cyl.distance - 5.0f64).abs() < 1.0e-9f64
+
+    // Cone R=5mm, half-angle=30deg: point on surface at u=0, v=0.01m has r = 5 + 10*tan(30), z=10
+    let .Some(s_cone) = SurfEval.from_xt(doc, 12u32) else { assert false; return }
+    let .Some((cone_pt, cone_n)) = s_cone.point_and_normal(doc, 0.0f64, 0.010f64) else { assert false; return }
+    let .Some(p_cone) = s_cone.project_point(doc, cone_pt.add(cone_n.scale(2.5f64))) else { assert false; return }
+    assert p_cone.point.approx_eq(cone_pt, 1.0e-9f64)
+    assert (p_cone.signed_distance - 2.5f64).abs() < 1.0e-9f64
+
+    // Sphere R=8mm
+    let .Some(s_sph) = SurfEval.from_xt(doc, 13u32) else { assert false; return }
+    let .Some(p_sph) = s_sph.project_point(doc, typeo_core.Vec3.new(0.0f64, 12.0f64, 0.0f64)) else { assert false; return }
+    assert p_sph.point.approx_eq(typeo_core.Vec3.new(0.0f64, 8.0f64, 0.0f64), 1.0e-9f64)
+    assert (p_sph.distance - 4.0f64).abs() < 1.0e-9f64
+
+    // Torus Rmaj=15, Rmin=4
+    let .Some(s_tor) = SurfEval.from_xt(doc, 14u32) else { assert false; return }
+    let .Some(p_tor) = s_tor.project_point(doc, typeo_core.Vec3.new(21.0f64, 0.0f64, 0.0f64)) else { assert false; return }
+    assert p_tor.point.approx_eq(typeo_core.Vec3.new(19.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+    assert (p_tor.distance - 2.0f64).abs() < 1.0e-9f64
+
+    // B_SURFACE peak at u=0.5, v=0.5 is (20, 10, 5) with normal +Z
+    let .Some(s_bs) = SurfEval.from_xt(doc, 15u32) else { assert false; return }
+    let .Some(p_bs) = s_bs.project_point(doc, typeo_core.Vec3.new(20.0f64, 10.0f64, 7.0f64)) else { assert false; return }
+    assert p_bs.point.approx_eq(typeo_core.Vec3.new(20.0f64, 10.0f64, 5.0f64), 1.0e-6f64)
+    assert (p_bs.distance - 2.0f64).abs() < 1.0e-6f64
+
+    // SWEPT_SURF (scale=0.0005 must NOT shrink v!) and OFFSET_SURF(+2mm) over SWEPT_SURF -> R=12mm
+    let .Some(s_sw) = SurfEval.from_xt(doc, 21u32) else { assert false; return }
+    let .Some(sw_pt) = s_sw.point(doc, 0.0f64, 0.005f64) else { assert false; return }
+    assert sw_pt.approx_eq(typeo_core.Vec3.new(10.0f64, 0.0f64, 5.0f64), 1.0e-9f64)
+    let .Some(s_off_sw) = SurfEval.from_xt(doc, 23u32) else { assert false; return }
+    let .Some(p_osw) = s_off_sw.project_point(doc, typeo_core.Vec3.new(16.0f64, 0.0f64, 9.0f64)) else { assert false; return }
+    assert p_osw.point.approx_eq(typeo_core.Vec3.new(12.0f64, 0.0f64, 9.0f64), 1.0e-6f64)
+    assert (p_osw.distance - 4.0f64).abs() < 1.0e-6f64
+
+    // SPUN_SURF (vertical line x=10mm revolved around Z -> cylinder R=10mm)
+    let .Some(s_sp) = SurfEval.from_xt(doc, 24u32) else { assert false; return }
+    let .Some(p_sp) = s_sp.project_point(doc, typeo_core.Vec3.new(0.0f64, 14.0f64, 6.0f64)) else { assert false; return }
+    assert p_sp.point.approx_eq(typeo_core.Vec3.new(0.0f64, 10.0f64, 6.0f64), 1.0e-6f64)
+
+    // OFFSET_SURF over '-' Plane shifts to z = -3mm
+    let .Some(s_opl) = SurfEval.from_xt(doc, 26u32) else { assert false; return }
+    let .Some(p_opl) = s_opl.project_point(doc, typeo_core.Vec3.new(1.0f64, 2.0f64, 5.0f64)) else { assert false; return }
+    assert p_opl.point.approx_eq(typeo_core.Vec3.new(1.0f64, 2.0f64, -3.0f64), 1.0e-9f64)
+
+    // Cyclic OFFSET_SURF returns .None cleanly
+    assert SurfEval.from_xt(doc, 27u32) is .None
+}
+
+test "closed tangent INTERSECTION trims to forward 90-degree sub-arc and refines onto S0 ∩ S1" {
+    // Reproduces c-5212044-01-o-3d EDGE#3946 / INTERSECTION#3945:
+    //   S0: Cylinder R=6.35mm, axis +X, p=(-10.6426, 9.906, 1.397)
+    //   S1: Cylinder R=0.508mm, axis +Y, p=(-10.6426, 20.828, -4.445)
+    //   Tangent at V_start = (-10.6426, 9.906, -4.953), V_end = (-10.1346, 7.41732, -4.445).
+    //   Full 360-degree CHART wraps around the back (x down to -11.138mm); edge must keep ONLY
+    //   the 90-degree forward sub-arc (x in [-10.65, -10.13]) and refine onto both cylinders!
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 51u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+
+    // Two-fin loop: fin 12 carries edge 14 (V30 -> V31, sense '+'), dummy fin 13 closes back to V30
+    emit_fin(mut b, 12u32, 11u32, 13u32, 13u32, 31u32, 0u32, 14u32, 0u32, '+')
+    emit_fin(mut b, 13u32, 11u32, 12u32, 12u32, 30u32, 0u32, 0u32, 0u32, '+')
+    emit_point(mut b, 32u32, -0.0106426f64, 0.009906f64, -0.004953f64)
+    emit_point(mut b, 33u32, -0.0101346f64, 0.00741731842133f64, -0.004445f64)
+    emit_vertex(mut b, 30u32, 32u32, 1.0e-6f64)
+    emit_vertex(mut b, 31u32, 33u32, 1.0e-6f64)
+    emit_edge(mut b, 14u32, 12u32, 60u32, 1.0e-6f64)
+
+    emit_cylinder(mut b, 50u32, '+', -0.0106426f64, 0.009906f64, 0.001397f64, 1.0f64, 0.0f64, 0.0f64, 0.00635f64, 0.0f64, 0.0f64, -1.0f64)
+    emit_cylinder(mut b, 51u32, '+', -0.0106426f64, 0.020828f64, -0.004445f64, 0.0f64, 1.0f64, 0.0f64, 0.000508f64, 0.0f64, 0.0f64, 1.0f64)
+
+    xt_begin_node(mut b, NT_INTERSECTION, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '+')
+    xt_ptr(mut b, 50u32)
+    xt_ptr(mut b, 51u32)
+    xt_ptr(mut b, 61u32)
+    xt_ptr(mut b, 62u32)
+    xt_ptr(mut b, 63u32)
+
+    let v_start_m = typeo_core.Vec3.new(-0.0106426f64, 0.009906f64, -0.004953f64)
+    let h0 = typeo_core.Vec3.new(-0.01063826f64, 0.00989066f64, -0.00495298f64)
+    let h14 = typeo_core.Vec3.new(-0.01064694f64, 0.00989066f64, -0.00495298f64)
+    emit_chart_node(mut b, 61u32, 0.0003146f64, [
+        h0,
+        typeo_core.Vec3.new(-0.01037129f64, 0.00891050f64, -0.00487448f64),
+        typeo_core.Vec3.new(-0.01013783f64, 0.00755620f64, -0.00450223f64),
+        typeo_core.Vec3.new(-0.01019585f64, 0.00691260f64, -0.00420318f64),
+        typeo_core.Vec3.new(-0.01062523f64, 0.00646104f64, -0.00393730f64),
+        typeo_core.Vec3.new(-0.01113846f64, 0.00717269f64, -0.00433462f64),
+        typeo_core.Vec3.new(-0.01109225f64, 0.00806871f64, -0.00468139f64),
+        h14,
+    ])
+    emit_limit_node(mut b, 62u32, 'T', [v_start_m, h0])
+    emit_limit_node(mut b, 63u32, 'T', [v_start_m, h14])
+
+    let raw = xt_finish(move b)
+    let doc = parse_xt(raw.view_of())?
+    let model = xt_to_brep(doc)?
+    assert model.validate().is_empty()
+
+    let .Some(cid) = model.edges[0].curve else { assert false; return }
+    let .ProceduralApprox { kind, fallback: .Some(fb_id) } = model.curves_3d[cid.to_u64()] else {
+        assert false
+        return
+    }
+    assert kind == "INTERSECTION"
+    let .BSplineCurve { degree, control_points, knots, mults, .. } = model.curves_3d[fb_id.to_u64()] else {
+        assert false
+        return
+    }
+    assert degree == 3u32 || degree == 1u32
+    assert control_points.len() >= 5u64
+    // Exact endpoints snapped to start_vertex and end_vertex.
+    let sv_mm = typeo_core.Vec3.new(-10.6426f64, 9.906f64, -4.953f64)
+    let ev_mm = typeo_core.Vec3.new(-10.1346f64, 7.41731842133f64, -4.445f64)
+    assert control_points[0].approx_eq(sv_mm, 1.0e-9f64)
+    assert control_points[control_points.len() - 1u64].approx_eq(ev_mm, 1.0e-9f64)
+
+    // Evaluate along [0, 1]: must stay strictly on the 90-degree front arc (x >= -10.66mm) and
+    // lie within 1e-3 mm of BOTH intersecting cylinders!
+    let .Some(s0) = SurfEval.from_xt(doc, 50u32) else { assert false; return }
+    let .Some(s1) = SurfEval.from_xt(doc, 51u32) else { assert false; return }
+    for i in 0..33u64 {
+        let t = i.to_f64() / 32.0f64
+        let pt = eval_bspline_curve3d(degree, control_points.view_of(), knots.view_of(), mults.view_of(), t)
+        assert pt.x >= -10.66f64 && pt.x <= -10.12f64
+        let .Some(p0) = s0.project_point(doc, pt) else { assert false; return }
+        let .Some(p1) = s1.project_point(doc, pt) else { assert false; return }
+        assert p0.distance < 1.0e-3f64
+        assert p1.distance < 1.0e-3f64
+    }
+}
+
+test "shared INTERSECTION curve produces distinct per-edge trimmed sub-arcs and honors sense" {
+    // Cylinder R=10mm along Z intersected with tilted Plane z = 0.5*x (an ellipse).
+    // One shared INTERSECTION#60 (sense '-') with chart spanning y in [-10, +10] is referenced by
+    // two different edges: Edge 14 covering the first half and Edge 15 covering the second half.
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+
+    // Vertices at angles 0, pi/4, pi/2 on cylinder R=10mm, z = 0.5*x
+    let p_a = typeo_core.Vec3.new(0.010f64, 0.0f64, 0.005f64)
+    let p_m = typeo_core.Vec3.new(0.007071067811865f64, 0.007071067811865f64, 0.003535533905933f64)
+    let p_b = typeo_core.Vec3.new(0.0f64, 0.010f64, 0.0f64)
+    emit_point(mut b, 30u32, p_a.x, p_a.y, p_a.z)
+    emit_point(mut b, 31u32, p_m.x, p_m.y, p_m.z)
+    emit_point(mut b, 32u32, p_b.x, p_b.y, p_b.z)
+    emit_vertex(mut b, 33u32, 30u32, 1.0e-6f64)
+    emit_vertex(mut b, 34u32, 31u32, 1.0e-6f64)
+    emit_vertex(mut b, 35u32, 32u32, 1.0e-6f64)
+
+    // Loop: fin 12 (edge 14: V35->V34), fin 13 (edge 15: V34->V33), dummy fin 16 back to V35
+    emit_fin(mut b, 12u32, 11u32, 13u32, 16u32, 34u32, 0u32, 14u32, 0u32, '+')
+    emit_fin(mut b, 13u32, 11u32, 16u32, 12u32, 33u32, 0u32, 15u32, 0u32, '+')
+    emit_fin(mut b, 16u32, 11u32, 12u32, 13u32, 35u32, 0u32, 0u32, 0u32, '+')
+    emit_edge(mut b, 14u32, 12u32, 60u32, 1.0e-6f64)
+    emit_edge(mut b, 15u32, 13u32, 60u32, 1.0e-6f64)
+
+    emit_cylinder(mut b, 50u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    let inv_s5 = 1.0f64 / 1.25f64.sqrt()
+    emit_plane(mut b, 51u32, '+', 0.0f64, 0.0f64, 0.0f64, -0.5f64 * inv_s5, 0.0f64, inv_s5, 0.0f64, 1.0f64, 0.0f64)
+
+    // INTERSECTION#60 with sense '-' (chart runs forward p_a -> p_m -> p_b, while edges run p_b->p_m and p_m->p_a!)
+    // Chart intentionally overshoots past both p_a and p_b by ~5 mm!
+    xt_begin_node(mut b, NT_INTERSECTION, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '-')
+    xt_ptr(mut b, 50u32); xt_ptr(mut b, 51u32); xt_ptr(mut b, 61u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32)
+    let ch_pts: Vec<typeo_core.Vec3> = []
+    for k in 0..9u64 {
+        let ang = -0.5f64 + (std.f64.HALF_PI + 1.0f64) * k.to_f64() / 8.0f64
+        let (sa, ca) = ang.sin_cos()
+        ch_pts.push(typeo_core.Vec3.new(0.010f64 * ca, 0.010f64 * sa, 0.005f64 * ca))
+    }
+    emit_chart_node(mut b, 61u32, 0.0005f64, ch_pts.view_of())
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    assert model.validate().is_empty()
+    assert model.edges.len() == 2u64
+    let .Some(c0) = model.edges[0].curve else { assert false; return }
+    let .Some(c1) = model.edges[1].curve else { assert false; return }
+    // Edges MUST NOT reuse the same Curve3DId!
+    assert c0 != c1
+    assert !model.edges[0].same_sense && !model.edges[1].same_sense
+
+    // Edge 0 runs V35(p_b) -> V34(p_m) with same_sense=false, so its curve runs p_m -> p_b!
+    let .ProceduralApprox { fallback: .Some(fb0), .. } = model.curves_3d[c0.to_u64()] else { assert false; return }
+    let .BSplineCurve { control_points: cp0, .. } = model.curves_3d[fb0.to_u64()] else { assert false; return }
+    assert cp0[0].approx_eq(p_m.scale(1000.0f64), 1.0e-6f64)
+    assert cp0[cp0.len() - 1u64].approx_eq(p_b.scale(1000.0f64), 1.0e-6f64)
+
+    // Edge 1 runs V34(p_m) -> V33(p_a) with same_sense=false, so its curve runs p_a -> p_m!
+    let .ProceduralApprox { fallback: .Some(fb1), .. } = model.curves_3d[c1.to_u64()] else { assert false; return }
+    let .BSplineCurve { control_points: cp1, .. } = model.curves_3d[fb1.to_u64()] else { assert false; return }
+    assert cp1[0].approx_eq(p_a.scale(1000.0f64), 1.0e-6f64)
+    assert cp1[cp1.len() - 1u64].approx_eq(p_m.scale(1000.0f64), 1.0e-6f64)
+}
+
+test "tolerant SP_CURVE snaps endpoints to shared vertex, emits chord-length B-spline, and honors senses" {
+    // 1. Endpoint snapping (5GTH9XX F3058 scenario):
+    //    Vertex V31 at (10.0, 0.00165, 0) mm (tol=0.002 mm) sits between raw SP_CURVE end (10.0, 0.0, 0)
+    //    and next edge's raw start (10.0, 0.0033, 0). Both must snap bit-exactly to V31!
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_plane(mut b, 50u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+    // Fin 12 (sense '+'): V30 -> V31, Edge 14
+    // Fin 13 (sense '-'): V31 -> V32 (so Edge 15 runs V32 -> V31, fin runs V31 -> V32 opposite edge)
+    // Dummy fin 16 back to V30
+    emit_fin(mut b, 12u32, 11u32, 13u32, 16u32, 31u32, 0u32, 14u32, 60u32, '+')
+    emit_fin(mut b, 13u32, 11u32, 16u32, 12u32, 32u32, 0u32, 15u32, 70u32, '-')
+    emit_fin(mut b, 16u32, 11u32, 12u32, 13u32, 30u32, 0u32, 0u32, 0u32, '+')
+
+    emit_point(mut b, 33u32, 0.0f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 34u32, 0.010f64, 0.00000165f64, 0.0f64)
+    emit_point(mut b, 35u32, 0.020f64, 0.00000330f64, 0.0f64)
+    emit_vertex(mut b, 30u32, 33u32, 1.0e-6f64)
+    emit_vertex(mut b, 31u32, 34u32, 2.0e-6f64)
+    emit_vertex(mut b, 32u32, 35u32, 1.0e-6f64)
+    emit_edge(mut b, 14u32, 12u32, 0u32, 5.0e-7f64)
+    emit_edge(mut b, 15u32, 13u32, 0u32, 5.0e-7f64)
+
+    // Fin 12 curve: TRIMMED_CURVE('+', parm 0->1) over SP_CURVE('+') from (0,0) to (0.010, 0)
+    xt_begin_node(mut b, NT_TRIMMED_CURVE, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '+')
+    xt_ptr(mut b, 61u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64); xt_vec3(mut b, 0.010f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.0f64); xt_f64(mut b, 1.0f64)
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 61u32)
+    xt_common_geom(mut b, 61i32, '+')
+    xt_ptr(mut b, 50u32); xt_ptr(mut b, 62u32); xt_ptr(mut b, 0u32); xt_f64(mut b, 1.0e-6f64)
+    xt_begin_node(mut b, NT_B_CURVE, .None, 62u32)
+    xt_common_geom(mut b, 62i32, '+'); xt_ptr(mut b, 63u32); xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 63u32)
+    b.w.push_u16_be(1u16); b.w.push_u32_be(2u32); b.w.push_u16_be(2u16); b.w.push_u32_be(2u32)
+    for _ in 0..5u64 { b.w.push_u8(0u8) }
+    xt_ptr(mut b, 64u32); xt_ptr(mut b, 65u32); xt_ptr(mut b, 66u32)
+    emit_bspline_vertices(mut b, 64u32, [0.0f64, 0.0f64, 0.010f64, 0.0f64])
+    emit_knot_mult(mut b, 65u32, [2i16, 2i16]); emit_knot_set(mut b, 66u32, [0.0f64, 1.0f64])
+
+    // Fin 13 curve (runs V31->V32): TRIMMED_CURVE('+', parm 1->0) over SP_CURVE('-') (Parasolid convention!)
+    // Raw B_CURVE goes (0.020, 3.3e-6) -> (0.010, 3.3e-6), so parm 1->0 goes (0.010, 3.3e-6) -> (0.020, 3.3e-6)!
+    xt_begin_node(mut b, NT_TRIMMED_CURVE, .None, 70u32)
+    xt_common_geom(mut b, 70i32, '+')
+    xt_ptr(mut b, 71u32)
+    xt_vec3(mut b, 0.010f64, 0.0000033f64, 0.0f64); xt_vec3(mut b, 0.020f64, 0.0000033f64, 0.0f64)
+    xt_f64(mut b, 1.0f64); xt_f64(mut b, 0.0f64)
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 71u32)
+    xt_common_geom(mut b, 71i32, '-')
+    xt_ptr(mut b, 50u32); xt_ptr(mut b, 72u32); xt_ptr(mut b, 0u32); xt_f64(mut b, 1.0e-6f64)
+    xt_begin_node(mut b, NT_B_CURVE, .None, 72u32)
+    xt_common_geom(mut b, 72i32, '+'); xt_ptr(mut b, 73u32); xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 73u32)
+    b.w.push_u16_be(1u16); b.w.push_u32_be(2u32); b.w.push_u16_be(2u16); b.w.push_u32_be(2u32)
+    for _ in 0..5u64 { b.w.push_u8(0u8) }
+    xt_ptr(mut b, 74u32); xt_ptr(mut b, 75u32); xt_ptr(mut b, 76u32)
+    emit_bspline_vertices(mut b, 74u32, [0.020f64, 0.0000033f64, 0.010f64, 0.0000033f64])
+    emit_knot_mult(mut b, 75u32, [2i16, 2i16]); emit_knot_set(mut b, 76u32, [0.0f64, 1.0f64])
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    assert model.validate().is_empty()
+    let v31_mm = typeo_core.Vec3.new(10.0f64, 0.00165f64, 0.0f64)
+
+    let .Some(c14) = model.edges[0].curve else { assert false; return }
+    let .BSplineCurve { control_points: cp14, .. } = model.curves_3d[c14.to_u64()] else { assert false; return }
+    assert cp14[cp14.len() - 1u64].approx_eq(v31_mm, 1.0e-12f64)
+
+    let .Some(c15) = model.edges[1].curve else { assert false; return }
+    let .BSplineCurve { control_points: cp15, .. } = model.curves_3d[c15.to_u64()] else { assert false; return }
+    // Edge 15 fin 13 runs V31 -> V32 (with same_sense == false), so cp15[0] MUST snap exactly to V31!
+    assert !model.edges[1].same_sense
+    assert cp15[0].approx_eq(v31_mm, 1.0e-12f64)
+    assert cp15[cp15.len() - 1u64].approx_eq(typeo_core.Vec3.new(20.0f64, 0.0033f64, 0.0f64), 1.0e-12f64)
+
+    // 2. Chord-length knot parameterization check on non-uniformly spaced points (steps 1, 2, 7 mm):
+    let nu_pts: [typeo_core.Vec3; 4] = [
+        typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(1.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(3.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64),
+    ]
+    let .Some(.BSplineCurve { degree: lin_d, knots: lin_k, mults: lin_m, .. }) = build_chord_linear_bspline(nu_pts) else {
+        assert false
+        return
+    }
+    assert lin_d == 1u32 && lin_k.len() == 4u64 && lin_m.len() == 4u64
+    assert (lin_k[0] - 0.0f64).abs() < 1.0e-12f64
+    assert (lin_k[1] - 0.1f64).abs() < 1.0e-12f64
+    assert (lin_k[2] - 0.3f64).abs() < 1.0e-12f64
+    assert (lin_k[3] - 1.0f64).abs() < 1.0e-12f64
+
+    // 3. Sense checks: TRIMMED_CURVE('-') flips, and bare SP_CURVE('-') / B_CURVE('-') flip cleanly.
+    let bs = xt_builder_new()
+    emit_plane(mut bs, 50u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    // 60: TRIMMED_CURVE(sense='-', parm 0->1) -> SP_CURVE('+') -> B_CURVE('+')
+    xt_begin_node(mut bs, NT_TRIMMED_CURVE, .None, 60u32)
+    xt_common_geom(mut bs, 60i32, '-'); xt_ptr(mut bs, 61u32)
+    xt_vec3(mut bs, 0.0f64, 0.0f64, 0.0f64); xt_vec3(mut bs, 0.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut bs, 0.0f64); xt_f64(mut bs, 1.0f64)
+    xt_begin_node(mut bs, NT_SP_CURVE, .None, 61u32)
+    xt_common_geom(mut bs, 61i32, '+'); xt_ptr(mut bs, 50u32); xt_ptr(mut bs, 62u32); xt_ptr(mut bs, 0u32); xt_f64(mut bs, 1.0e-6f64)
+    xt_begin_node(mut bs, NT_B_CURVE, .None, 62u32)
+    xt_common_geom(mut bs, 62i32, '+'); xt_ptr(mut bs, 63u32); xt_ptr(mut bs, 0u32)
+    xt_begin_node(mut bs, NT_NURBS_CURVE, .None, 63u32)
+    bs.w.push_u16_be(1u16); bs.w.push_u32_be(2u32); bs.w.push_u16_be(2u16); bs.w.push_u32_be(2u32)
+    for _ in 0..5u64 { bs.w.push_u8(0u8) }
+    xt_ptr(mut bs, 64u32); xt_ptr(mut bs, 65u32); xt_ptr(mut bs, 66u32)
+    emit_bspline_vertices(mut bs, 64u32, [0.0f64, 0.0f64, 0.010f64, 0.0f64])
+    emit_knot_mult(mut bs, 65u32, [2i16, 2i16]); emit_knot_set(mut bs, 66u32, [0.0f64, 1.0f64])
+    // 71: bare SP_CURVE('-') -> B_CURVE('+')
+    xt_begin_node(mut bs, NT_SP_CURVE, .None, 71u32)
+    xt_common_geom(mut bs, 71i32, '-'); xt_ptr(mut bs, 50u32); xt_ptr(mut bs, 62u32); xt_ptr(mut bs, 0u32); xt_f64(mut bs, 1.0e-6f64)
+    // 72: bare SP_CURVE('+') -> B_CURVE('-') (node 73)
+    xt_begin_node(mut bs, NT_B_CURVE, .None, 73u32)
+    xt_common_geom(mut bs, 73i32, '-'); xt_ptr(mut bs, 63u32); xt_ptr(mut bs, 0u32)
+    xt_begin_node(mut bs, NT_SP_CURVE, .None, 72u32)
+    xt_common_geom(mut bs, 72i32, '+'); xt_ptr(mut bs, 50u32); xt_ptr(mut bs, 73u32); xt_ptr(mut bs, 0u32); xt_f64(mut bs, 1.0e-6f64)
+
+    let sdoc = parse_xt(xt_finish(move bs).view_of())?
+    let .Some(p_tc_neg) = sample_fin_curve_mm(sdoc, 60u32) else { assert false; return }
+    assert p_tc_neg[0].approx_eq(typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+    assert p_tc_neg[p_tc_neg.len() - 1u64].approx_eq(typeo_core.VEC3_ZERO, 1.0e-9f64)
+
+    let .Some(p_sp_neg) = sample_fin_curve_mm(sdoc, 71u32) else { assert false; return }
+    assert p_sp_neg[0].approx_eq(typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+    assert p_sp_neg[p_sp_neg.len() - 1u64].approx_eq(typeo_core.VEC3_ZERO, 1.0e-9f64)
+
+    let .Some(p_bc_neg) = sample_fin_curve_mm(sdoc, 72u32) else { assert false; return }
+    assert p_bc_neg[0].approx_eq(typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+    assert p_bc_neg[p_bc_neg.len() - 1u64].approx_eq(typeo_core.VEC3_ZERO, 1.0e-9f64)
+}
+
+test "periodic unclamped B_SURFACE and B_CURVE clamp cleanly via exact Boehm knot insertion" {
+    // 1. Wrapped Parasolid periodic cubic B_SURFACE (7x2 poles, u_mults=[1; 11], u_knots=[-3..7])
+    //    decoded end-to-end through xt_to_brep: must clamp to u_mults=[4,1,1,1,4], u_knots=[0..4],
+    //    poles[0,j] == poles[nu-1,j], and exact geometric identity on [0, 4] x [0, 1].
+    let b = begin_sheet_face()
+    xt_begin_node(mut b, NT_B_SURFACE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_ptr(mut b, 51u32); xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_SURF, .None, 51u32)
+    b.w.push_u8(1u8); b.w.push_u8(0u8) // u_periodic=true, v_periodic=false
+    b.w.push_u16_be(3u16); b.w.push_u16_be(1u16)
+    b.w.push_u32_be(7u32); b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u32_be(11u32); b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8); b.w.push_u8(1u8); b.w.push_u8(0u8); b.w.push_u8(0u8) // rational=false, u_closed=true
+    b.w.push_u16_be(3u16)
+    xt_ptr(mut b, 52u32); xt_ptr(mut b, 53u32); xt_ptr(mut b, 54u32); xt_ptr(mut b, 55u32); xt_ptr(mut b, 56u32)
+    emit_bspline_vertices(mut b, 52u32, [
+        0.005f64, 0.0f64, 0.0f64,   0.005f64, 0.0f64, 0.010f64,
+        0.0f64, 0.005f64, 0.0f64,   0.0f64, 0.005f64, 0.010f64,
+        -0.005f64, 0.0f64, 0.0f64,  -0.005f64, 0.0f64, 0.010f64,
+        0.0f64, -0.005f64, 0.0f64,  0.0f64, -0.005f64, 0.010f64,
+        0.005f64, 0.0f64, 0.0f64,   0.005f64, 0.0f64, 0.010f64,
+        0.0f64, 0.005f64, 0.0f64,   0.0f64, 0.005f64, 0.010f64,
+        -0.005f64, 0.0f64, 0.0f64,  -0.005f64, 0.0f64, 0.010f64,
+    ])
+    emit_knot_mult(mut b, 53u32, [1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16])
+    emit_knot_mult(mut b, 54u32, [2i16, 2i16])
+    emit_knot_set(mut b, 55u32, [-3.0f64, -2.0f64, -1.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64])
+    emit_knot_set(mut b, 56u32, [0.0f64, 1.0f64])
+
+    let model = finish_sheet_face(move b)?
+    assert model.validate().is_empty()
+    let .BSplineSurface {
+        u_degree, v_degree, u_count, v_count, control_points, u_knots, u_mults, u_closed, ..
+    } = model.surfaces[0] else { assert false; return }
+    assert u_degree == 3u32 && v_degree == 1u32
+    assert u_count == 7u32 && v_count == 2u32
+    assert u_closed
+    assert u_knots.len() == 5u64
+    assert u_mults[0] == 4u32 && u_mults[4] == 4u32
+    assert (u_knots[0] - 0.0f64).abs() < 1.0e-12f64 && (u_knots[4] - 4.0f64).abs() < 1.0e-12f64
+    // Seam rows MUST coincide bit-exactly and equal C(0) = (P0 + 4*P1 + P2)/6 = (0, 20/6, z)!
+    assert control_points[0].approx_eq(control_points[12], 1.0e-12f64)
+    assert control_points[1].approx_eq(control_points[13], 1.0e-12f64)
+    assert control_points[0].approx_eq(typeo_core.Vec3.new(0.0f64, 20.0f64 / 6.0f64, 0.0f64), 1.0e-9f64)
+
+    // 2. Unwrapped 4-pole periodic curve (4 poles, 8 uniform knots [0..7]) + rational preservation check:
+    let raw_pts: [typeo_core.Vec3; 4] = [
+        typeo_core.Vec3.new(5.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(0.0f64, 5.0f64, 0.0f64),
+        typeo_core.Vec3.new(-5.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(0.0f64, -5.0f64, 0.0f64),
+    ]
+    let raw_k: [f64; 8] = [0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64]
+    let raw_m: [u32; 8] = [1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+    let .Some(.BSplineCurve { control_points: cp_u, knots: k_u, mults: m_u, closed: cl_u, .. }) = clamp_nurbs_curve_3d(
+        3u32, raw_pts, [], raw_k, raw_m, true, true, false,
+    ) else { assert false; return }
+    assert cl_u && m_u[0] == 4u32 && m_u[m_u.len() - 1u64] == 4u32
+    assert cp_u.len() == 7u64 && k_u.len() == 5u64
+    assert cp_u[0].approx_eq(cp_u[6], 1.0e-12f64)
+
+    // Verify clamped curve evaluates identically to the wrapped periodic curve across [0, 4].
+    let ref_pts: Vec<Vec4> = [
+        vec4_from_pw(raw_pts[0], 1.0f64), vec4_from_pw(raw_pts[1], 1.0f64),
+        vec4_from_pw(raw_pts[2], 1.0f64), vec4_from_pw(raw_pts[3], 1.0f64),
+        vec4_from_pw(raw_pts[0], 1.0f64), vec4_from_pw(raw_pts[1], 1.0f64),
+        vec4_from_pw(raw_pts[2], 1.0f64),
+    ]
+    let ref_u: [f64; 11] = [0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64, 9.0f64, 10.0f64]
+    for i in 0..21u64 {
+        let t = 3.0f64 + 4.0f64 * i.to_f64() / 20.0f64
+        let p_clamped = eval_bspline_curve3d(3u32, cp_u.view_of(), k_u.view_of(), m_u.view_of(), t)
+        let (p_ref, _) = vec4_to_pw(eval_bspline_vec4(3u64, ref_u, ref_pts.view_of(), t), false)
+        assert p_clamped.approx_eq(p_ref, 1.0e-9f64)
+    }
+}
+
+test "planar_loop_aabb_area unwraps Curve3D.ProceduralApprox fallback when picking outer loop" {
+    let m = typeo_core.BRepModel.new(true)
+    let surf = m.add_surface(typeo_core.Surface.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+
+    // Loop 0 (listed first): small 2x2 inner square around origin.
+    let v0 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(-1.0f64, -1.0f64, 0.0f64) })
+    let v1 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(1.0f64, -1.0f64, 0.0f64) })
+    let v2 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(1.0f64, 1.0f64, 0.0f64) })
+    let v3 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(-1.0f64, 1.0f64, 0.0f64) })
+    let e0 = m.add_edge(typeo_core.Edge { start_vertex: v0, end_vertex: v1 })
+    let e1 = m.add_edge(typeo_core.Edge { start_vertex: v1, end_vertex: v2 })
+    let e2 = m.add_edge(typeo_core.Edge { start_vertex: v2, end_vertex: v3 })
+    let e3 = m.add_edge(typeo_core.Edge { start_vertex: v3, end_vertex: v0 })
+    let l_inner = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e0, forward: true },
+            typeo_core.CoEdge { edge: e1, forward: true },
+            typeo_core.CoEdge { edge: e2, forward: true },
+            typeo_core.CoEdge { edge: e3, forward: true },
+        ],
+    })
+
+    // Loop 1 (listed second): large 20x20 outer closed curve with a SINGLE seam vertex (so vertex
+    // AABB alone is 0!), whose curve is a ProceduralApprox wrapping a BSplineCurve!
+    let vs = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64) })
+    let .Some(bs) = build_chord_linear_bspline([
+        typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(0.0f64, 10.0f64, 0.0f64),
+        typeo_core.Vec3.new(-10.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(0.0f64, -10.0f64, 0.0f64),
+        typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64),
+    ]) else { assert false; return }
+    let fb_id = m.add_curve_3d(move bs)
+    let proc_id = m.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fb_id) })
+    let e_outer = m.add_edge(typeo_core.Edge { curve: .Some(proc_id), start_vertex: vs, end_vertex: vs })
+    let l_outer = m.add_loop(typeo_core.Loop {
+        outer: false,
+        coedges: [typeo_core.CoEdge { edge: e_outer, forward: true }],
+    })
+
+    let loops: [typeo_core.LoopId; 2] = [l_inner, l_outer]
+    assign_planar_outer_loop(surf, loops, mut m)
+    assert !m.loops[l_inner.to_u64()].outer
+    assert m.loops[l_outer.to_u64()].outer
+}

@@ -388,6 +388,10 @@ pub fn scale_brep_model(mut model: typeo_core.BRepModel, factor: f64) {
                 origin: origin.scale(factor),
                 axis,
             },
+            .Offset { basis, distance } => typeo_core.Surface.Offset {
+                basis,
+                distance: distance * factor,
+            },
             .ProceduralApprox { kind, fallback } => typeo_core.Surface.ProceduralApprox { kind, fallback },
         }
         let _ = std.mem.replace(mut s_slot, move scaled)
@@ -475,6 +479,10 @@ pub fn merge_brep_models(mut dst: typeo_core.BRepModel, move src: typeo_core.BRe
                 profile: typeo_core.Curve3DId { index: profile.index + c3_off },
                 origin,
                 axis,
+            },
+            .Offset { basis, distance } => typeo_core.Surface.Offset {
+                basis: typeo_core.SurfaceId { index: basis.index + su_off },
+                distance,
             },
             .ProceduralApprox { kind, fallback } => typeo_core.Surface.ProceduralApprox {
                 kind,
