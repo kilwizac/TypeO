@@ -1,0 +1,973 @@
+/// Clean-room `SCH_13006` baseline node-type schema registry and embedded schema delta engine
+/// (`0xFF` base copy, `C`/`D`/`I`/`A`/`Z` edit scripts, and full unknown-type definitions)
+/// derived strictly from `docs/FORMAT_SPEC.md` §5.
+namespace typeo_parasolid
+
+// Verified SCH_13006 node type constants (FORMAT_SPEC §5.4).
+pub const NT_TERMINATOR: u16 = 1u16
+pub const NT_ASSEMBLY: u16 = 10u16
+pub const NT_INSTANCE: u16 = 11u16
+pub const NT_BODY: u16 = 12u16
+pub const NT_SHELL: u16 = 13u16
+pub const NT_FACE: u16 = 14u16
+pub const NT_LOOP: u16 = 15u16
+pub const NT_EDGE: u16 = 16u16
+pub const NT_HALFEDGE: u16 = 17u16
+pub const NT_VERTEX: u16 = 18u16
+pub const NT_REGION: u16 = 19u16
+
+pub const NT_POINT: u16 = 29u16
+pub const NT_LINE: u16 = 30u16
+pub const NT_CIRCLE: u16 = 31u16
+pub const NT_ELLIPSE: u16 = 32u16
+pub const NT_INTERSECTION: u16 = 38u16
+pub const NT_CHART: u16 = 40u16
+pub const NT_LIMIT: u16 = 41u16
+pub const NT_BSPLINE_VERTICES: u16 = 45u16
+
+pub const NT_PLANE: u16 = 50u16
+pub const NT_CYLINDER: u16 = 51u16
+pub const NT_CONE: u16 = 52u16
+pub const NT_SPHERE: u16 = 53u16
+pub const NT_TORUS: u16 = 54u16
+pub const NT_BLENDED_EDGE: u16 = 56u16
+pub const NT_BLEND_BOUND: u16 = 59u16
+pub const NT_OFFSET_SURF: u16 = 60u16
+pub const NT_SWEPT_SURF: u16 = 67u16
+pub const NT_SPUN_SURF: u16 = 68u16
+
+pub const NT_LIST: u16 = 70u16
+pub const NT_POINTER_LIS_BLOCK: u16 = 74u16
+pub const NT_ATT_DEF_ID: u16 = 79u16
+pub const NT_ATTRIB_DEF: u16 = 80u16
+pub const NT_ATTRIBUTE: u16 = 81u16
+pub const NT_INT_VALUES: u16 = 82u16
+pub const NT_REAL_VALUES: u16 = 83u16
+pub const NT_CHAR_VALUES: u16 = 84u16
+pub const NT_POINT_VALUES: u16 = 85u16
+pub const NT_VECTOR_VALUES: u16 = 86u16
+pub const NT_DIRECTION_VALUES: u16 = 87u16
+pub const NT_TAG_VALUES: u16 = 88u16
+pub const NT_AXIS_VALUES: u16 = 89u16
+pub const NT_FEATURE: u16 = 90u16
+pub const NT_MEMBER_OF_FEATURE: u16 = 91u16
+pub const NT_UNICODE_VALUES: u16 = 98u16
+pub const NT_FIELD_NAMES: u16 = 99u16
+
+pub const NT_TRANSFORM: u16 = 100u16
+pub const NT_WORLD: u16 = 101u16
+pub const NT_KEY: u16 = 102u16
+
+pub const NT_PE_SURF: u16 = 120u16
+pub const NT_INT_PE_DATA: u16 = 121u16
+pub const NT_EXT_PE_DATA: u16 = 122u16
+pub const NT_B_SURFACE: u16 = 124u16
+pub const NT_SURFACE_DATA: u16 = 125u16
+pub const NT_NURBS_SURF: u16 = 126u16
+pub const NT_KNOT_MULT: u16 = 127u16
+pub const NT_KNOT_SET: u16 = 128u16
+
+pub const NT_PE_CURVE: u16 = 130u16
+pub const NT_TRIMMED_CURVE: u16 = 133u16
+pub const NT_B_CURVE: u16 = 134u16
+pub const NT_CURVE_DATA: u16 = 135u16
+pub const NT_NURBS_CURVE: u16 = 136u16
+pub const NT_SP_CURVE: u16 = 137u16
+pub const NT_GEOMETRIC_OWNER: u16 = 141u16
+
+pub const NT_HELIX_SU_FORM: u16 = 163u16
+pub const NT_HELIX_CU_FORM: u16 = 184u16
+
+priv const MAX_EDIT_OPS: u64 = 512u64
+priv const MAX_INLINE_ARRAY_LEN: u32 = 4_096u32
+priv const MAX_ACTIVE_SCHEMAS: u64 = 2_048u64
+
+/// Primitive wire encoding kind for a Parasolid XT field (FORMAT_SPEC §5.2).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FieldKind {
+    ByteU
+    CharC
+    BoolL
+    ShortN
+    WordW
+    IntD
+    TagT
+    DoubleF
+    IntervalI
+    VecV
+    HVecH
+    BoxB
+    PtrP
+}
+
+/// Maps a single-character XT schema type code to [[FieldKind]].
+pub fn FieldKind.from_code(b: u8) -> FieldKind {
+    if b == 'u' {
+        FieldKind.ByteU
+    } else if b == 'c' {
+        FieldKind.CharC
+    } else if b == 'l' {
+        FieldKind.BoolL
+    } else if b == 'n' {
+        FieldKind.ShortN
+    } else if b == 'w' {
+        FieldKind.WordW
+    } else if b == 't' {
+        FieldKind.TagT
+    } else if b == 'f' {
+        FieldKind.DoubleF
+    } else if b == 'i' {
+        FieldKind.IntervalI
+    } else if b == 'v' {
+        FieldKind.VecV
+    } else if b == 'h' {
+        FieldKind.HVecH
+    } else if b == 'b' {
+        FieldKind.BoxB
+    } else if b == 'p' {
+        FieldKind.PtrP
+    } else {
+        FieldKind.IntD
+    }
+}
+
+/// Array multiplicity of one schema field.
+@derive(Copy, Eq, Show)
+pub enum FieldCount {
+    Fixed { count: u32 }
+    Variable
+}
+
+/// Definition of a single field within a Parasolid node schema.
+@derive(Eq, Show)
+pub struct FieldDef {
+    pub name: str
+    pub kind: FieldKind
+    pub count: FieldCount = FieldCount.Fixed(1u32)
+    pub ptr_class: u16 = 0u16
+}
+
+/// Complete ordered field layout of one Parasolid node type.
+@derive(Eq, Show)
+pub struct NodeSchema {
+    pub node_type: u16
+    pub name: str
+    pub fields: Vec<FieldDef>
+}
+
+/// True iff this node type carries a variable-length tail field (preceded by an `i32 BE` count).
+pub fn NodeSchema.has_var_tail(s: NodeSchema) -> bool {
+    let n = s.fields.len()
+    if n == 0u64 { return false }
+    s.fields[n - 1u64].count is .Variable
+}
+
+/// Looks up a field index by exact field name.
+pub fn NodeSchema.field_index(s: NodeSchema, name: str) -> Option<u64> {
+    for i in 0..s.fields.len() {
+        if s.fields[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Domain-separated SipHash key for schema tables (`caps: []` deterministic).
+priv const SCHEMA_SIP_KEY: [u8; 16] = [
+    0x58u8, 0x54u8, 0x53u8, 0x43u8, 0x48u8, 0x31u8, 0x33u8, 0x30u8,
+    0x30u8, 0x36u8, 0x54u8, 0x79u8, 0x70u8, 0x65u8, 0x4Fu8, 0x21u8,
+]
+
+/// Runtime schema registry holding the `SCH_13006` baseline and per-stream active layouts
+/// patched by embedded schema delta scripts.
+pub struct SchemaRegistry {
+    priv base: std.SecureMap<u16, NodeSchema>
+    priv active: std.SecureMap<u16, NodeSchema>
+}
+
+priv fn fld(move name: str, kind: FieldKind) -> FieldDef {
+    FieldDef { name, kind, count: FieldCount.Fixed(1u32), ptr_class: 0u16 }
+}
+
+priv fn fld_arr(move name: str, kind: FieldKind, count: u32) -> FieldDef {
+    FieldDef { name, kind, count: FieldCount.Fixed(count), ptr_class: 0u16 }
+}
+
+priv fn fld_var(move name: str, kind: FieldKind) -> FieldDef {
+    FieldDef { name, kind, count: FieldCount.Variable, ptr_class: 0u16 }
+}
+
+priv fn push_common_geom(mut fs: Vec<FieldDef>) {
+    fs.push(fld("node_id", FieldKind.IntD))
+    fs.push(fld("attributes_features", FieldKind.PtrP))
+    fs.push(fld("owner", FieldKind.PtrP))
+    fs.push(fld("next", FieldKind.PtrP))
+    fs.push(fld("previous", FieldKind.PtrP))
+    fs.push(fld("geometric_owner", FieldKind.PtrP))
+    fs.push(fld("sense", FieldKind.CharC))
+}
+
+priv fn reg_base(mut m: std.SecureMap<u16, NodeSchema>, node_type: u16, move name: str, move fields: Vec<FieldDef>) {
+    m.insert(node_type, NodeSchema { node_type, name, fields })
+}
+
+/// Builds the verified clean-room `SCH_13006` baseline node-type registry (FORMAT_SPEC §5.4).
+pub fn SchemaRegistry.sch_13006() -> SchemaRegistry {
+    let key = std.crypto.SipKey.from_bytes(SCHEMA_SIP_KEY)
+    let base: std.SecureMap<u16, NodeSchema> = std.SecureMap.with_key(key)
+
+    // 10 ASSEMBLY
+    reg_base(mut base, NT_ASSEMBLY, "ASSEMBLY", [
+        fld("highest_node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("attribute_chains", FieldKind.PtrP),
+        fld("list", FieldKind.PtrP),
+        fld("surface", FieldKind.PtrP),
+        fld("curve", FieldKind.PtrP),
+        fld("point", FieldKind.PtrP),
+        fld("key", FieldKind.PtrP),
+        fld("res_size", FieldKind.DoubleF),
+        fld("res_linear", FieldKind.DoubleF),
+        fld("ref_instance", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("state", FieldKind.ByteU),
+        fld("owner", FieldKind.PtrP),
+        fld("type", FieldKind.ByteU),
+        fld("sub_instance", FieldKind.PtrP),
+    ])
+
+    // 11 INSTANCE
+    reg_base(mut base, NT_INSTANCE, "INSTANCE", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("type", FieldKind.ByteU),
+        fld("part", FieldKind.PtrP),
+        fld("transform", FieldKind.PtrP),
+        fld("assembly", FieldKind.PtrP),
+        fld("next_in_part", FieldKind.PtrP),
+        fld("prev_in_part", FieldKind.PtrP),
+        fld("next_of_part", FieldKind.PtrP),
+        fld("prev_of_part", FieldKind.PtrP),
+    ])
+
+    // 12 BODY
+    reg_base(mut base, NT_BODY, "BODY", [
+        fld("highest_node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("attribute_chains", FieldKind.PtrP),
+        fld("surface", FieldKind.PtrP),
+        fld("curve", FieldKind.PtrP),
+        fld("point", FieldKind.PtrP),
+        fld("key", FieldKind.PtrP),
+        fld("res_size", FieldKind.DoubleF),
+        fld("res_linear", FieldKind.DoubleF),
+        fld("ref_instance", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("state", FieldKind.ByteU),
+        fld("owner", FieldKind.PtrP),
+        fld("body_type", FieldKind.ByteU),
+        fld("nom_geom_state", FieldKind.ByteU),
+        fld("shell", FieldKind.PtrP),
+        fld("boundary_surface", FieldKind.PtrP),
+        fld("boundary_curve", FieldKind.PtrP),
+        fld("boundary_point", FieldKind.PtrP),
+        fld("region", FieldKind.PtrP),
+        fld("edge", FieldKind.PtrP),
+        fld("vertex", FieldKind.PtrP),
+    ])
+
+    // 13 SHELL
+    reg_base(mut base, NT_SHELL, "SHELL", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("body", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("face", FieldKind.PtrP),
+        fld("edge", FieldKind.PtrP),
+        fld("vertex", FieldKind.PtrP),
+        fld("region", FieldKind.PtrP),
+        fld("front_face", FieldKind.PtrP),
+    ])
+
+    // 14 FACE
+    reg_base(mut base, NT_FACE, "FACE", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("tolerance", FieldKind.DoubleF),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("loop", FieldKind.PtrP),
+        fld("shell", FieldKind.PtrP),
+        fld("surface", FieldKind.PtrP),
+        fld("sense", FieldKind.CharC),
+        fld("next_on_surface", FieldKind.PtrP),
+        fld("previous_on_surface", FieldKind.PtrP),
+        fld("next_front", FieldKind.PtrP),
+        fld("previous_front", FieldKind.PtrP),
+        fld("front_shell", FieldKind.PtrP),
+    ])
+
+    // 15 LOOP
+    reg_base(mut base, NT_LOOP, "LOOP", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("halfedge", FieldKind.PtrP),
+        fld("face", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+    ])
+
+    // 16 EDGE
+    reg_base(mut base, NT_EDGE, "EDGE", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("tolerance", FieldKind.DoubleF),
+        fld("halfedge", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("curve", FieldKind.PtrP),
+        fld("next_on_curve", FieldKind.PtrP),
+        fld("previous_on_curve", FieldKind.PtrP),
+        fld("owner", FieldKind.PtrP),
+    ])
+
+    // 17 HALFEDGE (FIN)
+    reg_base(mut base, NT_HALFEDGE, "HALFEDGE", [
+        fld("attributes_features", FieldKind.PtrP),
+        fld("loop", FieldKind.PtrP),
+        fld("forward", FieldKind.PtrP),
+        fld("backward", FieldKind.PtrP),
+        fld("vertex", FieldKind.PtrP),
+        fld("other", FieldKind.PtrP),
+        fld("edge", FieldKind.PtrP),
+        fld("curve", FieldKind.PtrP),
+        fld("next_at_vx", FieldKind.PtrP),
+        fld("sense", FieldKind.CharC),
+    ])
+
+    // 18 VERTEX
+    reg_base(mut base, NT_VERTEX, "VERTEX", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("halfedge", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("point", FieldKind.PtrP),
+        fld("tolerance", FieldKind.DoubleF),
+        fld("owner", FieldKind.PtrP),
+    ])
+
+    // 19 REGION
+    reg_base(mut base, NT_REGION, "REGION", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("body", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("shell", FieldKind.PtrP),
+        fld("type", FieldKind.CharC),
+    ])
+
+    // 29 POINT
+    reg_base(mut base, NT_POINT, "POINT", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("owner", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("pvec", FieldKind.VecV),
+    ])
+
+    // 30 LINE
+    let f_line: Vec<FieldDef> = []
+    push_common_geom(mut f_line)
+    f_line.push(fld("pvec", FieldKind.VecV))
+    f_line.push(fld("direction", FieldKind.VecV))
+    reg_base(mut base, NT_LINE, "LINE", move f_line)
+
+    // 31 CIRCLE
+    let f_circle: Vec<FieldDef> = []
+    push_common_geom(mut f_circle)
+    f_circle.push(fld("centre", FieldKind.VecV))
+    f_circle.push(fld("normal", FieldKind.VecV))
+    f_circle.push(fld("x_axis", FieldKind.VecV))
+    f_circle.push(fld("radius", FieldKind.DoubleF))
+    reg_base(mut base, NT_CIRCLE, "CIRCLE", move f_circle)
+
+    // 32 ELLIPSE
+    let f_ellipse: Vec<FieldDef> = []
+    push_common_geom(mut f_ellipse)
+    f_ellipse.push(fld("centre", FieldKind.VecV))
+    f_ellipse.push(fld("normal", FieldKind.VecV))
+    f_ellipse.push(fld("x_axis", FieldKind.VecV))
+    f_ellipse.push(fld("major_radius", FieldKind.DoubleF))
+    f_ellipse.push(fld("minor_radius", FieldKind.DoubleF))
+    reg_base(mut base, NT_ELLIPSE, "ELLIPSE", move f_ellipse)
+
+    // 38 INTERSECTION
+    let f_int: Vec<FieldDef> = []
+    push_common_geom(mut f_int)
+    f_int.push(fld_arr("surface", FieldKind.PtrP, 2u32))
+    f_int.push(fld("chart", FieldKind.PtrP))
+    f_int.push(fld("start", FieldKind.PtrP))
+    f_int.push(fld("end", FieldKind.PtrP))
+    reg_base(mut base, NT_INTERSECTION, "INTERSECTION", move f_int)
+
+    // 40 CHART
+    reg_base(mut base, NT_CHART, "CHART", [
+        fld("base_parameter", FieldKind.DoubleF),
+        fld("base_scale", FieldKind.DoubleF),
+        fld("chart_count", FieldKind.IntD),
+        fld("chordal_error", FieldKind.DoubleF),
+        fld("angular_error", FieldKind.DoubleF),
+        fld_arr("parameter_error", FieldKind.DoubleF, 2u32),
+        fld_var("hvec", FieldKind.HVecH),
+    ])
+
+    // 41 LIMIT
+    reg_base(mut base, NT_LIMIT, "LIMIT", [
+        fld("type", FieldKind.CharC),
+        fld_var("hvec", FieldKind.HVecH),
+    ])
+
+    // 45 BSPLINE_VERTICES
+    reg_base(mut base, NT_BSPLINE_VERTICES, "BSPLINE_VERTICES", [
+        fld_var("vertices", FieldKind.DoubleF),
+    ])
+
+    // 50 PLANE
+    let f_plane: Vec<FieldDef> = []
+    push_common_geom(mut f_plane)
+    f_plane.push(fld("pvec", FieldKind.VecV))
+    f_plane.push(fld("normal", FieldKind.VecV))
+    f_plane.push(fld("x_axis", FieldKind.VecV))
+    reg_base(mut base, NT_PLANE, "PLANE", move f_plane)
+
+    // 51 CYLINDER
+    let f_cyl: Vec<FieldDef> = []
+    push_common_geom(mut f_cyl)
+    f_cyl.push(fld("pvec", FieldKind.VecV))
+    f_cyl.push(fld("axis", FieldKind.VecV))
+    f_cyl.push(fld("radius", FieldKind.DoubleF))
+    f_cyl.push(fld("x_axis", FieldKind.VecV))
+    reg_base(mut base, NT_CYLINDER, "CYLINDER", move f_cyl)
+
+    // 52 CONE
+    let f_cone: Vec<FieldDef> = []
+    push_common_geom(mut f_cone)
+    f_cone.push(fld("pvec", FieldKind.VecV))
+    f_cone.push(fld("axis", FieldKind.VecV))
+    f_cone.push(fld("radius", FieldKind.DoubleF))
+    f_cone.push(fld("sin_half_angle", FieldKind.DoubleF))
+    f_cone.push(fld("cos_half_angle", FieldKind.DoubleF))
+    f_cone.push(fld("x_axis", FieldKind.VecV))
+    reg_base(mut base, NT_CONE, "CONE", move f_cone)
+
+    // 53 SPHERE
+    let f_sph: Vec<FieldDef> = []
+    push_common_geom(mut f_sph)
+    f_sph.push(fld("centre", FieldKind.VecV))
+    f_sph.push(fld("radius", FieldKind.DoubleF))
+    f_sph.push(fld("axis", FieldKind.VecV))
+    f_sph.push(fld("x_axis", FieldKind.VecV))
+    reg_base(mut base, NT_SPHERE, "SPHERE", move f_sph)
+
+    // 54 TORUS
+    let f_tor: Vec<FieldDef> = []
+    push_common_geom(mut f_tor)
+    f_tor.push(fld("centre", FieldKind.VecV))
+    f_tor.push(fld("axis", FieldKind.VecV))
+    f_tor.push(fld("major_radius", FieldKind.DoubleF))
+    f_tor.push(fld("minor_radius", FieldKind.DoubleF))
+    f_tor.push(fld("x_axis", FieldKind.VecV))
+    reg_base(mut base, NT_TORUS, "TORUS", move f_tor)
+
+    // 56 BLENDED_EDGE (Rolling-Ball Blend)
+    let f_blend: Vec<FieldDef> = []
+    push_common_geom(mut f_blend)
+    f_blend.push(fld("blend_type", FieldKind.CharC))
+    f_blend.push(fld_arr("surface", FieldKind.PtrP, 2u32))
+    f_blend.push(fld("spine", FieldKind.PtrP))
+    f_blend.push(fld_arr("range", FieldKind.DoubleF, 2u32))
+    f_blend.push(fld_arr("thumb_weight", FieldKind.DoubleF, 2u32))
+    f_blend.push(fld_arr("boundary", FieldKind.PtrP, 2u32))
+    f_blend.push(fld("start", FieldKind.PtrP))
+    f_blend.push(fld("end", FieldKind.PtrP))
+    reg_base(mut base, NT_BLENDED_EDGE, "BLENDED_EDGE", move f_blend)
+
+    // 59 BLEND_BOUND
+    let f_bb: Vec<FieldDef> = []
+    push_common_geom(mut f_bb)
+    f_bb.push(fld("boundary", FieldKind.ShortN))
+    f_bb.push(fld("blend", FieldKind.PtrP))
+    reg_base(mut base, NT_BLEND_BOUND, "BLEND_BOUND", move f_bb)
+
+    // 60 OFFSET_SURF
+    let f_off: Vec<FieldDef> = []
+    push_common_geom(mut f_off)
+    f_off.push(fld("check", FieldKind.CharC))
+    f_off.push(fld("true_offset", FieldKind.BoolL))
+    f_off.push(fld("surface", FieldKind.PtrP))
+    f_off.push(fld("offset", FieldKind.DoubleF))
+    f_off.push(fld("scale", FieldKind.DoubleF))
+    reg_base(mut base, NT_OFFSET_SURF, "OFFSET_SURF", move f_off)
+
+    // 67 SWEPT_SURF
+    let f_swept: Vec<FieldDef> = []
+    push_common_geom(mut f_swept)
+    f_swept.push(fld("section", FieldKind.PtrP))
+    f_swept.push(fld("sweep", FieldKind.VecV))
+    f_swept.push(fld("scale", FieldKind.DoubleF))
+    reg_base(mut base, NT_SWEPT_SURF, "SWEPT_SURF", move f_swept)
+
+    // 68 SPUN_SURF
+    let f_spun: Vec<FieldDef> = []
+    push_common_geom(mut f_spun)
+    f_spun.push(fld("profile", FieldKind.PtrP))
+    f_spun.push(fld("base", FieldKind.VecV))
+    f_spun.push(fld("axis", FieldKind.VecV))
+    f_spun.push(fld("start", FieldKind.VecV))
+    f_spun.push(fld("end", FieldKind.VecV))
+    f_spun.push(fld("start_param", FieldKind.DoubleF))
+    f_spun.push(fld("end_param", FieldKind.DoubleF))
+    f_spun.push(fld("x_axis", FieldKind.VecV))
+    f_spun.push(fld("scale", FieldKind.DoubleF))
+    reg_base(mut base, NT_SPUN_SURF, "SPUN_SURF", move f_spun)
+
+    // 70 LIST, 74 POINTER_LIS_BLOCK
+    reg_base(mut base, NT_LIST, "LIST", [
+        fld("node_id", FieldKind.IntD),
+        fld("list_type", FieldKind.ByteU),
+        fld("owner", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("list_length", FieldKind.IntD),
+        fld("block_length", FieldKind.IntD),
+        fld("size_of_entry", FieldKind.IntD),
+        fld("finger_index", FieldKind.IntD),
+        fld("finger_block", FieldKind.PtrP),
+        fld("list_block", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_POINTER_LIS_BLOCK, "POINTER_LIS_BLOCK", [
+        fld("n_entries", FieldKind.IntD),
+        fld("next_block", FieldKind.PtrP),
+        fld_var("entries", FieldKind.PtrP),
+    ])
+
+    // 79..99 Attributes, values, features
+    reg_base(mut base, NT_ATT_DEF_ID, "ATT_DEF_ID", [
+        fld_var("string", FieldKind.CharC),
+    ])
+    reg_base(mut base, NT_ATTRIB_DEF, "ATTRIB_DEF", [
+        fld("next", FieldKind.PtrP),
+        fld("identifier", FieldKind.PtrP),
+        fld("type_id", FieldKind.IntD),
+        fld_arr("actions", FieldKind.ByteU, 8u32),
+        fld("field_names", FieldKind.PtrP),
+        fld_arr("legal_owners", FieldKind.ByteU, 14u32),
+        fld_var("fields", FieldKind.ByteU),
+    ])
+    reg_base(mut base, NT_ATTRIBUTE, "ATTRIBUTE", [
+        fld("node_id", FieldKind.IntD),
+        fld("definition", FieldKind.PtrP),
+        fld("owner", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("next_of_type", FieldKind.PtrP),
+        fld("previous_of_type", FieldKind.PtrP),
+        fld_var("fields", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_INT_VALUES, "INT_VALUES", [fld_var("values", FieldKind.IntD)])
+    reg_base(mut base, NT_REAL_VALUES, "REAL_VALUES", [fld_var("values", FieldKind.DoubleF)])
+    reg_base(mut base, NT_CHAR_VALUES, "CHAR_VALUES", [fld_var("values", FieldKind.CharC)])
+    reg_base(mut base, NT_POINT_VALUES, "POINT_VALUES", [fld_var("values", FieldKind.VecV)])
+    reg_base(mut base, NT_VECTOR_VALUES, "VECTOR_VALUES", [fld_var("values", FieldKind.VecV)])
+    reg_base(mut base, NT_DIRECTION_VALUES, "DIRECTION_VALUES", [fld_var("values", FieldKind.VecV)])
+    reg_base(mut base, NT_TAG_VALUES, "TAG_VALUES", [fld_var("values", FieldKind.TagT)])
+    reg_base(mut base, NT_AXIS_VALUES, "AXIS_VALUES", [fld_var("values", FieldKind.VecV)])
+    reg_base(mut base, NT_FEATURE, "FEATURE", [
+        fld("node_id", FieldKind.IntD),
+        fld("attributes_features", FieldKind.PtrP),
+        fld("part", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("type", FieldKind.ByteU),
+        fld("first_member", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_MEMBER_OF_FEATURE, "MEMBER_OF_FEATURE", [
+        fld("dummy_node_id", FieldKind.IntD),
+        fld("owning_feature", FieldKind.PtrP),
+        fld("owner", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("next_member", FieldKind.PtrP),
+        fld("previous_member", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_UNICODE_VALUES, "UNICODE_VALUES", [fld_var("values", FieldKind.WordW)])
+    reg_base(mut base, NT_FIELD_NAMES, "FIELD_NAMES", [fld_var("names", FieldKind.PtrP)])
+
+    // 100 TRANSFORM, 101 WORLD, 102 KEY
+    reg_base(mut base, NT_TRANSFORM, "TRANSFORM", [
+        fld("node_id", FieldKind.IntD),
+        fld("owner", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld_arr("rotation_matrix", FieldKind.DoubleF, 9u32),
+        fld("translation_vector", FieldKind.VecV),
+        fld("scale", FieldKind.DoubleF),
+        fld("flag", FieldKind.IntD),
+        fld("perspective_vector", FieldKind.VecV),
+    ])
+    reg_base(mut base, NT_WORLD, "WORLD", [
+        fld("assembly", FieldKind.PtrP),
+        fld("attribute", FieldKind.PtrP),
+        fld("body", FieldKind.PtrP),
+        fld("transform", FieldKind.PtrP),
+        fld("surface", FieldKind.PtrP),
+        fld("curve", FieldKind.PtrP),
+        fld("point", FieldKind.PtrP),
+        fld("alive", FieldKind.BoolL),
+        fld("attrib_def", FieldKind.PtrP),
+        fld("highest_id", FieldKind.IntD),
+        fld("current_id", FieldKind.IntD),
+    ])
+    reg_base(mut base, NT_KEY, "KEY", [fld_var("string", FieldKind.CharC)])
+
+    // 120..122 Foreign / Procedural Evaluator surfaces
+    let f_pes: Vec<FieldDef> = []
+    push_common_geom(mut f_pes)
+    f_pes.push(fld("type", FieldKind.CharC))
+    f_pes.push(fld("data", FieldKind.PtrP))
+    f_pes.push(fld("tf", FieldKind.PtrP))
+    f_pes.push(fld_var("internal_geom", FieldKind.PtrP))
+    reg_base(mut base, NT_PE_SURF, "PE_SURF", move f_pes)
+    reg_base(mut base, NT_INT_PE_DATA, "INT_PE_DATA", [
+        fld("geom_type", FieldKind.IntD),
+        fld("real_array", FieldKind.PtrP),
+        fld("int_array", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_EXT_PE_DATA, "EXT_PE_DATA", [
+        fld("key", FieldKind.PtrP),
+        fld("real_array", FieldKind.PtrP),
+        fld("int_array", FieldKind.PtrP),
+    ])
+
+    // 124..128 NURBS Surfaces & Knots
+    let f_bs: Vec<FieldDef> = []
+    push_common_geom(mut f_bs)
+    f_bs.push(fld("nurbs", FieldKind.PtrP))
+    f_bs.push(fld("data", FieldKind.PtrP))
+    reg_base(mut base, NT_B_SURFACE, "B_SURFACE", move f_bs)
+    reg_base(mut base, NT_SURFACE_DATA, "SURFACE_DATA", [
+        fld("original_uint", FieldKind.IntervalI),
+        fld("original_vint", FieldKind.IntervalI),
+        fld("extended_uint", FieldKind.IntervalI),
+        fld("extended_vint", FieldKind.IntervalI),
+        fld("self_int", FieldKind.ByteU),
+        fld("original_u_start", FieldKind.CharC),
+        fld("original_u_end", FieldKind.CharC),
+        fld("original_v_start", FieldKind.CharC),
+        fld("original_v_end", FieldKind.CharC),
+        fld("extended_u_start", FieldKind.CharC),
+        fld("extended_u_end", FieldKind.CharC),
+        fld("extended_v_start", FieldKind.CharC),
+        fld("extended_v_end", FieldKind.CharC),
+        fld("analytic_form_type", FieldKind.CharC),
+        fld("swept_form_type", FieldKind.CharC),
+        fld("spun_form_type", FieldKind.CharC),
+        fld("blend_form_type", FieldKind.CharC),
+        fld("analytic_form", FieldKind.PtrP),
+        fld("swept_form", FieldKind.PtrP),
+        fld("spun_form", FieldKind.PtrP),
+        fld("blend_form", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_NURBS_SURF, "NURBS_SURF", [
+        fld("u_periodic", FieldKind.BoolL),
+        fld("v_periodic", FieldKind.BoolL),
+        fld("u_degree", FieldKind.ShortN),
+        fld("v_degree", FieldKind.ShortN),
+        fld("n_u_vertices", FieldKind.IntD),
+        fld("n_v_vertices", FieldKind.IntD),
+        fld("u_knot_type", FieldKind.ByteU),
+        fld("v_knot_type", FieldKind.ByteU),
+        fld("n_u_knots", FieldKind.IntD),
+        fld("n_v_knots", FieldKind.IntD),
+        fld("rational", FieldKind.BoolL),
+        fld("u_closed", FieldKind.BoolL),
+        fld("v_closed", FieldKind.BoolL),
+        fld("surface_form", FieldKind.ByteU),
+        fld("vertex_dim", FieldKind.ShortN),
+        fld("bspline_vertices", FieldKind.PtrP),
+        fld("u_knot_mult", FieldKind.PtrP),
+        fld("v_knot_mult", FieldKind.PtrP),
+        fld("u_knots", FieldKind.PtrP),
+        fld("v_knots", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_KNOT_MULT, "KNOT_MULT", [fld_var("mult", FieldKind.ShortN)])
+    reg_base(mut base, NT_KNOT_SET, "KNOT_SET", [fld_var("knots", FieldKind.DoubleF)])
+
+    // 130..141 Curves & Geometry Owner
+    let f_pec: Vec<FieldDef> = []
+    push_common_geom(mut f_pec)
+    f_pec.push(fld("type", FieldKind.CharC))
+    f_pec.push(fld("data", FieldKind.PtrP))
+    f_pec.push(fld("tf", FieldKind.PtrP))
+    f_pec.push(fld_var("internal_geom", FieldKind.PtrP))
+    reg_base(mut base, NT_PE_CURVE, "PE_CURVE", move f_pec)
+
+    let f_tc: Vec<FieldDef> = []
+    push_common_geom(mut f_tc)
+    f_tc.push(fld("basis_curve", FieldKind.PtrP))
+    f_tc.push(fld("point_1", FieldKind.VecV))
+    f_tc.push(fld("point_2", FieldKind.VecV))
+    f_tc.push(fld("parm_1", FieldKind.DoubleF))
+    f_tc.push(fld("parm_2", FieldKind.DoubleF))
+    reg_base(mut base, NT_TRIMMED_CURVE, "TRIMMED_CURVE", move f_tc)
+
+    let f_bc: Vec<FieldDef> = []
+    push_common_geom(mut f_bc)
+    f_bc.push(fld("nurbs", FieldKind.PtrP))
+    f_bc.push(fld("data", FieldKind.PtrP))
+    reg_base(mut base, NT_B_CURVE, "B_CURVE", move f_bc)
+    reg_base(mut base, NT_CURVE_DATA, "CURVE_DATA", [
+        fld("self_int", FieldKind.ByteU),
+        fld("analytic_form", FieldKind.PtrP),
+    ])
+    reg_base(mut base, NT_NURBS_CURVE, "NURBS_CURVE", [
+        fld("degree", FieldKind.ShortN),
+        fld("n_vertices", FieldKind.IntD),
+        fld("vertex_dim", FieldKind.ShortN),
+        fld("n_knots", FieldKind.IntD),
+        fld("knot_type", FieldKind.ByteU),
+        fld("periodic", FieldKind.BoolL),
+        fld("closed", FieldKind.BoolL),
+        fld("rational", FieldKind.BoolL),
+        fld("curve_form", FieldKind.ByteU),
+        fld("bspline_vertices", FieldKind.PtrP),
+        fld("knot_mult", FieldKind.PtrP),
+        fld("knots", FieldKind.PtrP),
+    ])
+
+    let f_sp: Vec<FieldDef> = []
+    push_common_geom(mut f_sp)
+    f_sp.push(fld("surface", FieldKind.PtrP))
+    f_sp.push(fld("b_curve", FieldKind.PtrP))
+    f_sp.push(fld("original", FieldKind.PtrP))
+    f_sp.push(fld("tolerance_to_original", FieldKind.DoubleF))
+    reg_base(mut base, NT_SP_CURVE, "SP_CURVE", move f_sp)
+
+    reg_base(mut base, NT_GEOMETRIC_OWNER, "GEOMETRIC_OWNER", [
+        fld("owner", FieldKind.PtrP),
+        fld("next", FieldKind.PtrP),
+        fld("previous", FieldKind.PtrP),
+        fld("shared_geometry", FieldKind.PtrP),
+    ])
+
+    // 163 HELIX_SU_FORM, 184 HELIX_CU_FORM
+    reg_base(mut base, NT_HELIX_SU_FORM, "HELIX_SU_FORM", [
+        fld("axis_pt", FieldKind.VecV),
+        fld("axis_dir", FieldKind.VecV),
+        fld("point", FieldKind.VecV),
+        fld("hand", FieldKind.CharC),
+        fld("turns", FieldKind.IntervalI),
+        fld("pitch", FieldKind.DoubleF),
+        fld("tol", FieldKind.DoubleF),
+    ])
+    reg_base(mut base, NT_HELIX_CU_FORM, "HELIX_CU_FORM", [
+        fld("axis_pt", FieldKind.VecV),
+        fld("axis_dir", FieldKind.VecV),
+        fld("point", FieldKind.VecV),
+        fld("hand", FieldKind.CharC),
+        fld("turns", FieldKind.IntervalI),
+        fld("pitch", FieldKind.DoubleF),
+        fld("tol", FieldKind.DoubleF),
+    ])
+
+    SchemaRegistry {
+        base,
+        active: std.SecureMap.with_key(key),
+    }
+}
+
+pub fn SchemaRegistry.base_of(reg: SchemaRegistry, ntype: u16) -> Option<view NodeSchema> {
+    reg.base.get_view(ntype)
+}
+
+pub fn SchemaRegistry.active_of(reg: SchemaRegistry, ntype: u16) -> Option<view NodeSchema> {
+    reg.active.get_view(ntype)
+}
+
+pub fn SchemaRegistry.has_active(reg: SchemaRegistry, ntype: u16) -> bool {
+    reg.active.contains(ntype)
+}
+
+/// Activates a baseline `SCH_13006` layout directly (for streams without embedded schema deltas).
+pub fn SchemaRegistry.activate_base(mut reg: SchemaRegistry, ntype: u16) fails { typeo_core.ParseError } {
+    if reg.active.contains(ntype) { return }
+    let .Some(b) = reg.base.get_cloned(ntype) else {
+        fail typeo_core.ParseError.UnsupportedSchema { schema: "unknown base node type ${ntype}" }
+    }
+    reg.active.insert(ntype, move b)
+}
+
+/// Reads an inline `FieldDef` from an embedded schema edit script or full definition (§5.3).
+priv fn read_inline_field_def(mut r: std.bytes.Reader, stream: str) -> FieldDef fails { typeo_core.ParseError } {
+    let name = read_xt_short_string(mut r, stream)?
+    let pc_off = r.pos()
+    let .Some(ptr_class) = r.u16_be() else {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: pc_off }
+    }
+    let n_elts = read_xt_posint(mut r, stream)?
+    let kind: FieldKind = if ptr_class == 0u16 {
+        let tstr = read_xt_short_string(mut r, stream)?
+        if tstr.len() > 0u64 {
+            FieldKind.from_code(tstr.byte(tstr.len() - 1u64))
+        } else {
+            FieldKind.IntD
+        }
+    } else {
+        FieldKind.PtrP
+    }
+    let count: FieldCount = if n_elts == 1i32 {
+        let code_off = r.pos()
+        let .Some(_) = r.u8() else {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: code_off }
+        }
+        FieldCount.Variable
+    } else if n_elts == 0i32 {
+        FieldCount.Fixed(1u32)
+    } else if n_elts > 1i32 && n_elts.to_u32() <= MAX_INLINE_ARRAY_LEN {
+        FieldCount.Fixed(n_elts.to_u32())
+    } else {
+        fail typeo_core.ParseError.MalformedStream {
+            stream: stream.clone(),
+            offset: r.pos(),
+            detail: "invalid embedded schema field array count ${n_elts}",
+        }
+    }
+    FieldDef { name, kind, count, ptr_class }
+}
+
+priv fn is_edit_script_op(b: u8) -> bool {
+    b == 'C' || b == 'D' || b == 'I' || b == 'A' || b == 'Z'
+}
+
+/// Parses an embedded schema prefix on the first occurrence of `ntype` in a Neutral Binary stream
+/// (§5.3): `0xFF` copies `SCH_13006`, `C`/`D`/`I`/`A`/`Z` patches `SCH_13006`, and unknown node
+/// types read a full inline definition.
+pub fn SchemaRegistry.resolve_embedded(
+    mut reg: SchemaRegistry,
+    ntype: u16,
+    mut r: std.bytes.Reader,
+    stream: str,
+) fails { typeo_core.ParseError } {
+    if reg.active.contains(ntype) { return }
+    if reg.active.len() >= MAX_ACTIVE_SCHEMAS {
+        fail typeo_core.ParseError.MalformedStream {
+            stream: stream.clone(),
+            offset: r.pos(),
+            detail: "too many distinct Parasolid schema node types",
+        }
+    }
+    let first_off = r.pos()
+    let .Some(first) = r.u8() else {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: first_off }
+    }
+    if first == 0xFFu8 {
+        let .Some(b) = reg.base.get_cloned(ntype) else {
+            fail typeo_core.ParseError.UnsupportedSchema {
+                schema: "embedded 0xFF references unknown base node type ${ntype}",
+            }
+        }
+        reg.active.insert(ntype, move b)
+        return
+    }
+
+    let nfields: u64 = first.to_u64()
+    let has_base = reg.base.contains(ntype)
+    let nxt_is_op = if r.peek_u8() is .Some(b) { is_edit_script_op(b) } else { false }
+
+    if has_base && nxt_is_op {
+        let .Some(base_schema) = reg.base.get_cloned(ntype) else {
+            fail typeo_core.ParseError.UnsupportedSchema { schema: "missing base node type ${ntype}" }
+        }
+        let out_fields: Vec<FieldDef> = Vec.with_capacity(nfields)
+        let bi: u64 = 0u64
+        let ops: u64 = 0u64
+        let saw_z: bool = false
+        while ops < MAX_EDIT_OPS {
+            ops += 1u64
+            let op_off = r.pos()
+            let .Some(op) = r.u8() else {
+                fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: op_off }
+            }
+            if op == 'Z' {
+                saw_z = true
+                break
+            } else if op == 'C' {
+                if bi >= base_schema.fields.len() {
+                    fail typeo_core.ParseError.MalformedStream {
+                        stream: stream.clone(),
+                        offset: op_off,
+                        detail: "schema edit script C exceeded base field count for type ${ntype}",
+                    }
+                }
+                out_fields.push(base_schema.fields[bi].clone())
+                bi += 1u64
+            } else if op == 'D' {
+                if bi >= base_schema.fields.len() {
+                    fail typeo_core.ParseError.MalformedStream {
+                        stream: stream.clone(),
+                        offset: op_off,
+                        detail: "schema edit script D exceeded base field count for type ${ntype}",
+                    }
+                }
+                bi += 1u64
+            } else if op == 'I' || op == 'A' {
+                let fd = read_inline_field_def(mut r, stream)?
+                out_fields.push(move fd)
+            } else {
+                fail typeo_core.ParseError.MalformedStream {
+                    stream: stream.clone(),
+                    offset: op_off,
+                    detail: "unexpected schema edit opcode ${op}",
+                }
+            }
+        }
+        if !saw_z {
+            fail typeo_core.ParseError.MalformedStream {
+                stream: stream.clone(),
+                offset: r.pos(),
+                detail: "schema edit script missing Z terminator for type ${ntype}",
+            }
+        }
+        if out_fields.len() != nfields {
+            fail typeo_core.ParseError.MalformedStream {
+                stream: stream.clone(),
+                offset: r.pos(),
+                detail: "schema edit script produced ${out_fields.len()} fields, expected ${nfields}",
+            }
+        }
+        reg.active.insert(ntype, NodeSchema {
+            node_type: ntype,
+            name: base_schema.name,
+            fields: out_fields,
+        })
+        return
+    }
+
+    // Full inline node-type definition (unknown or redefined node type).
+    let type_name = read_xt_short_string(mut r, stream)?
+    let _type_desc = read_xt_short_string(mut r, stream)?
+    let out_fields: Vec<FieldDef> = Vec.with_capacity(nfields)
+    for _i in 0..nfields {
+        let fd = read_inline_field_def(mut r, stream)?
+        out_fields.push(move fd)
+    }
+    reg.active.insert(ntype, NodeSchema {
+        node_type: ntype,
+        name: type_name,
+        fields: out_fields,
+    })
+}

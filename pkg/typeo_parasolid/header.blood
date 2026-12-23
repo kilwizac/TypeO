@@ -1,0 +1,365 @@
+/// Parasolid XT transmit header parser supporting BIG-ENDIAN Neutral Binary (`PS\0\0`)
+/// and ASCII text (`**...`) headers.
+namespace typeo_parasolid
+
+/// Underlying Parasolid transmit wire encoding.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum XtFormat {
+    NeutralBinary
+    AsciiText
+}
+
+/// Classification of the embedded Parasolid transmit payload.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum XtTransmitKind {
+    Partition
+    Part
+    Deltas
+    Unknown
+}
+
+/// Key/value pair parsed from an ASCII XT header section (`PART1`, `PART2`, or `PART3`).
+@derive(Eq, Show, std.Json)
+pub struct HeaderKv {
+    pub key: str
+    pub value: str
+}
+
+/// Parsed Parasolid XT transmit header metadata and payload start offset.
+@derive(Eq, Show, std.Json)
+pub struct XtHeader {
+    pub format: XtFormat
+    pub transmit_kind: XtTransmitKind = XtTransmitKind.Unknown
+    pub modeller: str = ""
+    pub modeller_version: u32 = 0u32
+    pub schema_key: str = ""
+    pub schema_version: u32 = 0u32
+    pub base_schema: Option<u32> = .None
+    pub max_node_types: Option<u16> = .None
+    pub user_field_size: i32 = 0i32
+    pub part1: Vec<HeaderKv> = []
+    pub part2: Vec<HeaderKv> = []
+    pub part3: Vec<HeaderKv> = []
+    pub payload_offset: u64 = 0u64
+}
+
+priv const MAX_HEADER_STRING_LEN: u64 = 4_096u64
+priv const MAX_ASCII_HEADER_SCAN: u64 = 65_536u64
+priv const MAX_USER_FIELD_SIZE: i32 = 1_024i32
+
+/// Converts a Latin-1 (ISO 8859-1) byte slice into an owned UTF-8 `str`.
+pub fn latin1_to_utf8(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xC0u8 | (b >> 6u8))
+            out.push_byte(0x80u8 | (b & 0x3Fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Classifies a Parasolid transmit payload from its modeller string.
+priv fn classify_transmit_kind(modeller: str) -> XtTransmitKind {
+    let low = typeo_core.ascii_lower(modeller)
+    if low.contains("(partition)") {
+        XtTransmitKind.Partition
+    } else if low.contains("(deltas)") {
+        XtTransmitKind.Deltas
+    } else if low.contains("transmit file created") || low.contains("(part)") {
+        XtTransmitKind.Part
+    } else {
+        XtTransmitKind.Unknown
+    }
+}
+
+/// Parses an ASCII decimal `u32` prefix or whole token, returning `0` on failure.
+priv fn parse_decimal_u32(s: str) -> u32 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return 0u32 }
+    let v = std.num.parse_u64(trimmed) ?? 0u64
+    if v > std.u32.MAX.to_u64() { 0u32 } else { v.to_u32() }
+}
+
+/// Extracts a version integer from strings like `"Parasolid (partition) version 36.0.150"`.
+priv fn parse_modeller_version(modeller: str) -> u32 {
+    let low = typeo_core.ascii_lower(modeller)
+    let start_opt: Option<u64> = try {
+        .Some(low.find("version ")?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(at) = start_opt else { return 0u32 }
+    let pos: u64 = at + 8u64
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while pos < modeller.len() {
+        let b: u8 = modeller.byte(pos)
+        if b >= '0' && b <= '9' {
+            acc = acc * 10u64 + (b - '0').to_u64()
+            digits += 1u64
+            if digits >= 9u64 { break }
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    acc.to_u32()
+}
+
+/// Parses `SCH_<ver>`, `SCH_<mod>_<ver>`, or `SCH_<mod>_<ver>_<base>` schema keys.
+/// Returns `(modeller_ver, schema_ver, base_schema, part_count)`.
+priv fn parse_schema_key_parts(schema_key: str) -> (u32, u32, Option<u32>, u64) {
+    let parts = schema_key.split("_")
+    let n = parts.len()
+    if n >= 4u64 && parts[0] == "SCH" {
+        let mod_v = parse_decimal_u32(parts[1])
+        let sch_v = parse_decimal_u32(parts[2])
+        let base_v = parse_decimal_u32(parts[3])
+        let base_opt: Option<u32> = if base_v > 0u32 { .Some(base_v) } else { .None }
+        (mod_v, sch_v, base_opt, n)
+    } else if n == 3u64 && parts[0] == "SCH" {
+        (parse_decimal_u32(parts[1]), parse_decimal_u32(parts[2]), .None, n)
+    } else if n == 2u64 && parts[0] == "SCH" {
+        (0u32, parse_decimal_u32(parts[1]), .None, n)
+    } else {
+        (0u32, 0u32, .None, n)
+    }
+}
+
+/// Parses a Neutral Binary (`PS\0\0`, BIG-ENDIAN) Parasolid XT header per FORMAT_SPEC §5.1.
+priv fn parse_neutral_binary_header(bytes: [u8]) -> XtHeader fails { typeo_core.ParseError } {
+    let stream = "parasolid.xt"
+    if bytes.len() < 4u64 {
+        fail typeo_core.ParseError.UnexpectedEof { stream, offset: bytes.len() }
+    }
+    if bytes[2] != 0u8 || bytes[3] != 0u8 {
+        fail typeo_core.ParseError.UnsupportedFormat {
+            detail: "non-neutral native-machine Parasolid binary header (flavour != 0x0000)",
+        }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(4u64)
+
+    // Field 3: ModellerString (`i16 BE` length + Latin-1 bytes)
+    let mod_len_off = r.pos()
+    let .Some(mod_len_raw) = r.i16_be() else {
+        fail typeo_core.ParseError.UnexpectedEof { stream, offset: mod_len_off }
+    }
+    if mod_len_raw < 0i16 || mod_len_raw.to_u64() > MAX_HEADER_STRING_LEN {
+        fail typeo_core.ParseError.MalformedStream {
+            stream,
+            offset: mod_len_off,
+            detail: "invalid Parasolid modeller string length",
+        }
+    }
+    let mod_off = r.pos()
+    let .Some(mod_raw) = r.take(mod_len_raw.to_u64()) else {
+        fail typeo_core.ParseError.UnexpectedEof { stream, offset: mod_off }
+    }
+    let modeller = latin1_to_utf8(mod_raw)
+    let transmit_kind = classify_transmit_kind(modeller)
+
+    // Field 4: SchemaString (`i32 BE` length + Latin-1 bytes)
+    let sch_len_off = r.pos()
+    let .Some(sch_len_raw) = r.i32_be() else {
+        fail typeo_core.ParseError.UnexpectedEof { stream, offset: sch_len_off }
+    }
+    if sch_len_raw < 0i32 || sch_len_raw.to_u64() > MAX_HEADER_STRING_LEN {
+        fail typeo_core.ParseError.MalformedStream {
+            stream,
+            offset: sch_len_off,
+            detail: "invalid Parasolid schema string length",
+        }
+    }
+    let sch_off = r.pos()
+    let .Some(sch_raw) = r.take(sch_len_raw.to_u64()) else {
+        fail typeo_core.ParseError.UnexpectedEof { stream, offset: sch_off }
+    }
+    let schema_key = latin1_to_utf8(sch_raw)
+    let (sch_mod_ver, schema_version, base_schema, part_count) = parse_schema_key_parts(schema_key)
+    let modeller_version = if sch_mod_ver > 0u32 { sch_mod_ver } else { parse_modeller_version(modeller) }
+
+    // Field 5 (conditional): MaxNodeTypes (`u16 BE`), present iff 4-part schema key with base schema
+    let max_node_types: Option<u16> = if part_count >= 4u64 && base_schema is .Some(_) {
+        let mnt_off = r.pos()
+        let .Some(mnt) = r.u16_be() else {
+            fail typeo_core.ParseError.UnexpectedEof { stream, offset: mnt_off }
+        }
+        .Some(mnt)
+    } else {
+        .None
+    }
+
+    // Field 6: UserFieldSize (`i32 BE`)
+    let ufs_off = r.pos()
+    let .Some(user_field_size) = r.i32_be() else {
+        fail typeo_core.ParseError.UnexpectedEof { stream, offset: ufs_off }
+    }
+    if user_field_size < 0i32 || user_field_size > MAX_USER_FIELD_SIZE {
+        fail typeo_core.ParseError.MalformedStream {
+            stream,
+            offset: ufs_off,
+            detail: "invalid Parasolid user_field_size",
+        }
+    }
+
+    XtHeader {
+        format: XtFormat.NeutralBinary,
+        transmit_kind,
+        modeller,
+        modeller_version,
+        schema_key,
+        schema_version,
+        base_schema,
+        max_node_types,
+        user_field_size,
+        payload_offset: r.pos(),
+    }
+}
+
+/// Parses `;`-separated `KEY=VALUE` pairs inside an ASCII XT header section (`PART1`/`PART2`/`PART3`).
+priv fn parse_ascii_section_kvs(section_text: str, mut out: Vec<HeaderKv>) {
+    let items = section_text.split(";")
+    for item in items {
+        let trimmed = item.trim()
+        if trimmed.is_empty() { continue }
+        let eq_opt: Option<u64> = try {
+            .Some(trimmed.find("=")?)
+        } catch {
+            NotFound => .None,
+        }
+        if eq_opt is .Some(eq) {
+            let key: str = {
+                let kv: view str = trimmed[0u64..eq]
+                kv.trim()
+            }
+            let val: str = {
+                let vv: view str = trimmed[eq + 1u64..]
+                vv.trim()
+            }
+            if !key.is_empty() {
+                out.push(HeaderKv { key, value: val })
+            }
+        }
+    }
+}
+
+/// Parses an ASCII text Parasolid XT header (`**...` through `**END_OF_HEADER`).
+priv fn parse_ascii_header(bytes: [u8]) -> XtHeader fails { typeo_core.ParseError } {
+    let stream = "parasolid.xt"
+    let scan_len = std.num.min<u64>(bytes.len(), MAX_ASCII_HEADER_SCAN)
+    let end_marker = b"**END_OF_HEADER"
+    let end_idx = std.bytes.find(bytes, 0u64, scan_len, end_marker)
+    if end_idx >= scan_len {
+        fail typeo_core.ParseError.MalformedStream {
+            stream,
+            offset: 0u64,
+            detail: "ASCII Parasolid XT header missing **END_OF_HEADER marker",
+        }
+    }
+
+    // Advance payload_offset past the line containing **END_OF_HEADER
+    let payload_off: u64 = end_idx + end_marker.len()
+    while payload_off < scan_len {
+        let b: u8 = bytes[payload_off]
+        payload_off += 1u64
+        if b == '\n' { break }
+    }
+
+    let hdr_slice = latin1_to_utf8(bytes[0u64..end_idx])
+    let part1: Vec<HeaderKv> = []
+    let part2: Vec<HeaderKv> = []
+    let part3: Vec<HeaderKv> = []
+    let section: u8 = 0u8
+    let buf = std.bytes.Bytes.new()
+
+    let lines = hdr_slice.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("**PART1") {
+            if section == 2u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part2) }
+            if section == 3u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part3) }
+            buf.clear()
+            section = 1u8
+            let rest: view str = t[7u64..]
+            buf.push_str(rest)
+        } else if t.starts_with("**PART2") {
+            if section == 1u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part1) }
+            if section == 3u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part3) }
+            buf.clear()
+            section = 2u8
+            let rest: view str = t[7u64..]
+            buf.push_str(rest)
+        } else if t.starts_with("**PART3") {
+            if section == 1u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part1) }
+            if section == 2u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part2) }
+            buf.clear()
+            section = 3u8
+            let rest: view str = t[7u64..]
+            buf.push_str(rest)
+        } else if t.starts_with("**") {
+            continue
+        } else if section > 0u8 {
+            buf.push_str(t)
+        }
+    }
+    if section == 1u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part1) }
+    if section == 2u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part2) }
+    if section == 3u8 { parse_ascii_section_kvs(buf.to_str() ?? "", mut part3) }
+
+    let modeller: str = ""
+    let schema_key: str = ""
+    let user_field_size: i32 = 0i32
+    for kv in part1 {
+        if kv.key == "MOD" { modeller = kv.value.clone() }
+    }
+    for kv in part2 {
+        if kv.key == "SCH" { schema_key = kv.value.clone() }
+        if kv.key == "USFLD_SIZE" { user_field_size = parse_decimal_u32(kv.value).to_i32() }
+    }
+    for kv in part3 {
+        if schema_key.is_empty() && kv.key == "SCH" { schema_key = kv.value.clone() }
+    }
+
+    let (sch_mod_ver, schema_version, base_schema, _) = parse_schema_key_parts(schema_key)
+    let modeller_version = if sch_mod_ver > 0u32 { sch_mod_ver } else { parse_modeller_version(modeller) }
+
+    XtHeader {
+        format: XtFormat.AsciiText,
+        transmit_kind: classify_transmit_kind(modeller),
+        modeller,
+        modeller_version,
+        schema_key,
+        schema_version,
+        base_schema,
+        max_node_types: .None,
+        user_field_size,
+        part1,
+        part2,
+        part3,
+        payload_offset: payload_off,
+    }
+}
+
+/// Detects and parses either a BIG-ENDIAN Neutral Binary (`PS\0\0`) or ASCII text (`**...`)
+/// Parasolid XT transmit header.
+pub fn parse_xt_header(bytes: [u8]) -> XtHeader fails { typeo_core.ParseError } {
+    let stream = "parasolid.xt"
+    if bytes.len() < 2u64 {
+        fail typeo_core.ParseError.UnexpectedEof { stream, offset: bytes.len() }
+    }
+    if bytes[0] == 'P' && bytes[1] == 'S' {
+        return parse_neutral_binary_header(bytes)?
+    }
+    if bytes[0] == '*' && bytes[1] == '*' {
+        return parse_ascii_header(bytes)?
+    }
+    fail typeo_core.ParseError.MalformedStream {
+        stream,
+        offset: 0u64,
+        detail: "unrecognized Parasolid XT magic (expected PS\\0\\0 or **)",
+    }
+}
