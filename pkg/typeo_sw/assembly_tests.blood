@@ -93,3 +93,21 @@ test "COMPINSTANCETREE guards against cyclic swModelRef graphs" {
     assert diag.warning_count() == 1u64
     assert diag.entries[0].code == "sw.asm_cycle"
 }
+
+test "COMPINSTANCETREE reads saved 4x4 row-vector swTransform and the most recent swConfiguration" {
+    let xml = "<swSolidWorks><swHeader><swFile id=\"f0\" swPath=\"C:\\Top.SLDASM\" /><swFile id=\"f1\" swPath=\"C:\\Sub.SLDASM\" /><swFile id=\"f2\" swPath=\"C:\\Pin.SLDPRT\" /></swHeader><swConfigurationList><swConfiguration id=\"c0\" swModelRef=\"m0\" swMostRecentConfiguration=\"NO\" /><swConfiguration id=\"c1\" swModelRef=\"m1\" swMostRecentConfiguration=\"YES\" /></swConfigurationList><swModelList><swModel id=\"m0\" swFileRef=\"f0\" swConfigurationId=\"0\" swConfigurationName=\"Short\"><swReference swName=\"Pin-9\" swModelRef=\"m3\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\" /></swModel><swModel id=\"m1\" swFileRef=\"f0\" swConfigurationId=\"1\" swConfigurationName=\"Long\"><swReference swName=\"Sub-1\" swModelRef=\"m2\" swSuppressed=\"NO\" swTransform=\"0 1 0 0 -1 0 0 0 0 0 1 0 0.5 0 0.25 1\" /></swModel><swModel id=\"m2\" swFileRef=\"f1\" swConfigurationId=\"0\" swConfigurationName=\"Default\"><swReference swName=\"Pin-1\" swModelRef=\"m3\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 0 1 0 0 0 0 1 0 0.1 0 0 1\" /></swModel><swModel id=\"m3\" swFileRef=\"f2\" swConfigurationId=\"0\" swConfigurationName=\"Default\" /></swModelList></swSolidWorks>"
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = parse_comp_instance_tree(xml, .None, mut diag) else { assert false; return }
+    assert tree.active_config_name == "Long"
+    assert tree.root_instances.len() == 1u64
+    let sub = tree.instances[tree.root_instances[0].to_u64()].clone()
+    assert sub.name == "Sub-1"
+    // Local +X maps to +Y; the translation is in the last row.
+    assert sub.transform.transform_point(typeo_core.Vec3.new(1.0f64, 0.0f64, 0.0f64)).approx_eq(typeo_core.Vec3.new(0.5f64, 1.0f64, 0.25f64), 1.0e-12f64)
+    let pin = tree.instances[sub.children[0].to_u64()].clone()
+    let world = sub.transform.transform_point(pin.transform.transform_point(typeo_core.VEC3_ZERO))
+    assert world.approx_eq(typeo_core.Vec3.new(0.5f64, 0.1f64, 0.25f64), 1.0e-12f64)
+
+    let .Some(first) = parse_comp_instance_tree(xml, .Some(0u32), mut diag) else { assert false; return }
+    assert first.active_config_name == "Short"
+}

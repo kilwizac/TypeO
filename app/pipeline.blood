@@ -534,31 +534,89 @@ pub fn merge_brep_models(mut dst: typeo_core.BRepModel, move src: typeo_core.BRe
     dst.diagnostics.merge(move diagnostics)
 }
 
-/// Decodes all embedded Parasolid blobs in `doc` into one combined [[typeo_core.BRepModel]].
-pub fn decode_all_parasolid_blobs(
+/// Indices of the blobs that belong to the active configuration. When it has no saved geometry, the
+/// first configuration that does is used instead, with a warning.
+pub fn active_parasolid_blobs(doc: typeo_sw.SwDocument, mut diag: typeo_core.DiagnosticLog) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if doc.parasolid_blobs.is_empty() { return out }
+    let wanted = doc.meta.active_configuration ?? doc.parasolid_blobs[0].config_name.clone()
+    for i in 0..doc.parasolid_blobs.len() {
+        if doc.parasolid_blobs[i].config_name == wanted { out.push(i) }
+    }
+    if !out.is_empty() { return out }
+    let first = doc.parasolid_blobs[0].config_name.clone()
+    diag.push(
+        typeo_core.Diagnostic.warn(
+            "parasolid.active_config_missing",
+            "configuration '${wanted}' has no saved geometry; using '${first}'",
+        ),
+    )
+    for i in 0..doc.parasolid_blobs.len() {
+        if doc.parasolid_blobs[i].config_name == first { out.push(i) }
+    }
+    out
+}
+
+/// At or above this shared-vertex fraction, an imported body is an earlier state of a partition body.
+priv const SUPERSEDED_OVERLAP: f64 = 0.5f64
+
+/// Decodes the bodies of the active configuration into one combined [[typeo_core.BRepModel]]. An imported
+/// body that later features edited is stored twice, so its original is left out. Fails if any blob
+/// cannot be decoded, because the remaining bodies would not be the whole part.
+pub fn decode_active_configuration(
     doc: typeo_sw.SwDocument,
     mut diag: typeo_core.DiagnosticLog,
-) -> typeo_core.BRepModel {
-    let combined = typeo_core.BRepModel.new(true)
-    for i in 0..doc.parasolid_blobs.len() {
-        let blob_view = doc.parasolid_blobs[i].bytes.view_of()
+) -> typeo_core.BRepModel fails { typeo_core.ParseError } {
+    let partition = typeo_core.BRepModel.new(true)
+    let imported: Vec<typeo_core.BRepModel> = []
+    let imported_names: Vec<str> = []
+    for i in active_parasolid_blobs(doc, mut diag) {
         let src_name = doc.parasolid_blobs[i].source_stream.clone()
-        let decoded_opt: Option<typeo_core.BRepModel> = try {
-            .Some(typeo_parasolid.decode_xt_to_brep(blob_view)?)
+        let decoded = try {
+            typeo_parasolid.decode_xt_to_brep(doc.parasolid_blobs[i].bytes.view_of())?
         } catch {
             e => {
                 diag.push(
-                    typeo_core.Diagnostic.warn(
+                    typeo_core.Diagnostic.error(
                         "parasolid.decode_failed",
                         "failed to decode Parasolid blob: ${std.text.show(e)}",
                     ).with_stream(src_name),
                 )
-                .None
+                fail e
             },
         }
-        if move decoded_opt is .Some(part_model) {
-            merge_brep_models(mut combined, move part_model)
+        if typeo_core.ascii_lower(src_name).ends_with("localbodies") {
+            imported.push(move decoded)
+            imported_names.push(move src_name)
+        } else {
+            merge_brep_models(mut partition, move decoded)
         }
+    }
+
+    let combined = partition.clone()
+    let k: u64 = 0u64
+    for body in move imported {
+        let overlap = body.vertex_overlap(partition)
+        let src_name = imported_names[k].clone()
+        k += 1u64
+        if overlap >= SUPERSEDED_OVERLAP {
+            diag.push(
+                typeo_core.Diagnostic.info(
+                    "parasolid.imported_body_superseded",
+                    "left out an imported body that later features edited",
+                ).with_stream(move src_name),
+            )
+            continue
+        }
+        if overlap > 0.0f64 {
+            diag.push(
+                typeo_core.Diagnostic.warn(
+                    "parasolid.imported_body_overlaps",
+                    "an imported body shares some vertices with a native body; both were kept",
+                ).with_stream(move src_name),
+            )
+        }
+        merge_brep_models(mut combined, move body)
     }
     for d in combined.diagnostics.entries_view() {
         diag.push(d.clone())
@@ -744,7 +802,10 @@ pub fn run_extract_xt(
         return 1u8
     }
     if out_opt is .Some(out_path) {
-        let first_bytes = loaded.doc.parasolid_blobs[0].bytes.view_of()
+        let diag = typeo_core.DiagnosticLog.new()
+        let first = active_parasolid_blobs(loaded.doc, mut diag)[0]
+        emit_diagnostics_stderr(diag)
+        let first_bytes = loaded.doc.parasolid_blobs[first].bytes.view_of()
         try {
             write_output_bytes(out_path, first_bytes)?
         } catch {
@@ -806,7 +867,15 @@ pub fn run_convert(
                 std.sys.Stdio.eprintln("typeo convert: no embedded Parasolid B-Rep data found in ${file.display_safe()}")
                 return 1u8
             }
-            let model = decode_all_parasolid_blobs(loaded.doc, mut diag)
+            let model = try {
+                decode_active_configuration(loaded.doc, mut diag)?
+            } catch {
+                e => {
+                    emit_diagnostics_stderr(diag)
+                    std.sys.Stdio.eprintln("typeo convert: some geometry could not be decoded, so no file was written: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
             if model.bodies.is_empty() {
                 emit_diagnostics_stderr(diag)
                 std.sys.Stdio.eprintln("typeo convert: decoded Parasolid stream(s) contained no exportable B-Rep bodies")
@@ -925,9 +994,18 @@ pub fn run_convert(
                 std.sys.Stdio.eprintln("typeo convert: no embedded Parasolid XT blob found in ${file.display_safe()}")
                 return 1u8
             }
+            let active = active_parasolid_blobs(loaded.doc, mut diag)
+            if active.len() > 1u64 {
+                diag.push(
+                    typeo_core.Diagnostic.warn(
+                        "parasolid.more_blobs",
+                        "wrote 1 of ${active.len()} blobs of this configuration; use extract-xt --all-dir for the rest",
+                    ),
+                )
+            }
             emit_diagnostics_stderr(diag)
             try {
-                write_output_bytes(out_path, loaded.doc.parasolid_blobs[0].bytes.view_of())?
+                write_output_bytes(out_path, loaded.doc.parasolid_blobs[active[0]].bytes.view_of())?
             } catch {
                 std.sys.IoError { kind, path } => {
                     std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")

@@ -95,3 +95,16 @@ test "raw uncompressed PS\\0\\0, ASCII ** transmit, and max_out zip-bomb guard" 
     assert capped.is_empty()
     assert diag.warning_count() >= 1u64
 }
+
+test "LocalBodies beside a filled Partition keeps the configuration name" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("Contents/Config-0-Partition", b"PS\x00\x00\x00\x05hello", false)
+    a.add_stream("Contents/Config-0-FeatureBodies/LocalBodies", b"PS\x00\x00\x00\x05world", false)
+    let cfgs: [ConfigInfo; 1] = [ConfigInfo { index: 0u32, name: "Machined" }]
+    let diag = typeo_core.DiagnosticLog.new()
+    let blobs = extract_parasolid_blobs(a, cfgs, mut diag)
+    assert blobs.len() == 2u64
+    assert blobs[0].config_name == "Machined"
+    assert blobs[1].config_name == "Machined"
+    assert blobs[1].source_stream == "Contents/Config-0-FeatureBodies/LocalBodies"
+}

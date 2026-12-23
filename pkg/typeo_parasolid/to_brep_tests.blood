@@ -1175,3 +1175,287 @@ test "planar face picks largest 2D AABB loop as outer when hole loops appear fir
     assert (c.b.to_f64() - 0.933f64).abs() < 1.0e-4f64
     assert (c.a.to_f64() - 0.750f64).abs() < 1.0e-4f64
 }
+
+test "HELIX_SU_FORM base layout leaves the following node aligned" {
+    let b = xt_builder_new()
+    xt_begin_node(mut b, NT_HELIX_SU_FORM, .None, 1u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    b.w.push_u8('+')
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 6.5f64)
+    xt_f64(mut b, 0.00125f64)
+    xt_f64(mut b, 0.0002f64)
+    xt_f64(mut b, 1.0e-8f64)
+    emit_point(mut b, 2u32, 0.25f64, 0.5f64, 0.75f64)
+    let bytes = xt_finish(move b)
+    let doc = parse_xt(bytes.view_of())?
+    assert doc.node_count() == 2u64
+    let .Some(helix) = doc.node_view(1u32) else { assert false; return }
+    assert helix.double("pitch") == .Some(0.00125f64)
+    assert helix.double("gap") == .Some(0.0002f64)
+    let .Some(pt) = doc.node_view(2u32) else { assert false; return }
+    assert pt.vec3("pvec") == .Some(typeo_core.Vec3.new(0.25f64, 0.5f64, 0.75f64))
+}
+
+priv fn point_link(mut doc: XtDocument, idx: u32, field: str, target: u32) {
+    for n in mut doc.nodes {
+        if n.index != idx { continue }
+        for f in mut n.fields {
+            if f.name == field { f.value = XtValue.Ptrs { values: [target] } }
+        }
+    }
+}
+
+priv fn links_accepted(doc: XtDocument) -> bool {
+    try {
+        doc.validate_pointers()?
+        true
+    } catch {
+        typeo_core.ParseError.EntityNotFound { .. } => false,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. } => true,
+    }
+}
+
+test "links to body and attribute neighbours outside a part transmit are accepted, other gaps are not" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 0u32, 0u32)
+    emit_att_def_id(mut b, 5u32, "SDL/TYSA_COLOUR")
+    emit_attrib_def(mut b, 6u32, 5u32, 8001i32)
+    let bytes = xt_finish(move b)
+    let doc = parse_xt(bytes.view_of())?
+    point_link(mut doc, 1u32, "next", 40u32)
+    point_link(mut doc, 1u32, "previous", 41u32)
+    point_link(mut doc, 6u32, "next", 42u32)
+    assert links_accepted(doc)
+    assert xt_to_brep(doc)?.bodies.len() == 1u64
+
+    let lost_shell = doc.clone()
+    point_link(mut lost_shell, 1u32, "shell", 43u32)
+    assert !links_accepted(lost_shell)
+    let lost_identifier = doc.clone()
+    point_link(mut lost_identifier, 6u32, "identifier", 44u32)
+    assert !links_accepted(lost_identifier)
+}
+
+test "OFFSET_SURF falls back to its basis only when the two coincide" {
+    for (offset_m, resolved) in [(0.0f64, true), (0.002f64, false)] {
+        let b = xt_builder_new()
+        emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+        emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+        emit_face(mut b, 10u32, 0u32, 0u32, 0u32, 2u32, 20u32, '+')
+        emit_plane(mut b, 21u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+        xt_begin_node(mut b, NT_OFFSET_SURF, .None, 20u32)
+        xt_common_geom(mut b, 20i32, '+')
+        b.w.push_u8('+')
+        b.w.push_u8(1u8)
+        xt_ptr(mut b, 21u32)
+        xt_f64(mut b, offset_m)
+        xt_f64(mut b, 1.0f64)
+        let bytes = xt_finish(move b)
+        let model = decode_xt_to_brep(bytes.view_of())?
+        let .ProceduralApprox { fallback, .. } = model.surfaces[model.faces[0].surface.to_u64()] else { assert false; return }
+        assert fallback.is_some() == resolved
+    }
+}
+
+/// Emits a sheet body with one face on surface 50 and one tolerant edge. The edge has no curve of its own;
+/// its fin has a `TRIMMED_CURVE` over an `SP_CURVE` that is straight from `uv0` to `uv1`.
+priv fn emit_tolerant_edge(
+    mut b: XtBuilder,
+    ring: bool,
+    fin_sense: u8,
+    ends: (typeo_core.Vec3, typeo_core.Vec3),
+    uv0: typeo_core.Vec2,
+    uv1: typeo_core.Vec2,
+    range: (f64, f64),
+) {
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+    if ring {
+        emit_fin(mut b, 12u32, 11u32, 12u32, 12u32, 0u32, 0u32, 14u32, 60u32, fin_sense)
+    } else {
+        emit_fin(mut b, 12u32, 11u32, 13u32, 13u32, 31u32, 0u32, 14u32, 60u32, fin_sense)
+        emit_fin(mut b, 13u32, 11u32, 12u32, 12u32, 30u32, 0u32, 0u32, 0u32, '+')
+        emit_point(mut b, 32u32, ends.0.x, ends.0.y, ends.0.z)
+        emit_point(mut b, 33u32, ends.1.x, ends.1.y, ends.1.z)
+        emit_vertex(mut b, 30u32, 32u32, 1.0e-6f64)
+        emit_vertex(mut b, 31u32, 33u32, 1.0e-6f64)
+    }
+    emit_edge(mut b, 14u32, 12u32, 0u32, 1.0e-6f64)
+
+    xt_begin_node(mut b, NT_TRIMMED_CURVE, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '+')
+    xt_ptr(mut b, 61u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, range.0)
+    xt_f64(mut b, range.1)
+
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 61u32)
+    xt_common_geom(mut b, 61i32, '+')
+    xt_ptr(mut b, 50u32)
+    xt_ptr(mut b, 62u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 1.0e-6f64)
+
+    xt_begin_node(mut b, NT_B_CURVE, .None, 62u32)
+    xt_common_geom(mut b, 62i32, '+')
+    xt_ptr(mut b, 63u32)
+    xt_ptr(mut b, 0u32)
+
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 63u32)
+    b.w.push_u16_be(1u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32) // two knots in use; the arrays below hold three
+    for _ in 0..5u64 { b.w.push_u8(0u8) }
+    xt_ptr(mut b, 64u32)
+    xt_ptr(mut b, 65u32)
+    xt_ptr(mut b, 66u32)
+    emit_bspline_vertices(mut b, 64u32, [uv0.x, uv0.y, uv1.x, uv1.y])
+    emit_knot_mult(mut b, 65u32, [2i16, 2i16, 1i16])
+    emit_knot_set(mut b, 66u32, [0.0f64, 1.0f64, 2.0f64])
+}
+
+priv fn edge_polyline(model: typeo_core.BRepModel) -> Vec<typeo_core.Vec3> {
+    let .Some(cid) = model.edges[0].curve else { return [] }
+    match model.curves_3d[cid.to_u64()] {
+        .Polyline { points } => points.clone(),
+        _ => [],
+    }
+}
+
+test "tolerant ring edge follows its SP_CURVE around the cylinder" {
+    let tau = 2.0f64 * std.f64.PI
+    let senses: [u8; 2] = ['+', '-']
+    for fin_sense in senses {
+        let b = xt_builder_new()
+        emit_tolerant_edge(
+            mut b, true, fin_sense, (typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO),
+            typeo_core.Vec2.new(0.0f64, 0.03f64), typeo_core.Vec2.new(tau, 0.03f64), (0.0f64, 1.0f64),
+        )
+        emit_cylinder(mut b, 50u32, '+', 0.1f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.004f64, 1.0f64, 0.0f64, 0.0f64)
+        let bytes = xt_finish(move b)
+        let model = decode_xt_to_brep(bytes.view_of())?
+        let pts = edge_polyline(model)
+        assert pts.len() > 50u64
+        let centre = typeo_core.Vec3.new(100.0f64, 0.0f64, 30.0f64)
+        for i in 0..pts.len() {
+            assert (pts[i].dist(centre) - 4.0f64).abs() < 1.0e-9f64
+            assert (pts[i].z - 30.0f64).abs() < 1.0e-9f64
+            if i > 0u64 {
+                let mid = pts[i].add(pts[i - 1u64]).scale(0.5f64)
+                assert 4.0f64 - mid.dist(centre) <= 5.0e-4f64
+            }
+        }
+        assert pts[0].dist(pts[pts.len() - 1u64]) < 1.0e-9f64
+        // The ring starts on the curve, not at the origin, and the fin decides the edge direction.
+        assert model.vertices[0].point.approx_eq(typeo_core.Vec3.new(104.0f64, 0.0f64, 30.0f64), 1.0e-9f64)
+        assert model.edges[0].same_sense == (fin_sense == '+')
+        assert model.validate().is_empty()
+    }
+}
+
+test "trimmed SP_CURVE range may run across the closing point, and cone v is axial" {
+    let tau = 2.0f64 * std.f64.PI
+    let half_angle: f64 = 0.5f64
+    let tan_a = half_angle.sin() / half_angle.cos()
+    let v: f64 = 0.02f64
+    let radius = 0.004f64 + v * tan_a
+    let b = xt_builder_new()
+    // Three quarters of a turn to one and a quarter: from -Y through +X to +Y.
+    emit_tolerant_edge(
+        mut b, false, '+',
+        (typeo_core.Vec3.new(0.0f64, -radius, v), typeo_core.Vec3.new(0.0f64, radius, v)),
+        typeo_core.Vec2.new(0.0f64, v), typeo_core.Vec2.new(tau, v), (0.75f64, 1.25f64),
+    )
+    xt_begin_node(mut b, NT_CONE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 0.004f64)
+    xt_f64(mut b, half_angle.sin())
+    xt_f64(mut b, half_angle.cos())
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    let bytes = xt_finish(move b)
+    let model = decode_xt_to_brep(bytes.view_of())?
+    let pts = edge_polyline(model)
+    assert pts.len() > 20u64
+    assert pts[0].approx_eq(typeo_core.Vec3.new(0.0f64, -radius * 1000.0f64, 20.0f64), 1.0e-6f64)
+    assert pts[pts.len() - 1u64].approx_eq(typeo_core.Vec3.new(0.0f64, radius * 1000.0f64, 20.0f64), 1.0e-6f64)
+    let furthest = pts[0].x
+    for p in pts { furthest = std.f64.max(furthest, p.x) }
+    assert (furthest - radius * 1000.0f64).abs() < 1.0e-6f64
+}
+
+test "SP_CURVE on a B_SURFACE is evaluated, and one that cannot be evaluated stays unresolved" {
+    let ends = (typeo_core.VEC3_ZERO, typeo_core.Vec3.new(0.0f64, 0.02f64, 0.0f64))
+    let b = xt_builder_new()
+    emit_tolerant_edge(
+        mut b, false, '+', ends, typeo_core.Vec2.new(0.0f64, 0.0f64), typeo_core.Vec2.new(0.0f64, 1.0f64), (0.0f64, 1.0f64),
+    )
+    xt_begin_node(mut b, NT_B_SURFACE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_ptr(mut b, 51u32)
+    xt_ptr(mut b, 0u32)
+    // Linear in u, one parabolic arch in v.
+    xt_begin_node(mut b, NT_NURBS_SURF, .None, 51u32)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u16_be(1u16)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u32_be(3u32)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u32_be(2u32)
+    b.w.push_u32_be(2u32)
+    for _ in 0..4u64 { b.w.push_u8(0u8) }
+    b.w.push_u16_be(3u16)
+    xt_ptr(mut b, 52u32)
+    xt_ptr(mut b, 53u32)
+    xt_ptr(mut b, 54u32)
+    xt_ptr(mut b, 55u32)
+    xt_ptr(mut b, 55u32)
+    emit_bspline_vertices(mut b, 52u32, [
+        0.0f64, 0.0f64, 0.0f64,  0.0f64, 0.01f64, 0.02f64,  0.0f64, 0.02f64, 0.0f64,
+        0.05f64, 0.0f64, 0.0f64, 0.05f64, 0.01f64, 0.02f64, 0.05f64, 0.02f64, 0.0f64,
+    ])
+    emit_knot_mult(mut b, 53u32, [2i16, 2i16])
+    emit_knot_mult(mut b, 54u32, [3i16, 3i16])
+    emit_knot_set(mut b, 55u32, [0.0f64, 1.0f64])
+    let bytes = xt_finish(move b)
+    let model = decode_xt_to_brep(bytes.view_of())?
+    let pts = edge_polyline(model)
+    assert pts.len() > 20u64
+    for p in pts {
+        let t = p.y / 20.0f64
+        assert (p.z - 40.0f64 * t * (1.0f64 - t)).abs() < 1.0e-9f64 && p.x.abs() < 1.0e-9f64
+    }
+
+    // The host is a swept surface, which cannot be evaluated yet.
+    let c = xt_builder_new()
+    emit_tolerant_edge(
+        mut c, false, '+', ends, typeo_core.Vec2.new(0.0f64, 0.0f64), typeo_core.Vec2.new(0.0f64, 1.0f64), (0.0f64, 1.0f64),
+    )
+    xt_begin_node(mut c, NT_SWEPT_SURF, .None, 50u32)
+    xt_common_geom(mut c, 50i32, '+')
+    xt_ptr(mut c, 0u32)
+    xt_vec3(mut c, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut c, 1.0f64)
+    let raw = xt_finish(move c)
+    let unresolved = decode_xt_to_brep(raw.view_of())?
+    let .Some(cid) = unresolved.edges[0].curve else { assert false; return }
+    let .ProceduralApprox { kind, fallback } = unresolved.curves_3d[cid.to_u64()] else { assert false; return }
+    assert kind == "SP_CURVE" && fallback is .None
+}

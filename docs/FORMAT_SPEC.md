@@ -316,6 +316,9 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
     <swFile id="f0" swPath="C:\Projects\TopAsm.SLDASM" />
     <swFile id="f1" swPath="C:\Projects\Parts\Bracket.SLDPRT" />
   </swHeader>
+  <swConfigurationList>
+    <swConfiguration swModelRef="m0" swMostRecentConfiguration="YES" />
+  </swConfigurationList>
   <swModelList>
     <swModel id="m0" swFileRef="f0" swConfigurationId="0"
              swConfigurationName="Default" swMostRecentConfiguration="YES">
@@ -323,7 +326,7 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
                    swConfigurationName="Default"
                    swComponentReference="B1"
                    swSuppressed="NO" swHidden="NO" swExcludeFromBOM="NO"
-                   swTransform="1 0 0 0 1 0 0 0 1 0.05 0.0 0.0 1 0 0 0" />
+                   swTransform="1 0 0 0 0 1 0 0 0 0 1 0 0.05 0 0 1" />
     </swModel>
     <swModel id="m1" swFileRef="f1" swConfigurationId="0" swConfigurationName="Default" />
   </swModelList>
@@ -334,16 +337,17 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
   1. Build `file_id -> swPath` map from `<swHeader>/<swFile>`; record first `id` as `top_file_id`.
   2. Build `model_id -> (swFileRef, swConfigurationName)` map from `<swModelList>/<swModel>`.
   3. Find `<swModel>` matching ALL three: `swConfigurationId == config_index`, has at least one `<swReference>` child, AND `swFileRef == top_file_id` (prevents accidentally selecting a nested sub-assembly model that shares `config_index == 0`!).
+  4. When no `config_index` is requested, use the `<swModel>` named by `swModelRef` on the `<swConfiguration>` with `swMostRecentConfiguration="YES"`. Its index is often not `0`.
 - **Abbreviated / Suppressed `<swReference>` Rule**:
   - When `swSuppressed` attribute is **absent**, SOLIDWORKS wrote an abbreviated entry for a **suppressed** component → treat as `is_suppressed = true`, `is_hidden = true`, `exclude_from_bom = true`, fall back to `model_config_names[swModelRef]` for configuration name, and default transform to Identity.
   - Boolean attributes accept `"YES"`, `"TRUE"` (case-insensitive) as `true`.
 - **`swTransform` Matrix Layout (16 space-separated `f64`s, units = meters)**:
-  - Follows SOLIDWORKS `IMathTransform.ArrayData` convention:
-    - `[0..9]`: 3×3 rotation matrix (row-vector convention: `[R00, R10, R20, R01, R11, R21, R02, R12, R22]` or orthogonal basis rows/cols — verify `det(R) ≈ ±1`; `p' = R * p + t` with uniform `scale = arr[12]`, typically `1.0`).
-    - `[9..12]`: translation vector `[tx, ty, tz]` in **meters**.
-    - `[12]`: scale factor (default `1.0`; if `0.0`, treat as `1.0`).
-    - `[13..15]`: unused/reserved (`0, 0, 0`).
-  - Note: Also check if an entry uses standard homogeneous 4×4 row-major (`arr[15] == 1.0` and `arr[12..15]` = `[0,0,0]` vs `[tx,ty,tz]`): in standard SW `ArrayData`, indices `9, 10, 11` are translation and index `12` is scale `1.0` while `13, 14, 15` are `0.0` — trivially distinguishable at runtime because `arr[12] ≈ 1.0 && arr[15] == 0.0`!
+  - A homogeneous 4×4 matrix for **row vectors** (`p' = p * M`), written row by row:
+    - `[0..3]`, `[4..7]`, `[8..11]`: images of the local X, Y and Z axes. `[3]`, `[7]`, `[11]` are `0`.
+    - `[12..15]`: translation `[tx, ty, tz]` in **meters**.
+    - `[15]`: `1`.
+  - Transpose it to get a column-vector matrix.
+  - This is not the `IMathTransform.ArrayData` layout (3×3 basis rows, translation at `[9..12]`, scale at `[12]`, zeros after). The parser accepts that one too, because it always has `arr[15] == 0`.
   - Compose nested sub-assemblies via `T_world = T_parent * T_local`.
 
 #### `swXmlContents/MATERIALTREE` (Materials & Appearances)
@@ -374,10 +378,16 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
 - **Configuration Discovery**:
   - Collect unique integer indices `N` from stream names matching `Contents/Config-<N>`, `Contents/Config-<N>-*`, or `docProps/Config-<N>-*`.
   - Resolve human-readable config name in priority order: (1) `CMgrHdr2` binary entries, (2) `COMPINSTANCETREE` `swModel/@swConfigurationName`, (3) `docProps/Config-<N>-Cutlist-Properties.xml` `@Name`, (4) `"Configuration"` custom property in `Config-<N>-Properties.xml`, (5) `ISolidWorksInformation.xml` `"SW-Configuration Name"` (for `N == 0`), (6) fallback `"Config-<N>"`.
+- **`Contents/CMgrHdr2` layout** (little-endian):
+  - The class name `dmConfigMgrHeader_c` is followed by a `u16` configuration count.
+  - Each entry is a `u32` active flag (`0` or `1`), an MFC UTF-16 name (`FF FE FF`, length, code units), then the `u32` `N` of its `Config-<N>` streams. The first entry follows the class name `dmConfigHeader_c`; later ones follow the MFC class tag `03 80`.
+  - Exactly one entry is active. Ignore the list if that does not hold or the entry count differs from the stored count.
 - **Parasolid Stream Selection Order (CRITICAL!)**:
   1. **Primary (Native SOLIDWORKS parts)**: `Contents/Config-<N>-Partition` (or `Config-<N>-Partition`).
   2. **Fallback (Imported STEP/IGES/Vendor parts)**: `Contents/Config-<N>-FeatureBodies/LocalBodies` and `Contents/Config-<N>` — imported parts frequently leave `Config-<N>-Partition` empty and store their solid bodies as part transmits under `LocalBodies`!
-  3. **Exclude**: Never select `Config-<N>-GhostPartition` as primary model geometry (report only in stream diagnostics).
+  3. **Both present**: A part can hold bodies in `Partition` and in `LocalBodies`. Some are separate bodies, and both belong to the part. Others are an imported body and the version of it that later features edited, which is the one in `Partition`. The two versions share most of their vertices (observed `0.6..1.0`); separate bodies share none.
+  4. **One configuration**: Never combine bodies from different `Config-<N>` streams. Each holds the whole part in one configuration.
+  5. **Exclude**: Never select `Config-<N>-GhostPartition` as primary model geometry (report only in stream diagnostics).
 - **GUID-Wrapped Parasolid Blob Format** (identical inside both OLE2 streams and Modern SW 2015+ streams!):
   - Scan stream bytes for the 16-byte marker:
     `BLOB_GUID = 23 1D D5 71 DA 81 48 A2 A8 58 98 B2 1B 89 EF 99`
@@ -593,7 +603,7 @@ Common geometry prefix `_common` (7 fields):
 | `41` | `LIMIT` | `type:c, hvec:h[VAR]` |
 | `56` | `BLENDED_EDGE` | `_common + [blend_type:c, surface:p[2], spine:p, range:f[2], thumb_weight:f[2], boundary:p[2], start:p, end:p]`. Rolling-ball blend: map to `ProceduralApprox` or fit B-spline surface + emit `Warning`. |
 | `59` | `BLEND_BOUND` | `_common + [boundary:n, blend:p]` |
-| `60` | `OFFSET_SURF` | `_common + [check:c, true_offset:l, surface:p, offset:f, scale:f]`. Maps to STEP `OFFSET_SURFACE` (negate `offset` if basis surface has `sense == '-'`!). |
+| `60` | `OFFSET_SURF` | `_common + [check:c, true_offset:l, surface:p, offset:f, scale:f]`. Maps to STEP `OFFSET_SURFACE` (negate `offset` if basis surface has `sense == '-'`!). Never export the basis surface in its place unless the offset is `0`. |
 | `67` | `SWEPT_SURF` | `_common + [section:p, sweep:v, scale:f]`. Maps to STEP `SURFACE_OF_LINEAR_EXTRUSION`. |
 | `68` | `SPUN_SURF` | `_common + [profile:p, base:v, axis:v, start:v, end:v, start_param:f, end_param:f, x_axis:v, scale:f]`. Maps to STEP `SURFACE_OF_REVOLUTION`. |
 | `120` / `130` | `PE_SURF` / `PE_CURVE` | `_common + [type:c, data:p, tf:p, internal_geom:p[VAR]]` (`121 INT_PE_DATA`, `122 EXT_PE_DATA`). Flag as `ProceduralApprox` + emit `Warning`. |
@@ -603,8 +613,12 @@ Common geometry prefix `_common` (7 fields):
 - **`70 LIST` (EXACT 9-field `SCH_13006` layout — verified against real SW 2024 `SCH_3501256_35102_13006` edit script `CIICCCDCCDIICZ`)**:
   `node_id:d, owner:p, next:p, previous:p, list_type:u, block_length:d, size_of_entry:d, finger:p, list_block:p`
   *(Note: do NOT include `list_length` or `finger_index` in the `SCH_13006` base; post-V13 files insert/reorder them via embedded edit scripts!)*
-- Other supporting nodes: `74 POINTER_LIS_BLOCK` (`n_entries:d, next_block:p, entries:p[VAR]`), `79 ATT_DEF_ID` (`string:c[VAR]`), `80 ATTRIB_DEF`, `81 ATTRIBUTE`, `82 INT_VALUES` (`d[VAR]`), `83 REAL_VALUES` (`f[VAR]`), `84 CHAR_VALUES` (`c[VAR]`), `85..87, 89` (`v[VAR]`), `88 TAG_VALUES` (`t[VAR]`), `90 FEATURE`, `91 MEMBER_OF_FEATURE`, `98 UNICODE_VALUES` (`w[VAR]`), `99 FIELD_NAMES` (`p[VAR]`), `102 KEY` (`c[VAR]`), `163 HELIX_SU_FORM`, `184 HELIX_CU_FORM`.
+- Other supporting nodes: `74 POINTER_LIS_BLOCK` (`n_entries:d, next_block:p, entries:p[VAR]`), `79 ATT_DEF_ID` (`string:c[VAR]`), `80 ATTRIB_DEF`, `81 ATTRIBUTE`, `82 INT_VALUES` (`d[VAR]`), `83 REAL_VALUES` (`f[VAR]`), `84 CHAR_VALUES` (`c[VAR]`), `85..87, 89` (`v[VAR]`), `88 TAG_VALUES` (`t[VAR]`), `90 FEATURE`, `91 MEMBER_OF_FEATURE`, `98 UNICODE_VALUES` (`w[VAR]`), `99 FIELD_NAMES` (`p[VAR]`), `102 KEY` (`c[VAR]`), `163 HELIX_SU_FORM` (`axis_pt:v, axis_dir:v, hand:c, turns:i, pitch:f, gap:f, tol:f`), `184 HELIX_CU_FORM`.
 *(Post-V13 node types like `176 PART_XMT_BLOCK`, `189..229` mesh/lattice/schema nodes arrive with full embedded definitions and are automatically decoded by the §5.3 engine!)*
+
+#### Links Out of a Part Transmit
+
+`LocalBodies` holds single bodies written out of a larger modelling session. `BODY.next`, `BODY.previous` and `ATTRIB_DEF.next` can then name neighbours that were not written. Treat those as null. Any other pointer to a missing node means a damaged stream.
 
 ### 5.5 Topology Orientation, Tolerant Edges & Coordinate Rules
 
@@ -620,10 +634,17 @@ Common geometry prefix `_common` (7 fields):
   - Never assume loop `0` is `outer = true`. For `Plane` faces with `> 1` loops, project each loop's edge/vertex sample points into the plane's local `(u, v)` frame (`x_axis`, `cross(normal, x_axis)`) and mark the loop with the **largest 2D AABB area** as `outer = true` (`FACE_OUTER_BOUND`), marking all remaining loops as inner holes (`FACE_BOUND`).
 - **Tolerant Edges**:
   - Parasolid allows `edge.curve == 0` while each `fin` carries a `fin.curve` (typically `137 SP_CURVE`).
-  - Extract a 3D curve from the first available fin's `SP_CURVE` (evaluating 2D UV curve onto its host surface into a 3D `BSplineCurve` or polyline), record edge tolerance (`max(edge.tolerance, vtx_tol)`), and propagate to STEP `UNCERTAINTY_MEASURE_WITH_UNIT`.
+  - The fin curve is usually a `133 TRIMMED_CURVE` over the `SP_CURVE`, with the used range in `parm_1..parm_2`.
+  - The fin curve runs in the direction of its fin, so it runs along the edge iff `fin.sense == '+'`.
+  - The 2D curve is often one straight segment that maps to an arc or a helix. Evaluate it at enough parameters; its control points are not points to connect.
+  - A curve that closes in 3D can have a range that runs past the end of its knots (e.g. `0.75..1.25` of `0..1`). Wrap the parameter.
+  - A closed edge can have no vertices (`fin.vertex == 0`). Take its seam point from the evaluated curve.
+  - On a `CONE`, `v` is the distance along the axis: `r(v) = radius + v * tan(half_angle)`.
+  - Extract a 3D curve from the first fin whose curve can be evaluated (2D UV curve onto its host surface into a 3D polyline), record edge tolerance (`max(edge.tolerance, vtx_tol)`), and propagate to STEP `UNCERTAINTY_MEASURE_WITH_UNIT`.
 - **Rational NURBS Weight Unpacking**:
   - In Parasolid `45 BSPLINE_VERTICES`, when `rational == true` (`vertex_dim == 4`), control points are stored in **homogeneous form** `[x*w, y*w, z*w, w]`! Divide `(x*w, y*w, z*w)` by `w` when converting to STEP `CARTESIAN_POINT(x, y, z)` + separate `weights_data: w`!
   - Expand `KNOT_MULT` (`127`) + `KNOT_SET` (`128`) carefully: STEP `B_SPLINE_*_WITH_KNOTS` takes **separate** `(knot_multiplicities, knots)` arrays directly matching Parasolid's storage!
+  - The stored arrays can be longer than needed. Use only the first `n_knots` (`n_u_knots`, `n_v_knots`) entries.
 - **Color & Translucency Attributes**:
   - Walk `FACE.attributes_features` / `BODY.attributes_features` → `81 ATTRIBUTE` → `80 ATTRIB_DEF` → `79 ATT_DEF_ID` matching **both** v1 and SW 2024 `_2` attribute names:
     - Color (`83 REAL_VALUES` `[r, g, b]` in `0.0..1.0`): `"SDL/TYSA_COLOUR"` and `"SDL/TYSA_COLOUR_2"`.
@@ -767,7 +788,7 @@ TypeO's unit tests should synthesize minimal MS-CFB, Modern SW, `uoTempFaceTessD
 5. **Untrusted Input DoS Guards**: Enforce cycle detection on all FAT/MiniFAT/DIFAT/directory chains and XT pointer chains (`chain` visited set), cap decompressed sizes (`max_out` on `std.compress.deflate`), and use `std.SecureMap` for untrusted stream/property keys.
 6. **v3 32-Bit Size Masking**: MS-CFB v3 files often store uninitialized garbage in the upper 32 bits of `StreamSize`; always mask `& 0xFFFF_FFFF` when `MajorVersion == 3`.
 7. **PreviewPNG Leading Wrapper Bytes**: Scan for `89 50 4E 47 0D 0A 1A 0A` inside `PreviewPNG` rather than slicing from offset 0.
-8. **Abbreviated Suppressed Components & Matrix Layout**: Missing `swSuppressed` in `COMPINSTANCETREE` means *suppressed*; verify `swTransform` translation indices (`9..12` + `scale` at `12`) and transpose row-major `Mat4` to column-major for glTF 2.0!
+8. **Abbreviated Suppressed Components & Matrix Layout**: Missing `swSuppressed` in `COMPINSTANCETREE` means *suppressed*; read the `swTransform` translation from indices `12..15` and transpose row-major `Mat4` to column-major for glTF 2.0!
 9. **Parasolid Schema Drift, Loop Order & Rational NURBS**: Keep `SCH_13006` base layouts exact (notably 9-field `NT_LIST = 70`), implement full `C`/`D`/`I`/`A`/`Z` edit scripts + unknown-type full definitions, select planar `FACE_OUTER_BOUND` by max 2D projected AABB area (never assume loop 0 is outer!), accept both v1 and `_2` `SDL/TYSA_COLOUR`/`TRANSLUCENCY` attributes, divide homogeneous NURBS control points `(xw, yw, zw, w)` by `w` before STEP emission, and negate `OFFSET_SURFACE` distance when basis `sense == '-'`.
 10. **SW 2024 XML & Headerless Tessellations**: Skip empty-`name` system PIDs (`pid="1"`, `pid="22"`) in `docProps/*Properties.xml`, and scan headerless `FaceTessellations/*` streams (excluding `Directory`) directly for the 6-descriptor signature without requiring `"uoTempFaceTessData_c"`.
 11. **STEP Topology Pitfalls**: Split periodic closed faces (`CYLINDER`/`CONE`/`SPHERE` at `u=0,π`, `TORUS` at `u,v=0,π`) when needed by STEP consumers, enforce `X ⟂ Z` on `AXIS2_PLACEMENT_3D`, ensure every Part 21 real has a `.`, and cover tolerant-edge gaps in `UNCERTAINTY_MEASURE_WITH_UNIT`.

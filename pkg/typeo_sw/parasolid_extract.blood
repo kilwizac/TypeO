@@ -330,7 +330,11 @@ pub fn extract_parasolid_blobs_with_limit(
             if archive.get_bytes(entry.path) is .Some(bs) {
                 visited_streams.insert(low, 1u8)
                 let cname = if parse_config_index_from_path(entry.path) is .Some(idx) {
-                    "Config-${idx}"
+                    for cfg in configs {
+                        if (cfg.source_index ?? cfg.index) == idx { break cfg.name.clone() }
+                    } else {
+                        "Config-${idx}"
+                    }
                 } else {
                     "Default"
                 }

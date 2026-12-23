@@ -766,10 +766,10 @@ pub fn SchemaRegistry.sch_13006() -> SchemaRegistry {
     reg_base(mut base, NT_HELIX_SU_FORM, "HELIX_SU_FORM", [
         fld("axis_pt", FieldKind.VecV),
         fld("axis_dir", FieldKind.VecV),
-        fld("point", FieldKind.VecV),
         fld("hand", FieldKind.CharC),
         fld("turns", FieldKind.IntervalI),
         fld("pitch", FieldKind.DoubleF),
+        fld("gap", FieldKind.DoubleF),
         fld("tol", FieldKind.DoubleF),
     ])
     reg_base(mut base, NT_HELIX_CU_FORM, "HELIX_CU_FORM", [

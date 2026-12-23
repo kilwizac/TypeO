@@ -1,0 +1,252 @@
+/// Samples the fin curves that stand in for `EDGE.curve` on tolerant edges (FORMAT_SPEC §5.5). Each is
+/// an `SP_CURVE`, a 2D B-spline in the parameter space of a host surface, usually wrapped in a
+/// `TRIMMED_CURVE` that gives the used parameter range.
+namespace typeo_parasolid
+
+/// Largest distance between a sampled polyline and the exact curve.
+priv const FIN_CURVE_CHORD_MM: f64 = 5.0e-4f64
+priv const FIN_CURVE_MAX_DEPTH: u64 = 10u64
+priv const FIN_CURVE_MIN_SEGMENTS: u64 = 4u64
+priv const MAX_FLAT_KNOTS: u64 = 1_000_000u64
+
+/// One parameter direction of a B-spline, with every knot repeated by its multiplicity.
+priv struct SplineBasis {
+    degree: u64
+    count: u64
+    knots: Vec<f64>
+    periodic: bool
+}
+
+/// The `2..=degree+1` consecutive basis functions that are non-zero at one parameter.
+priv struct BasisValues {
+    first: u64
+    values: Vec<f64>
+}
+
+priv fn spline_basis(
+    doc: XtDocument,
+    degree: Option<i32>,
+    count: Option<i32>,
+    periodic: bool,
+    n_knots: Option<i32>,
+    mult_idx: u32,
+    knot_idx: u32,
+) -> Option<SplineBasis> {
+    let deg = non_neg_u64(degree, 0u64)
+    let n = non_neg_u64(count, 0u64)
+    if deg == 0u64 || n <= deg || n > MAX_FLAT_KNOTS { return .None }
+    let mults = read_knot_mults(doc, mult_idx, n_knots)
+    let distinct = read_knot_values(doc, knot_idx, n_knots)
+    if mults.len() != distinct.len() { return .None }
+    let knots: Vec<f64> = Vec.with_capacity(n + deg + 1u64)
+    for i in 0..distinct.len() {
+        if !distinct[i].is_finite() { return .None }
+        if i > 0u64 && distinct[i] < distinct[i - 1u64] { return .None }
+        for _ in 0u32..mults[i] {
+            if knots.len() > n + deg { return .None }
+            knots.push(distinct[i])
+        }
+    }
+    if knots.len() != n + deg + 1u64 || knots[n] <= knots[deg] { return .None }
+    .Some(SplineBasis { degree: deg, count: n, knots, periodic })
+}
+
+/// Moves `t` into the valid range: around the period, or to the nearest end.
+priv fn SplineBasis.wrap(s: SplineBasis, t: f64) -> f64 {
+    let lo = s.knots[s.degree]
+    let hi = s.knots[s.count]
+    if t >= lo && t <= hi { return t }
+    if !s.periodic { return std.f64.clamp(t, lo, hi) }
+    let period = hi - lo
+    std.f64.clamp(t - ((t - lo) / period).floor() * period, lo, hi)
+}
+
+/// Cox-de Boor evaluation of the non-zero basis functions at `t`.
+priv fn SplineBasis.at(s: SplineBasis, t_raw: f64) -> BasisValues {
+    let t = s.wrap(t_raw)
+    let lo: u64 = s.degree
+    let hi: u64 = s.count
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if s.knots[mid] <= t { lo = mid } else { hi = mid }
+    }
+    while lo > s.degree && s.knots[lo] == s.knots[lo + 1u64] { lo -= 1u64 }
+
+    let values: Vec<f64> = [1.0f64]
+    for d in 1u64..s.degree + 1u64 {
+        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
+        for j in 0u64..d {
+            let left = s.knots[lo + 1u64 + j - d]
+            let right = s.knots[lo + 1u64 + j]
+            let share = if right > left { values[j] / (right - left) } else { 0.0f64 }
+            next[j] = next[j] + (right - t) * share
+            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+        }
+        values = move next
+    }
+    BasisValues { first: lo - s.degree, values }
+}
+
+/// A `B_SURFACE` prepared for repeated evaluation in mm.
+priv struct SplineSurface {
+    u: SplineBasis
+    v: SplineBasis
+    poles: Vec<typeo_core.Vec3>
+    weights: Vec<f64>
+}
+
+priv fn spline_surface(doc: XtDocument, surf_idx: u32) -> Option<SplineSurface> {
+    let .Some(node) = doc.node_view(surf_idx) else { return .None }
+    if node.node_type != NT_B_SURFACE { return .None }
+    let .Some(ns) = doc.node_view(node.ptr("nurbs")) else { return .None }
+    let .Some(u) = spline_basis(
+        doc, ns.int("u_degree"), ns.int("n_u_vertices"), ns.bool_val("u_periodic"),
+        ns.int("n_u_knots"), ns.ptr("u_knot_mult"), ns.ptr("u_knots"),
+    ) else { return .None }
+    let .Some(v) = spline_basis(
+        doc, ns.int("v_degree"), ns.int("n_v_vertices"), ns.bool_val("v_periodic"),
+        ns.int("n_v_knots"), ns.ptr("v_knot_mult"), ns.ptr("v_knots"),
+    ) else { return .None }
+    let rational = ns.bool_val("rational")
+    let vdim = non_neg_u64(ns.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
+    let ignored = typeo_core.DiagnosticLog.new()
+    let (poles, weights) = unpack_nurbs_3d_vertices(
+        doc, ns.ptr("bspline_vertices"), u.count * v.count, vdim, rational, surf_idx, mut ignored,
+    )
+    if poles.len() != u.count * v.count { return .None }
+    .Some(SplineSurface { u, v, poles, weights })
+}
+
+priv fn SplineSurface.point(s: SplineSurface, u: f64, v: f64) -> typeo_core.Vec3 {
+    let bu = s.u.at(u)
+    let bv = s.v.at(v)
+    let sum = typeo_core.VEC3_ZERO
+    let total: f64 = 0.0f64
+    for i in 0..bu.values.len() {
+        for j in 0..bv.values.len() {
+            let k = (bu.first + i) * s.v.count + bv.first + j
+            let weight = if k < s.weights.len() { s.weights[k] } else { 1.0f64 }
+            let b = bu.values[i] * bv.values[j] * weight
+            sum = sum.add(s.poles[k].scale(b))
+            total += b
+        }
+    }
+    if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+}
+
+/// An `SP_CURVE` prepared for evaluation as 3D points in mm.
+priv struct SurfaceCurve {
+    basis: SplineBasis
+    poles: Vec<typeo_core.Vec2>
+    weights: Vec<f64>
+    surf_idx: u32
+    spline: Option<SplineSurface>
+}
+
+priv fn surface_curve(doc: XtDocument, sp_idx: u32) -> Option<SurfaceCurve> {
+    let .Some(sp) = doc.node_view(sp_idx) else { return .None }
+    if sp.node_type != NT_SP_CURVE { return .None }
+    let .Some(bc) = doc.node_view(sp.ptr("b_curve")) else { return .None }
+    let .Some(nc) = doc.node_view(bc.ptr("nurbs")) else { return .None }
+    let .Some(basis) = spline_basis(
+        doc, nc.int("degree"), nc.int("n_vertices"), nc.bool_val("periodic"),
+        nc.int("n_knots"), nc.ptr("knot_mult"), nc.ptr("knots"),
+    ) else { return .None }
+    let rational = nc.bool_val("rational")
+    let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 3u64 } else { 2u64 })
+    let (poles, weights) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), basis.count, vdim, rational)
+    if poles.len() != basis.count { return .None }
+    let surf_idx = sp.ptr("surface")
+    .Some(SurfaceCurve { basis, poles, weights, surf_idx, spline: spline_surface(doc, surf_idx) })
+}
+
+priv fn SurfaceCurve.point(c: SurfaceCurve, doc: XtDocument, t: f64) -> Option<typeo_core.Vec3> {
+    let b = c.basis.at(t)
+    let sum = typeo_core.Vec2.new(0.0f64, 0.0f64)
+    let total: f64 = 0.0f64
+    for i in 0..b.values.len() {
+        let k = b.first + i
+        let share = b.values[i] * (if k < c.weights.len() { c.weights[k] } else { 1.0f64 })
+        sum = sum.add(c.poles[k].scale(share))
+        total += share
+    }
+    let uv = if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+    let p = if c.spline is .Some(s) { s.point(uv.x, uv.y) } else { eval_xt_surface_uv_mm(doc, c.surf_idx, uv.x, uv.y)? }
+    if p.is_finite() { .Some(p) } else { .None }
+}
+
+/// Appends points after `a` up to and including `b`, halving until the chord is close enough.
+priv fn SurfaceCurve.refine(
+    c: SurfaceCurve,
+    doc: XtDocument,
+    ta: f64,
+    a: typeo_core.Vec3,
+    tb: f64,
+    b: typeo_core.Vec3,
+    depth: u64,
+    mut out: Vec<typeo_core.Vec3>,
+) -> bool {
+    let tm = (ta + tb) * 0.5f64
+    let .Some(m) = c.point(doc, tm) else { return false }
+    if depth >= FIN_CURVE_MAX_DEPTH || m.dist(a.add(b).scale(0.5f64)) <= FIN_CURVE_CHORD_MM {
+        out.push(b)
+        return true
+    }
+    c.refine(doc, ta, a, tm, m, depth + 1u64, mut out) && c.refine(doc, tm, m, tb, b, depth + 1u64, mut out)
+}
+
+/// Samples an `SP_CURVE`, or a `TRIMMED_CURVE` over one, into 3D points in mm that run in the direction
+/// of the stored parameters. `.None` when the curve or its host surface cannot be evaluated.
+priv fn sample_fin_curve_mm(doc: XtDocument, curve_idx: u32) -> Option<Vec<typeo_core.Vec3>> {
+    let .Some(node) = doc.node_view(curve_idx) else { return .None }
+    let trimmed = node.node_type == NT_TRIMMED_CURVE
+    let .Some(curve) = surface_curve(doc, if trimmed { node.ptr("basis_curve") } else { curve_idx }) else {
+        return .None
+    }
+    let lo = curve.basis.knots[curve.basis.degree]
+    let hi = curve.basis.knots[curve.basis.count]
+    // A line once around a cylinder is open in parameter space but closed in 3D, and a trimmed range
+    // may run across the point where it closes.
+    let .Some(first) = curve.point(doc, lo) else { return .None }
+    let .Some(last) = curve.point(doc, hi) else { return .None }
+    if first.dist(last) <= FIN_CURVE_CHORD_MM { curve.basis.periodic = true }
+    let t0 = if trimmed { node.double("parm_1") ?? lo } else { lo }
+    let t1 = if trimmed { node.double("parm_2") ?? hi } else { hi }
+    let period = hi - lo
+    if !t0.is_finite() || !t1.is_finite() || t0 == t1 || (t1 - t0).abs() > period * 1.000001f64 { return .None }
+
+    // Corners can only sit on knots, so every knot inside the range starts a new segment.
+    let from = std.f64.min(t0, t1)
+    let to = std.f64.max(t0, t1)
+    let breaks: Vec<f64> = [from]
+    let first_turn = if curve.basis.periodic { ((from - lo) / period).floor() } else { 0.0f64 }
+    for turn in 0u64..(if curve.basis.periodic { 2u64 } else { 1u64 }) {
+        let shift = (first_turn + turn.to_f64()) * period
+        for k in curve.basis.degree..curve.basis.count + 1u64 {
+            let t = curve.basis.knots[k] + shift
+            if t > breaks[breaks.len() - 1u64] && t < to { breaks.push(t) }
+        }
+    }
+    breaks.push(to)
+
+    let .Some(start) = curve.point(doc, from) else { return .None }
+    let pts: Vec<typeo_core.Vec3> = [start]
+    let ta = from
+    let a = start
+    for i in 1u64..breaks.len() {
+        let base = breaks[i - 1u64]
+        for s in 1u64..FIN_CURVE_MIN_SEGMENTS + 1u64 {
+            let tb = if s == FIN_CURVE_MIN_SEGMENTS {
+                breaks[i]
+            } else {
+                base + (breaks[i] - base) * s.to_f64() / FIN_CURVE_MIN_SEGMENTS.to_f64()
+            }
+            let .Some(b) = curve.point(doc, tb) else { return .None }
+            if !curve.refine(doc, ta, a, tb, b, 0u64, mut pts) { return .None }
+            ta = tb
+            a = b
+        }
+    }
+    if t1 < t0 { pts.reverse() }
+    .Some(pts)
+}
