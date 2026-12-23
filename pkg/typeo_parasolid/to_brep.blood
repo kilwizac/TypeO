@@ -24,6 +24,7 @@ priv struct BrepCtx {
     curve3d_map: std.SecureMap<u32, (typeo_core.Curve3DId, u8)>
     curve2d_map: std.SecureMap<u32, typeo_core.Curve2DId>
     warned_intersections: std.SecureMap<u32, ()>
+    blend_cache: BlendCache
 }
 
 priv fn non_neg_u32(opt: Option<i32>, fallback: u32) -> u32 {
@@ -51,6 +52,7 @@ priv fn brep_ctx_new() -> BrepCtx {
         curve3d_map: std.SecureMap.with_key(key),
         curve2d_map: std.SecureMap.with_key(key),
         warned_intersections: std.SecureMap.with_key(key),
+        blend_cache: blend_cache_new(),
     }
 }
 
@@ -420,10 +422,20 @@ priv fn convert_surface(
             origin: (node.vec3("base") ?? typeo_core.VEC3_ZERO).scale(M_TO_MM),
             axis: if csense == '-' { axis } else { axis.neg() },
         }
+    } else if node.node_type == NT_BLENDED_EDGE {
+        if fit_blended_edge_surface(doc, mut ctx.blend_cache, surf_idx) is .Some(fitted) {
+            fitted
+        } else {
+            ctx.model.diagnostics.push(
+                typeo_core.Diagnostic.warn(
+                    "PARASOLID_PROCEDURAL_ENTITY",
+                    "procedural Parasolid surface ROLLING_BALL_BLEND mapped to ProceduralApprox",
+                ).with_entity(surf_idx.to_u64()),
+            )
+            typeo_core.Surface.ProceduralApprox { kind: "ROLLING_BALL_BLEND", fallback: .None }
+        }
     } else {
-        let proc_kind: str = if node.node_type == NT_BLENDED_EDGE {
-            "ROLLING_BALL_BLEND"
-        } else if node.node_type == NT_PE_SURF {
+        let proc_kind: str = if node.node_type == NT_PE_SURF {
             "PE_SURF"
         } else {
             node.type_name.clone()
@@ -1308,6 +1320,7 @@ pub fn xt_to_brep(doc: XtDocument) -> typeo_core.BRepModel fails { typeo_core.Pa
     doc.validate_pointers()?
     let ctx = brep_ctx_new()
     ctx.model.diagnostics.merge(doc.diagnostics.clone())
+    populate_blend_faces(doc, mut ctx.blend_cache)
 
     let converted_bodies = make_visited_set()
 

@@ -3,8 +3,8 @@
 /// (`caps: []`, zero FFI).
 namespace typeo_parasolid
 
-priv const INTERSECTION_CHORD_TOL_MM: f64 = 5.0e-4f64
-priv const INTERSECTION_MAX_SUBDIV_DEPTH: u64 = 6u64
+priv const INTERSECTION_CHORD_TOL_MM: f64 = 2.0e-4f64
+priv const INTERSECTION_MAX_SUBDIV_DEPTH: u64 = 10u64
 priv const INTERSECTION_MAX_POINTS: u64 = 256u64
 priv const INTERSECTION_NEWTON_ITERS: u64 = 12u64
 priv const INTERSECTION_NEWTON_TOL_MM: f64 = 1.0e-7f64
@@ -217,7 +217,7 @@ priv fn solve_banded_vec3(
 /// parameters and averaged knots. Returns `.None` if `pts` has fewer than 4 points, contains sharp
 /// corners/kinks, is ill-conditioned, or exhibits overshoot relative to segment chords.
 priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: f64) -> Option<typeo_core.Curve3D> {
-    if pts.len() < 4u64 || pts.len() > 512u64 { return .None }
+    if pts.len() < 3u64 || pts.len() > 512u64 { return .None }
 
     // Deduplicate consecutive near-coincident points while preserving exact endpoints.
     let q: Vec<typeo_core.Vec3> = Vec.with_capacity(pts.len())
@@ -235,9 +235,9 @@ priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: 
         q[li] = last_pt
     }
     let n = q.len()
-    if n < 4u64 { return .None }
+    if n < 3u64 { return .None }
 
-    // Reject sharp interior corners (turn > ~28 deg) so C2 cubic interpolation never rings at kinks.
+    // Reject sharp interior corners (turn > ~28 deg) so smooth interpolation never rings at kinks.
     for i in 1u64..n - 1u64 {
         let d_prev = q[i].sub(q[i - 1u64]).normalize()?
         let d_next = q[i + 1u64].sub(q[i]).normalize()?
@@ -256,6 +256,34 @@ priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: 
     t[n - 1u64] = 1.0f64
     for i in 1u64..n {
         if t[i] - t[i - 1u64] <= 1.0e-7f64 { return .None }
+    }
+
+    // Exact smooth quadratic Bezier interpolation for 3 smooth points (avoids deg-1 polyline faceting).
+    if n == 3u64 {
+        let u1 = t[1]
+        if u1 < 0.05f64 || u1 > 0.95f64 { return .None }
+        let om = 1.0f64 - u1
+        let denom = 2.0f64 * u1 * om
+        let p1 = q[1].sub(q[0].scale(om * om)).sub(q[2].scale(u1 * u1)).scale(1.0f64 / denom)
+        if !p1.is_finite() { return .None }
+        let seg0 = q[0].dist(q[1])
+        let seg1 = q[1].dist(q[2])
+        let tm0 = 0.5f64 * u1
+        let pm0 = q[0].scale((1.0f64 - tm0) * (1.0f64 - tm0)).add(p1.scale(2.0f64 * tm0 * (1.0f64 - tm0))).add(q[2].scale(tm0 * tm0))
+        let tm1 = 0.5f64 * (u1 + 1.0f64)
+        let pm1 = q[0].scale((1.0f64 - tm1) * (1.0f64 - tm1)).add(p1.scale(2.0f64 * tm1 * (1.0f64 - tm1))).add(q[2].scale(tm1 * tm1))
+        if pm0.dist(q[0].add(q[1]).scale(0.5f64)) > std.f64.max(max_overshoot_mm, 0.25f64 * seg0) { return .None }
+        if pm1.dist(q[1].add(q[2]).scale(0.5f64)) > std.f64.max(max_overshoot_mm, 0.25f64 * seg1) { return .None }
+        let closed = q[0].dist(q[2]) <= 1.0e-7f64 && total > 1.0e-6f64
+        return .Some(typeo_core.Curve3D.BSplineCurve {
+            degree: 2u32,
+            control_points: [q[0], p1, q[2]],
+            weights: [],
+            knots: [0.0f64, 1.0f64],
+            mults: [3u32, 3u32],
+            closed,
+            rational: false,
+        })
     }
 
     // Averaged clamped cubic knot vector (Piegl & Tiller Eq. 9.8).
@@ -727,7 +755,7 @@ priv fn subdivide_intersection_segment(
         return
     }
     let dev = mid_exact.dist(mid_chord)
-    if dev <= INTERSECTION_CHORD_TOL_MM {
+    if dev <= INTERSECTION_CHORD_TOL_MM && (seg_len <= 2.0f64 || dev <= 1.0e-6f64) {
         if dev > 1.0e-5f64 && depth == 0u64 && out.len() + 2u64 < INTERSECTION_MAX_POINTS {
             out.push(mid_exact)
         }
@@ -820,13 +848,26 @@ priv fn build_intersection_curve_for_edge(
             .None => raw,
         }
 
-        // Refine onto surface[0] ∩ surface[1] whenever both surfaces are evaluable.
+        // Refine onto BLEND_BOUND contact surface (Law 5) or surface[0] ∩ surface[1] via cached SurfEval.
         let refined: Vec<typeo_core.Vec3> = if doc.node_view(inter_idx) is .Some(inode) {
-            let s0_opt = SurfEval.from_xt(doc, inode.ptr_at("surface", 0u64))
-            let s1_opt = SurfEval.from_xt(doc, inode.ptr_at("surface", 1u64))
-            match (s0_opt, s1_opt) {
-                (.Some(s0), .Some(s1)) => refine_intersection_points(doc, s0, s1, trimmed.view_of(), chord_err_mm),
-                _ => trimmed,
+            let s0_idx = inode.ptr_at("surface", 0u64)
+            let s1_idx = inode.ptr_at("surface", 1u64)
+            if try_refine_blend_bound_points(doc, mut ctx.blend_cache, s0_idx, s1_idx, trimmed.view_of(), edge_ends.is_some()) is .Some(bb_pts) {
+                bb_pts
+            } else {
+                let active = make_visited_set()
+                let ok0 = ensure_surf(doc, mut ctx.blend_cache, s0_idx, 0u64, mut active)
+                let ok1 = ok0 && ensure_surf(doc, mut ctx.blend_cache, s1_idx, 0u64, mut active)
+                if ok1 {
+                    let s0_v = ctx.blend_cache.surfs.get_view(s0_idx)
+                    let s1_v = ctx.blend_cache.surfs.get_view(s1_idx)
+                    match (s0_v, s1_v) {
+                        (.Some(s0), .Some(s1)) => refine_intersection_points(doc, s0, s1, trimmed.view_of(), chord_err_mm),
+                        _ => trimmed,
+                    }
+                } else {
+                    trimmed
+                }
             }
         } else {
             trimmed
