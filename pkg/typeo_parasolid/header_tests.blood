@@ -1,0 +1,122 @@
+/// Unit tests for Neutral Binary (`PS\0\0`, BIG-ENDIAN) and ASCII (`**...`) Parasolid XT headers.
+namespace typeo_parasolid
+
+priv fn push_xt_binary_header(
+    mut w: std.bytes.Writer,
+    modeller: str,
+    schema_key: str,
+    max_node_types: Option<u16>,
+    user_field_size: i32,
+) {
+    w.push_bytes(b"PS\x00\x00")
+    w.push_u16_be(modeller.len().to_u16())
+    w.push_bytes(std.bytes.of_str(modeller))
+    w.push_u32_be(schema_key.len().to_u32())
+    w.push_bytes(std.bytes.of_str(schema_key))
+    if max_node_types is .Some(mnt) {
+        w.push_u16_be(mnt)
+    }
+    w.push_u32_be(user_field_size.to_u32())
+}
+
+test "parse_xt_header decodes modern 4-part Neutral Binary partition header" {
+    let w = std.bytes.Writer.new()
+    push_xt_binary_header(
+        mut w,
+        "Parasolid (partition) version 36.0.150",
+        "SCH_3600000_36000_13006",
+        .Some(250u16),
+        0i32,
+    )
+    let expected_off = w.len()
+    w.push_u16_be(1u16)
+    w.push_u16_be(1u16)
+    let raw = w.into_vec()
+
+    let hdr = parse_xt_header(raw.view_of())?
+    assert hdr.format == XtFormat.NeutralBinary
+    assert hdr.transmit_kind == XtTransmitKind.Partition
+    assert hdr.modeller == "Parasolid (partition) version 36.0.150"
+    assert hdr.modeller_version == 3600000u32
+    assert hdr.schema_key == "SCH_3600000_36000_13006"
+    assert hdr.schema_version == 36000u32
+    assert hdr.base_schema == .Some(13006u32)
+    assert hdr.max_node_types == .Some(250u16)
+    assert hdr.user_field_size == 0i32
+    assert hdr.payload_offset == expected_off
+}
+
+test "parse_xt_header decodes classic 2-part Neutral Binary part header without max_node_types" {
+    let w = std.bytes.Writer.new()
+    push_xt_binary_header(
+        mut w,
+        "Parasolid TRANSMIT FILE created by version 13.0",
+        "SCH_13006",
+        .None,
+        0i32,
+    )
+    let expected_off = w.len()
+    let raw = w.into_vec()
+
+    let hdr = parse_xt_header(raw.view_of())?
+    assert hdr.format == XtFormat.NeutralBinary
+    assert hdr.transmit_kind == XtTransmitKind.Part
+    assert hdr.modeller_version == 13u32
+    assert hdr.schema_version == 13006u32
+    assert hdr.base_schema is .None
+    assert hdr.max_node_types is .None
+    assert hdr.payload_offset == expected_off
+}
+
+test "parse_xt_header rejects non-neutral binary flavour and bad magic" {
+    let native_bin: [u8; 8] = ['P', 'S', 0x01u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let rejected_flavour = try {
+        let _ = parse_xt_header(native_bin)?
+        false
+    } catch {
+        typeo_core.ParseError.UnsupportedFormat { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert rejected_flavour
+
+    let bad_magic = try {
+        let _ = parse_xt_header(b"NOPE1234")?
+        false
+    } catch {
+        typeo_core.ParseError.MalformedStream { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert bad_magic
+}
+
+test "parse_xt_header and parse_xt handle ASCII text XT headers gracefully" {
+    let txt = "**ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz**************************\n**PART1;\nMC=x86_64;\nMOD=Parasolid version 35.0;\n**PART2;\nSCH=SCH_3500000_35000_13006;\nUSFLD_SIZE=0;\n**PART3;\nFILE=demo.x_t;\n**END_OF_HEADER*****************************************************************\nT51 1\n"
+    let raw = std.bytes.of_str(txt)
+    let hdr = parse_xt_header(raw.view_of())?
+    assert hdr.format == XtFormat.AsciiText
+    assert hdr.modeller == "Parasolid version 35.0"
+    assert hdr.schema_key == "SCH_3500000_35000_13006"
+    assert hdr.schema_version == 35000u32
+    assert hdr.base_schema == .Some(13006u32)
+    assert hdr.part1.len() == 2u64
+    assert hdr.part2.len() == 2u64
+    assert hdr.part3.len() == 1u64
+    assert hdr.payload_offset < raw.len()
+
+    let doc = parse_xt(raw.view_of())?
+    assert doc.node_count() == 0u64
+    assert doc.diagnostics.warning_count() == 1u64
+    assert doc.diagnostics.entries[0].code == "PARASOLID_ASCII_UNSUPPORTED"
+}

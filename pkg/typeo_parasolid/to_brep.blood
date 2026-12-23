@@ -1,0 +1,1142 @@
+/// Converts a decoded Parasolid [[XtDocument]] into a millimeter-scale [[typeo_core.BRepModel]]
+/// honoring face/surface sense, fin/edge orientation, rational NURBS unweighting, tolerant-edge
+/// `SP_CURVE` fallback, `OFFSET_SURF` distance negation on `'-'` basis sense, procedural warnings,
+/// and `SDL/TYSA_COLOUR` propagation.
+namespace typeo_parasolid
+
+/// Parasolid internal coordinates are meters; `BRepModel` defaults to millimeters.
+priv const M_TO_MM: f64 = 1000.0f64
+priv const DEFAULT_TOL_M: f64 = 1.0e-6f64
+priv const MAX_RECURSION_DEPTH: u64 = 32u64
+
+priv const BREP_SIP_KEY: [u8; 16] = [
+    0x42u8, 0x52u8, 0x45u8, 0x50u8, 0x58u8, 0x54u8, 0x54u8, 0x79u8,
+    0x70u8, 0x65u8, 0x4Fu8, 0x43u8, 0x41u8, 0x44u8, 0x30u8, 0x32u8,
+]
+
+/// Internal deduplication state while converting an [[XtDocument]] into a [[typeo_core.BRepModel]].
+priv struct BrepCtx {
+    model: typeo_core.BRepModel
+    vertex_map: std.SecureMap<u32, typeo_core.VertexId>
+    edge_map: std.SecureMap<u32, typeo_core.EdgeId>
+    surface_map: std.SecureMap<u32, typeo_core.SurfaceId>
+    curve3d_map: std.SecureMap<u32, (typeo_core.Curve3DId, u8)>
+    curve2d_map: std.SecureMap<u32, typeo_core.Curve2DId>
+}
+
+priv fn non_neg_u32(opt: Option<i32>, fallback: u32) -> u32 {
+    match opt {
+        .Some(v) if v >= 0i32 => v.to_u32(),
+        _ => fallback,
+    }
+}
+
+priv fn non_neg_u64(opt: Option<i32>, fallback: u64) -> u64 {
+    match opt {
+        .Some(v) if v >= 0i32 => v.to_u64(),
+        _ => fallback,
+    }
+}
+
+priv fn brep_ctx_new() -> BrepCtx {
+    let key = std.crypto.SipKey.from_bytes(BREP_SIP_KEY)
+    BrepCtx {
+        model: typeo_core.BRepModel.new(true),
+        vertex_map: std.SecureMap.with_key(key),
+        edge_map: std.SecureMap.with_key(key),
+        surface_map: std.SecureMap.with_key(key),
+        curve3d_map: std.SecureMap.with_key(key),
+        curve2d_map: std.SecureMap.with_key(key),
+    }
+}
+
+priv fn make_visited_set() -> std.SecureMap<u32, ()> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(BREP_SIP_KEY))
+}
+
+/// Ensures an orthonormal right-handed `Axis2Placement3D` with origin in mm.
+priv fn build_frame_mm(origin_m: typeo_core.Vec3, axis_raw: typeo_core.Vec3, ref_raw: typeo_core.Vec3) -> typeo_core.Axis2Placement3D {
+    let origin = origin_m.scale(M_TO_MM)
+    let z = axis_raw.normalize() ?? typeo_core.VEC3_Z
+    let proj = ref_raw.sub(z.scale(ref_raw.dot(z)))
+    let x = if proj.normalize() is .Some(u) {
+        u
+    } else {
+        let fallback = if z.x.abs() < 0.9f64 { typeo_core.VEC3_X } else { typeo_core.VEC3_Y }
+        fallback.sub(z.scale(fallback.dot(z))).normalize() ?? typeo_core.VEC3_X
+    }
+    typeo_core.Axis2Placement3D.new(origin, z, x)
+}
+
+priv fn sense_byte(node: view XtNode) -> u8 {
+    let b = node.byte_val("sense")
+    if b == '-' { '-' } else { '+' }
+}
+
+/// Computes the effective signed `OFFSET_SURF` distance in millimeters, negating the raw distance
+/// when the basis surface carries `sense == '-'` (FORMAT_SPEC §5.4 / §8).
+pub fn resolve_offset_surface_mm(doc: XtDocument, offset_node_idx: u32) -> Option<f64> {
+    let .Some(node) = doc.node_view(offset_node_idx) else { return .None }
+    if node.node_type != NT_OFFSET_SURF { return .None }
+    let .Some(raw_dist) = node.double("offset") else { return .None }
+    let basis_idx = node.ptr("surface")
+    let negated = if doc.node_view(basis_idx) is .Some(basis) {
+        sense_byte(basis) == '-'
+    } else {
+        false
+    }
+    let signed_m = if negated { -raw_dist } else { raw_dist }
+    .Some(signed_m * M_TO_MM)
+}
+
+/// Reads a `127 KNOT_MULT` node into `Vec<u32>`.
+priv fn read_knot_mults(doc: XtDocument, idx: u32) -> Vec<u32> {
+    let .Some(node) = doc.node_view(idx) else { return [] }
+    let .Some(raw) = node.ints("mult") else { return [] }
+    let out: Vec<u32> = Vec.with_capacity(raw.len())
+    for v in raw {
+        out.push(if v > 0i32 { v.to_u32() } else { 1u32 })
+    }
+    out
+}
+
+/// Reads a `128 KNOT_SET` node into `Vec<f64>`.
+priv fn read_knot_values(doc: XtDocument, idx: u32) -> Vec<f64> {
+    let .Some(node) = doc.node_view(idx) else { return [] }
+    let .Some(raw) = node.doubles("knots") else { return [] }
+    let out: Vec<f64> = Vec.with_capacity(raw.len())
+    for v in raw { out.push(v) }
+    out
+}
+
+/// Unpacks 3D NURBS control points (scaled meters -> mm) and weights from `45 BSPLINE_VERTICES`.
+/// When `rational && vertex_dim == 4`, divides homogeneous `[x*w, y*w, z*w, w]` by `w` (§5.5 / §8).
+priv fn unpack_nurbs_3d_vertices(
+    doc: XtDocument,
+    vtx_node_idx: u32,
+    expected_count: u64,
+    vertex_dim: u64,
+    rational: bool,
+    entity_idx: u32,
+    mut diag: typeo_core.DiagnosticLog,
+) -> (Vec<typeo_core.Vec3>, Vec<f64>) {
+    let .Some(vnode) = doc.node_view(vtx_node_idx) else {
+        return ([], [])
+    }
+    let .Some(raw) = vnode.doubles("vertices") else {
+        return ([], [])
+    }
+    let dim: u64 = if vertex_dim >= 3u64 {
+        vertex_dim
+    } else if rational {
+        4u64
+    } else {
+        3u64
+    }
+    let avail: u64 = if dim > 0u64 { raw.len() / dim } else { 0u64 }
+    let count: u64 = if expected_count > 0u64 { std.num.min<u64>(expected_count, avail) } else { avail }
+    let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(count)
+    let weights: Vec<f64> = if rational { Vec.with_capacity(count) } else { [] }
+
+    for i in 0..count {
+        let base = i * dim
+        if rational && dim >= 4u64 {
+            let xw = raw[base]
+            let yw = raw[base + 1u64]
+            let zw = raw[base + 2u64]
+            let w = raw[base + 3u64]
+            if w.abs() < 1.0e-15f64 || !w.is_finite() {
+                diag.push(
+                    typeo_core.Diagnostic.warn(
+                        "PARASOLID_DEGENERATE_WEIGHT",
+                        "near-zero rational NURBS weight; defaulting to 1.0",
+                    ).with_entity(entity_idx.to_u64()),
+                )
+                pts.push(typeo_core.Vec3.new(xw * M_TO_MM, yw * M_TO_MM, zw * M_TO_MM))
+                weights.push(1.0f64)
+            } else {
+                pts.push(typeo_core.Vec3.new((xw / w) * M_TO_MM, (yw / w) * M_TO_MM, (zw / w) * M_TO_MM))
+                weights.push(w)
+            }
+        } else {
+            let x = raw[base]
+            let y = raw[base + 1u64]
+            let z = raw[base + 2u64]
+            pts.push(typeo_core.Vec3.new(x * M_TO_MM, y * M_TO_MM, z * M_TO_MM))
+            if rational { weights.push(1.0f64) }
+        }
+    }
+    (pts, weights)
+}
+
+/// Unpacks 2D UV NURBS control points (unscaled intrinsic parameters) from `45 BSPLINE_VERTICES`.
+/// When `rational && vertex_dim == 3`, divides homogeneous `[u*w, v*w, w]` by `w`.
+priv fn unpack_nurbs_2d_vertices(
+    doc: XtDocument,
+    vtx_node_idx: u32,
+    expected_count: u64,
+    vertex_dim: u64,
+    rational: bool,
+) -> (Vec<typeo_core.Vec2>, Vec<f64>) {
+    let .Some(vnode) = doc.node_view(vtx_node_idx) else {
+        return ([], [])
+    }
+    let .Some(raw) = vnode.doubles("vertices") else {
+        return ([], [])
+    }
+    let dim: u64 = if vertex_dim >= 2u64 {
+        vertex_dim
+    } else if rational {
+        3u64
+    } else {
+        2u64
+    }
+    let avail: u64 = if dim > 0u64 { raw.len() / dim } else { 0u64 }
+    let count: u64 = if expected_count > 0u64 { std.num.min<u64>(expected_count, avail) } else { avail }
+    let pts: Vec<typeo_core.Vec2> = Vec.with_capacity(count)
+    let weights: Vec<f64> = if rational { Vec.with_capacity(count) } else { [] }
+
+    for i in 0..count {
+        let base = i * dim
+        if rational && dim >= 3u64 {
+            let uw = raw[base]
+            let vw = raw[base + 1u64]
+            let w = raw[base + 2u64]
+            if w.abs() < 1.0e-15f64 || !w.is_finite() {
+                pts.push(typeo_core.Vec2.new(uw, vw))
+                weights.push(1.0f64)
+            } else {
+                pts.push(typeo_core.Vec2.new(uw / w, vw / w))
+                weights.push(w)
+            }
+        } else {
+            pts.push(typeo_core.Vec2.new(raw[base], raw[base + 1u64]))
+            if rational { weights.push(1.0f64) }
+        }
+    }
+    (pts, weights)
+}
+
+/// Evaluates an analytic Parasolid surface at UV parameters `(u, v)` into a 3D point in mm,
+/// used to lift tolerant-edge `SP_CURVE` UV points into 3D space.
+priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    let .Some(node) = doc.node_view(surf_idx) else { return .None }
+    if node.node_type == NT_PLANE {
+        let p0 = node.vec3("pvec") ?? typeo_core.VEC3_ZERO
+        let nrm = node.vec3("normal") ?? typeo_core.VEC3_Z
+        let xref = node.vec3("x_axis") ?? typeo_core.VEC3_X
+        let frame = build_frame_mm(p0, nrm, xref)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        return .Some(frame.origin.add(frame.ref_direction.scale(u * M_TO_MM)).add(y_axis.scale(v * M_TO_MM)))
+    }
+    if node.node_type == NT_CYLINDER {
+        let p0 = node.vec3("pvec") ?? typeo_core.VEC3_ZERO
+        let axis = node.vec3("axis") ?? typeo_core.VEC3_Z
+        let xref = node.vec3("x_axis") ?? typeo_core.VEC3_X
+        let rad = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        let frame = build_frame_mm(p0, axis, xref)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let (su, cu) = u.sin_cos()
+        let radial = frame.ref_direction.scale(cu * rad).add(y_axis.scale(su * rad))
+        return .Some(frame.origin.add(radial).add(frame.axis.scale(v * M_TO_MM)))
+    }
+    if node.node_type == NT_CONE {
+        let p0 = node.vec3("pvec") ?? typeo_core.VEC3_ZERO
+        let axis = node.vec3("axis") ?? typeo_core.VEC3_Z
+        let xref = node.vec3("x_axis") ?? typeo_core.VEC3_X
+        let rad = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        let sin_a = node.double("sin_half_angle") ?? 0.0f64
+        let cos_a = node.double("cos_half_angle") ?? 1.0f64
+        let frame = build_frame_mm(p0, axis, xref)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let (su, cu) = u.sin_cos()
+        let v_mm = v * M_TO_MM
+        let r_at_v = rad + v_mm * sin_a
+        let radial = frame.ref_direction.scale(cu * r_at_v).add(y_axis.scale(su * r_at_v))
+        return .Some(frame.origin.add(radial).add(frame.axis.scale(v_mm * cos_a)))
+    }
+    if node.node_type == NT_SPHERE {
+        let c = node.vec3("centre") ?? typeo_core.VEC3_ZERO
+        let axis = node.vec3("axis") ?? typeo_core.VEC3_Z
+        let xref = node.vec3("x_axis") ?? typeo_core.VEC3_X
+        let rad = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        let frame = build_frame_mm(c, axis, xref)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let (su, cu) = u.sin_cos()
+        let (sv, cv) = v.sin_cos()
+        let dir = frame.ref_direction.scale(cv * cu).add(y_axis.scale(cv * su)).add(frame.axis.scale(sv))
+        return .Some(frame.origin.add(dir.scale(rad)))
+    }
+    if node.node_type == NT_TORUS {
+        let c = node.vec3("centre") ?? typeo_core.VEC3_ZERO
+        let axis = node.vec3("axis") ?? typeo_core.VEC3_Z
+        let xref = node.vec3("x_axis") ?? typeo_core.VEC3_X
+        let r_maj = (node.double("major_radius") ?? 0.0f64) * M_TO_MM
+        let r_min = (node.double("minor_radius") ?? 0.0f64) * M_TO_MM
+        let frame = build_frame_mm(c, axis, xref)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let (su, cu) = u.sin_cos()
+        let (sv, cv) = v.sin_cos()
+        let ring = r_maj + r_min * cv
+        let pos = frame.ref_direction.scale(ring * cu).add(y_axis.scale(ring * su)).add(frame.axis.scale(r_min * sv))
+        return .Some(frame.origin.add(pos))
+    }
+    .None
+}
+
+/// Converts a Parasolid surface node into `BRepModel.surfaces` (deduplicated & recursion-capped).
+priv fn convert_surface(
+    doc: XtDocument,
+    surf_idx: u32,
+    depth: u64,
+    mut ctx: BrepCtx,
+) -> (typeo_core.SurfaceId, u8) fails { typeo_core.ParseError } {
+    if surf_idx == 0u32 {
+        fail typeo_core.ParseError.EntityNotFound { id: 0u64 }
+    }
+    let .Some(node) = doc.node_view(surf_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: surf_idx.to_u64() }
+    }
+    let surf_sense = sense_byte(node)
+    if ctx.surface_map.get_cloned(surf_idx) is .Some(existing) {
+        return (existing, surf_sense)
+    }
+    if depth >= MAX_RECURSION_DEPTH {
+        ctx.model.diagnostics.push(
+            typeo_core.Diagnostic.warn("PARASOLID_SURFACE_DEPTH", "surface recursion depth cap reached")
+                .with_entity(surf_idx.to_u64()),
+        )
+        let id = ctx.model.add_surface(typeo_core.Surface.ProceduralApprox {
+            kind: node.type_name.clone(),
+            fallback: .None,
+        })
+        ctx.surface_map.insert(surf_idx, id)
+        return (id, surf_sense)
+    }
+
+    let surf: typeo_core.Surface = if node.node_type == NT_PLANE {
+        let frame = build_frame_mm(
+            node.vec3("pvec") ?? typeo_core.VEC3_ZERO,
+            node.vec3("normal") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        typeo_core.Surface.Plane { frame }
+    } else if node.node_type == NT_CYLINDER {
+        let frame = build_frame_mm(
+            node.vec3("pvec") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let radius = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        typeo_core.Surface.Cylinder { frame, radius }
+    } else if node.node_type == NT_CONE {
+        let frame = build_frame_mm(
+            node.vec3("pvec") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let radius = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        let sin_ha = node.double("sin_half_angle") ?? 0.0f64
+        let cos_ha = node.double("cos_half_angle") ?? 1.0f64
+        let semi_angle_rad = std.f64.atan2(sin_ha, cos_ha)
+        typeo_core.Surface.Cone { frame, radius, semi_angle_rad }
+    } else if node.node_type == NT_SPHERE {
+        let frame = build_frame_mm(
+            node.vec3("centre") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let radius = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        typeo_core.Surface.Sphere { frame, radius }
+    } else if node.node_type == NT_TORUS {
+        let frame = build_frame_mm(
+            node.vec3("centre") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let major_radius = (node.double("major_radius") ?? 0.0f64) * M_TO_MM
+        let minor_radius = (node.double("minor_radius") ?? 0.0f64) * M_TO_MM
+        typeo_core.Surface.Torus { frame, major_radius, minor_radius }
+    } else if node.node_type == NT_B_SURFACE {
+        let nurbs_idx = node.ptr("nurbs")
+        if doc.node_view(nurbs_idx) is .Some(ns) {
+            let u_deg = non_neg_u32(ns.int("u_degree"), 1u32)
+            let v_deg = non_neg_u32(ns.int("v_degree"), 1u32)
+            let u_cnt = non_neg_u32(ns.int("n_u_vertices"), 0u32)
+            let v_cnt = non_neg_u32(ns.int("n_v_vertices"), 0u32)
+            let rational = ns.bool_val("rational")
+            let u_closed = ns.bool_val("u_closed") || ns.bool_val("u_periodic")
+            let v_closed = ns.bool_val("v_closed") || ns.bool_val("v_periodic")
+            let vdim = non_neg_u64(ns.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
+            let expected = u_cnt.to_u64() * v_cnt.to_u64()
+            let (cps, weights) = unpack_nurbs_3d_vertices(
+                doc,
+                ns.ptr("bspline_vertices"),
+                expected,
+                vdim,
+                rational,
+                surf_idx,
+                mut ctx.model.diagnostics,
+            )
+            let u_mults = read_knot_mults(doc, ns.ptr("u_knot_mult"))
+            let v_mults = read_knot_mults(doc, ns.ptr("v_knot_mult"))
+            let u_knots = read_knot_values(doc, ns.ptr("u_knots"))
+            let v_knots = read_knot_values(doc, ns.ptr("v_knots"))
+            typeo_core.Surface.BSplineSurface {
+                u_degree: u_deg,
+                v_degree: v_deg,
+                u_count: u_cnt,
+                v_count: v_cnt,
+                control_points: cps,
+                weights,
+                u_knots,
+                v_knots,
+                u_mults,
+                v_mults,
+                u_closed,
+                v_closed,
+                rational,
+            }
+        } else {
+            ctx.model.diagnostics.push(
+                typeo_core.Diagnostic.warn("PARASOLID_PROCEDURAL_ENTITY", "B_SURFACE missing NURBS_SURF node")
+                    .with_entity(surf_idx.to_u64()),
+            )
+            typeo_core.Surface.ProceduralApprox { kind: "B_SURFACE", fallback: .None }
+        }
+    } else if node.node_type == NT_OFFSET_SURF {
+        let basis_idx = node.ptr("surface")
+        let fallback: Option<typeo_core.SurfaceId> = if basis_idx != 0u32 && basis_idx != surf_idx {
+            let (bid, _) = convert_surface(doc, basis_idx, depth + 1u64, mut ctx)?
+            .Some(bid)
+        } else {
+            .None
+        }
+        let eff_mm = resolve_offset_surface_mm(doc, surf_idx) ?? 0.0f64
+        let dist_text: str = ""
+        std.text.push_f64_shortest(mut dist_text, eff_mm)
+        ctx.model.diagnostics.push(
+            typeo_core.Diagnostic.warn(
+                "PARASOLID_PROCEDURAL_ENTITY",
+                "OFFSET_SURF mapped to ProceduralApprox (effective offset_mm=${dist_text})",
+            ).with_entity(surf_idx.to_u64()),
+        )
+        typeo_core.Surface.ProceduralApprox {
+            kind: "OFFSET_SURF(offset_mm=${dist_text})",
+            fallback,
+        }
+    } else {
+        let proc_kind: str = if node.node_type == NT_BLENDED_EDGE {
+            "ROLLING_BALL_BLEND"
+        } else if node.node_type == NT_SWEPT_SURF {
+            "SWEPT_SURF"
+        } else if node.node_type == NT_SPUN_SURF {
+            "SPUN_SURF"
+        } else if node.node_type == NT_PE_SURF {
+            "PE_SURF"
+        } else {
+            node.type_name.clone()
+        }
+        ctx.model.diagnostics.push(
+            typeo_core.Diagnostic.warn(
+                "PARASOLID_PROCEDURAL_ENTITY",
+                "procedural Parasolid surface ${proc_kind} mapped to ProceduralApprox",
+            ).with_entity(surf_idx.to_u64()),
+        )
+        typeo_core.Surface.ProceduralApprox { kind: proc_kind, fallback: .None }
+    }
+
+    let id = ctx.model.add_surface(move surf)
+    ctx.surface_map.insert(surf_idx, id)
+    (id, surf_sense)
+}
+
+/// Converts an `SP_CURVE` (`137`) node's 2D UV `B_CURVE` into `BRepModel.curves_2d`.
+priv fn convert_sp_curve_2d(
+    doc: XtDocument,
+    sp_idx: u32,
+    mut ctx: BrepCtx,
+) -> Option<typeo_core.Curve2DId> {
+    if sp_idx == 0u32 { return .None }
+    if ctx.curve2d_map.get_cloned(sp_idx) is .Some(existing) {
+        return .Some(existing)
+    }
+    let .Some(sp) = doc.node_view(sp_idx) else { return .None }
+    if sp.node_type != NT_SP_CURVE { return .None }
+    let bc_idx = sp.ptr("b_curve")
+    let .Some(bc) = doc.node_view(bc_idx) else { return .None }
+    let nc_idx = bc.ptr("nurbs")
+    let .Some(nc) = doc.node_view(nc_idx) else { return .None }
+    let deg = non_neg_u32(nc.int("degree"), 1u32)
+    let n_vtx = non_neg_u64(nc.int("n_vertices"), 0u64)
+    let rational = nc.bool_val("rational")
+    let closed = nc.bool_val("closed") || nc.bool_val("periodic")
+    let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 3u64 } else { 2u64 })
+    let (pts, weights) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), n_vtx, vdim, rational)
+    let mults = read_knot_mults(doc, nc.ptr("knot_mult"))
+    let knots = read_knot_values(doc, nc.ptr("knots"))
+    let id = ctx.model.add_curve_2d(typeo_core.Curve2D.BSplineCurve2D {
+        degree: deg,
+        control_points: pts,
+        weights,
+        knots,
+        mults,
+        closed,
+        rational,
+    })
+    ctx.curve2d_map.insert(sp_idx, id)
+    .Some(id)
+}
+
+/// Lifts a tolerant-edge `137 SP_CURVE` onto its host surface to produce a 3D `Curve3D.Polyline`.
+priv fn lift_sp_curve_to_3d(
+    doc: XtDocument,
+    sp_idx: u32,
+    start_pt_mm: typeo_core.Vec3,
+    end_pt_mm: typeo_core.Vec3,
+    mut ctx: BrepCtx,
+) -> typeo_core.Curve3DId {
+    let pts3d: Vec<typeo_core.Vec3> = []
+    if doc.node_view(sp_idx) is .Some(sp) {
+        let surf_idx = sp.ptr("surface")
+        let bc_idx = sp.ptr("b_curve")
+        if doc.node_view(bc_idx) is .Some(bc) {
+            if doc.node_view(bc.ptr("nurbs")) is .Some(nc) {
+                let n_vtx = non_neg_u64(nc.int("n_vertices"), 0u64)
+                let rational = nc.bool_val("rational")
+                let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 3u64 } else { 2u64 })
+                let (uvs, _) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), n_vtx, vdim, rational)
+                for uv in uvs {
+                    if eval_xt_surface_uv_mm(doc, surf_idx, uv.x, uv.y) is .Some(p3) {
+                        pts3d.push(p3)
+                    }
+                }
+            }
+        }
+    }
+    if pts3d.len() < 2u64 {
+        pts3d = [start_pt_mm, end_pt_mm]
+    }
+    ctx.model.add_curve_3d(typeo_core.Curve3D.Polyline { points: pts3d })
+}
+
+/// Converts a 3D Parasolid curve node into `BRepModel.curves_3d`.
+priv fn convert_curve_3d(
+    doc: XtDocument,
+    curve_idx: u32,
+    depth: u64,
+    mut ctx: BrepCtx,
+) -> (typeo_core.Curve3DId, u8) fails { typeo_core.ParseError } {
+    if curve_idx == 0u32 {
+        fail typeo_core.ParseError.EntityNotFound { id: 0u64 }
+    }
+    let .Some(node) = doc.node_view(curve_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: curve_idx.to_u64() }
+    }
+    let csense = sense_byte(node)
+    if ctx.curve3d_map.get_cloned(curve_idx) is .Some(existing) {
+        return existing
+    }
+    if depth >= MAX_RECURSION_DEPTH {
+        let id = ctx.model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox {
+            kind: node.type_name.clone(),
+            fallback: .None,
+        })
+        ctx.curve3d_map.insert(curve_idx, (id, csense))
+        return (id, csense)
+    }
+
+    // TRIMMED_CURVE delegates to its basis_curve (combining senses).
+    if node.node_type == NT_TRIMMED_CURVE {
+        let basis_idx = node.ptr("basis_curve")
+        if basis_idx != 0u32 && basis_idx != curve_idx {
+            let (bid, bsense) = convert_curve_3d(doc, basis_idx, depth + 1u64, mut ctx)?
+            let combined: u8 = if csense == bsense { '+' } else { '-' }
+            ctx.curve3d_map.insert(curve_idx, (bid, combined))
+            return (bid, combined)
+        }
+    }
+
+    let c3d: typeo_core.Curve3D = if node.node_type == NT_LINE {
+        let origin = (node.vec3("pvec") ?? typeo_core.VEC3_ZERO).scale(M_TO_MM)
+        let dir = (node.vec3("direction") ?? typeo_core.VEC3_X).normalize() ?? typeo_core.VEC3_X
+        typeo_core.Curve3D.Line { origin, direction: dir }
+    } else if node.node_type == NT_CIRCLE {
+        let frame = build_frame_mm(
+            node.vec3("centre") ?? typeo_core.VEC3_ZERO,
+            node.vec3("normal") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let radius = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        typeo_core.Curve3D.Circle { frame, radius }
+    } else if node.node_type == NT_ELLIPSE {
+        let frame = build_frame_mm(
+            node.vec3("centre") ?? typeo_core.VEC3_ZERO,
+            node.vec3("normal") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let semi_major = (node.double("major_radius") ?? 0.0f64) * M_TO_MM
+        let semi_minor = (node.double("minor_radius") ?? 0.0f64) * M_TO_MM
+        typeo_core.Curve3D.Ellipse { frame, semi_major, semi_minor }
+    } else if node.node_type == NT_B_CURVE {
+        let nc_idx = node.ptr("nurbs")
+        if doc.node_view(nc_idx) is .Some(nc) {
+            let degree = non_neg_u32(nc.int("degree"), 1u32)
+            let n_vtx = non_neg_u64(nc.int("n_vertices"), 0u64)
+            let rational = nc.bool_val("rational")
+            let closed = nc.bool_val("closed") || nc.bool_val("periodic")
+            let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
+            let (cps, weights) = unpack_nurbs_3d_vertices(
+                doc,
+                nc.ptr("bspline_vertices"),
+                n_vtx,
+                vdim,
+                rational,
+                curve_idx,
+                mut ctx.model.diagnostics,
+            )
+            let mults = read_knot_mults(doc, nc.ptr("knot_mult"))
+            let knots = read_knot_values(doc, nc.ptr("knots"))
+            typeo_core.Curve3D.BSplineCurve {
+                degree,
+                control_points: cps,
+                weights,
+                knots,
+                mults,
+                closed,
+                rational,
+            }
+        } else {
+            ctx.model.diagnostics.push(
+                typeo_core.Diagnostic.warn("PARASOLID_PROCEDURAL_ENTITY", "B_CURVE missing NURBS_CURVE node")
+                    .with_entity(curve_idx.to_u64()),
+            )
+            typeo_core.Curve3D.ProceduralApprox { kind: "B_CURVE", fallback: .None }
+        }
+    } else if node.node_type == NT_INTERSECTION {
+        let chart_idx = node.ptr("chart")
+        let fallback: Option<typeo_core.Curve3DId> = if doc.node_view(chart_idx) is .Some(ch) {
+            if ch.doubles("hvec") is .Some(hv) {
+                let n_pts = hv.len() / 3u64
+                if n_pts >= 2u64 {
+                    let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(n_pts)
+                    for i in 0..n_pts {
+                        let b = i * 3u64
+                        pts.push(typeo_core.Vec3.new(hv[b] * M_TO_MM, hv[b + 1u64] * M_TO_MM, hv[b + 2u64] * M_TO_MM))
+                    }
+                    .Some(ctx.model.add_curve_3d(typeo_core.Curve3D.Polyline { points: pts }))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        ctx.model.diagnostics.push(
+            typeo_core.Diagnostic.warn(
+                "PARASOLID_PROCEDURAL_ENTITY",
+                "procedural Parasolid curve INTERSECTION mapped to ProceduralApprox",
+            ).with_entity(curve_idx.to_u64()),
+        )
+        typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback }
+    } else if node.node_type == NT_SP_CURVE {
+        let cid = lift_sp_curve_to_3d(doc, curve_idx, typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO, mut ctx)
+        ctx.curve3d_map.insert(curve_idx, (cid, csense))
+        return (cid, csense)
+    } else {
+        let proc_kind: str = if node.node_type == NT_BLEND_BOUND {
+            "BLEND_BOUND"
+        } else if node.node_type == NT_PE_CURVE {
+            "PE_CURVE"
+        } else {
+            node.type_name.clone()
+        }
+        ctx.model.diagnostics.push(
+            typeo_core.Diagnostic.warn(
+                "PARASOLID_PROCEDURAL_ENTITY",
+                "procedural Parasolid curve ${proc_kind} mapped to ProceduralApprox",
+            ).with_entity(curve_idx.to_u64()),
+        )
+        typeo_core.Curve3D.ProceduralApprox { kind: proc_kind, fallback: .None }
+    }
+
+    let id = ctx.model.add_curve_3d(move c3d)
+    ctx.curve3d_map.insert(curve_idx, (id, csense))
+    (id, csense)
+}
+
+/// Converts a Parasolid `18 VERTEX` node (via its `29 POINT`) into a mm-scale `BRepModel` vertex.
+priv fn convert_vertex(
+    doc: XtDocument,
+    vtx_idx: u32,
+    mut ctx: BrepCtx,
+) -> (typeo_core.VertexId, typeo_core.Vec3, f64) fails { typeo_core.ParseError } {
+    if vtx_idx == 0u32 {
+        fail typeo_core.ParseError.EntityNotFound { id: 0u64 }
+    }
+    let .Some(vnode) = doc.node_view(vtx_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: vtx_idx.to_u64() }
+    }
+    let pt_idx = vnode.ptr("point")
+    let pt_m: typeo_core.Vec3 = if pt_idx != 0u32 {
+        let .Some(pnode) = doc.node_view(pt_idx) else {
+            fail typeo_core.ParseError.EntityNotFound { id: pt_idx.to_u64() }
+        }
+        pnode.vec3("pvec") ?? typeo_core.VEC3_ZERO
+    } else {
+        typeo_core.VEC3_ZERO
+    }
+    let pt_mm = pt_m.scale(M_TO_MM)
+    let tol_m = vnode.double("tolerance") ?? DEFAULT_TOL_M
+    let tol_mm = std.f64.max(tol_m, DEFAULT_TOL_M) * M_TO_MM
+    if ctx.vertex_map.get_cloned(vtx_idx) is .Some(existing) {
+        return (existing, pt_mm, tol_mm)
+    }
+    let id = ctx.model.add_vertex(typeo_core.Vertex { point: pt_mm, tolerance: tol_mm })
+    ctx.vertex_map.insert(vtx_idx, id)
+    (id, pt_mm, tol_mm)
+}
+
+/// Finds the first `SP_CURVE` (`137`) attached to any fin on `edge_idx` (for tolerant edges).
+priv fn find_tolerant_edge_sp_curve(doc: XtDocument, start_fin_idx: u32) -> u32 {
+    let visited = make_visited_set()
+    let cur: u32 = start_fin_idx
+    let steps: u64 = 0u64
+    while cur != 0u32 && steps < MAX_CHAIN_STEPS {
+        if visited.contains(cur) { break }
+        visited.insert(cur, ())
+        steps += 1u64
+        let .Some(fnode) = doc.node_view(cur) else { break }
+        let fc = fnode.ptr("curve")
+        if fc != 0u32 {
+            if doc.node_view(fc) is .Some(cnode) {
+                if cnode.node_type == NT_SP_CURVE { return fc }
+            }
+        }
+        cur = fnode.ptr("other")
+    }
+    0u32
+}
+
+/// Picks a seam point (in mm) on a periodic 3D curve for vertexless Parasolid ring edges.
+priv fn curve_seam_point_mm(model: typeo_core.BRepModel, cid: typeo_core.Curve3DId) -> typeo_core.Vec3 {
+    let i = cid.to_u64()
+    if i >= model.curves_3d.len() { return typeo_core.VEC3_ZERO }
+    match model.curves_3d[i] {
+        .Circle { frame, radius } => frame.origin.add(frame.ref_direction.scale(radius)),
+        .Ellipse { frame, semi_major, .. } => frame.origin.add(frame.ref_direction.scale(semi_major)),
+        .BSplineCurve { control_points, .. } => {
+            if !control_points.is_empty() { control_points[0] } else { typeo_core.VEC3_ZERO }
+        },
+        .Polyline { points } => {
+            if !points.is_empty() { points[0] } else { typeo_core.VEC3_ZERO }
+        },
+        .Line { origin, .. } => origin,
+        .ProceduralApprox { .. } => typeo_core.VEC3_ZERO,
+    }
+}
+
+/// Converts a Parasolid `16 EDGE` node into `BRepModel.edges` per §5.5 orientation & tolerant rules.
+priv fn convert_edge(
+    doc: XtDocument,
+    edge_idx: u32,
+    caller_fin_idx: u32,
+    mut ctx: BrepCtx,
+) -> typeo_core.EdgeId fails { typeo_core.ParseError } {
+    if ctx.edge_map.get_cloned(edge_idx) is .Some(existing) {
+        return existing
+    }
+    let .Some(enode) = doc.node_view(edge_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: edge_idx.to_u64() }
+    }
+    let rep_fin_idx = if enode.ptr("halfedge") != 0u32 { enode.ptr("halfedge") } else { caller_fin_idx }
+    let .Some(rep_fin) = doc.node_view(rep_fin_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: rep_fin_idx.to_u64() }
+    }
+    let head_vtx_idx = rep_fin.ptr("vertex")
+    let tail_vtx_idx = {
+        let back_idx = rep_fin.ptr("backward")
+        if back_idx != 0u32 {
+            if doc.node_view(back_idx) is .Some(bf) {
+                let bv = bf.ptr("vertex")
+                if bv != 0u32 { bv } else { head_vtx_idx }
+            } else {
+                head_vtx_idx
+            }
+        } else {
+            let oth_idx = rep_fin.ptr("other")
+            if oth_idx != 0u32 {
+                if doc.node_view(oth_idx) is .Some(ofin) {
+                    let ov = ofin.ptr("vertex")
+                    if ov != 0u32 { ov } else { head_vtx_idx }
+                } else {
+                    head_vtx_idx
+                }
+            } else {
+                head_vtx_idx
+            }
+        }
+    }
+    let rep_sense = sense_byte(rep_fin)
+    let (start_vtx_idx, end_vtx_idx): (u32, u32) = if rep_sense == '-' {
+        (head_vtx_idx, tail_vtx_idx)
+    } else {
+        (tail_vtx_idx, head_vtx_idx)
+    }
+
+    let raw_tol_m = enode.double("tolerance") ?? DEFAULT_TOL_M
+    let base_tol_mm = std.f64.max(raw_tol_m, DEFAULT_TOL_M) * M_TO_MM
+
+    let curve_idx = enode.ptr("curve")
+    let (curve_opt, edge_same_sense): (Option<typeo_core.Curve3DId>, bool) = if curve_idx != 0u32 {
+        let (cid, csense) = convert_curve_3d(doc, curve_idx, 0u64, mut ctx)?
+        (.Some(cid), csense != '-')
+    } else {
+        (.None, true)
+    }
+
+    let (sv_id, sv_pt, sv_tol, ev_id, ev_pt, ev_tol): (
+        typeo_core.VertexId, typeo_core.Vec3, f64,
+        typeo_core.VertexId, typeo_core.Vec3, f64,
+    ) = if start_vtx_idx == 0u32 && end_vtx_idx == 0u32 {
+        // Vertexless closed ring edge (e.g. closed cylinder/sphere periodic circle edge).
+        let seam_pt = if curve_opt is .Some(cid) {
+            curve_seam_point_mm(ctx.model, cid)
+        } else {
+            typeo_core.VEC3_ZERO
+        }
+        let ring_v = ctx.model.add_vertex(typeo_core.Vertex { point: seam_pt, tolerance: base_tol_mm })
+        (ring_v, seam_pt, base_tol_mm, ring_v, seam_pt, base_tol_mm)
+    } else {
+        let s_idx = if start_vtx_idx != 0u32 { start_vtx_idx } else { end_vtx_idx }
+        let e_idx = if end_vtx_idx != 0u32 { end_vtx_idx } else { start_vtx_idx }
+        let (sid, spt, stol) = convert_vertex(doc, s_idx, mut ctx)?
+        let (eid, ept, etol) = convert_vertex(doc, e_idx, mut ctx)?
+        (sid, spt, stol, eid, ept, etol)
+    }
+
+    let edge_tol_mm = std.f64.max(std.f64.max(base_tol_mm, sv_tol), ev_tol)
+
+    // Tolerant edge fallback: if `edge.curve == 0`, lift SP_CURVE from an incident fin.
+    let final_curve_opt: Option<typeo_core.Curve3DId> = if curve_opt is .Some(_) {
+        curve_opt
+    } else {
+        let sp_idx = find_tolerant_edge_sp_curve(doc, rep_fin_idx)
+        if sp_idx != 0u32 {
+            .Some(lift_sp_curve_to_3d(doc, sp_idx, sv_pt, ev_pt, mut ctx))
+        } else {
+            .None
+        }
+    }
+
+    let id = ctx.model.add_edge(typeo_core.Edge {
+        curve: final_curve_opt,
+        start_vertex: sv_id,
+        end_vertex: ev_id,
+        tolerance: edge_tol_mm,
+        same_sense: edge_same_sense,
+    })
+    ctx.edge_map.insert(edge_idx, id)
+    id
+}
+
+/// Converts a `15 LOOP` (circular `forward` fin ring) into `BRepModel.loops`.
+priv fn convert_loop(
+    doc: XtDocument,
+    loop_idx: u32,
+    is_outer: bool,
+    mut ctx: BrepCtx,
+) -> Option<typeo_core.LoopId> fails { typeo_core.ParseError } {
+    let .Some(lnode) = doc.node_view(loop_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: loop_idx.to_u64() }
+    }
+    let start_fin = lnode.ptr("halfedge")
+    if start_fin == 0u32 {
+        return .None
+    }
+    let visited = make_visited_set()
+    let coedges: Vec<typeo_core.CoEdge> = []
+    let cur: u32 = start_fin
+    let steps: u64 = 0u64
+
+    while cur != 0u32 && steps < MAX_CHAIN_STEPS {
+        if visited.contains(cur) {
+            if cur != start_fin {
+                ctx.model.diagnostics.push(
+                    typeo_core.Diagnostic.warn("PARASOLID_FIN_CYCLE", "malformed cyclic fin ring detected in LOOP")
+                        .with_entity(loop_idx.to_u64()),
+                )
+            }
+            break
+        }
+        visited.insert(cur, ())
+        steps += 1u64
+        let .Some(fnode) = doc.node_view(cur) else {
+            fail typeo_core.ParseError.EntityNotFound { id: cur.to_u64() }
+        }
+        let edge_idx = fnode.ptr("edge")
+        if edge_idx != 0u32 {
+            let edge_id = convert_edge(doc, edge_idx, cur, mut ctx)?
+            let forward = sense_byte(fnode) != '-'
+            let fin_curve = fnode.ptr("curve")
+            let pcurve: Option<typeo_core.Curve2DId> = if fin_curve != 0u32 {
+                convert_sp_curve_2d(doc, fin_curve, mut ctx)
+            } else {
+                .None
+            }
+            coedges.push(typeo_core.CoEdge { edge: edge_id, forward, pcurve })
+        }
+        cur = fnode.ptr("forward")
+        if cur == start_fin { break }
+    }
+
+    if coedges.is_empty() { return .None }
+    .Some(ctx.model.add_loop(typeo_core.Loop { outer: is_outer, coedges }))
+}
+
+/// Converts a `14 FACE` node into `BRepModel.faces`.
+priv fn convert_face(
+    doc: XtDocument,
+    face_idx: u32,
+    mut ctx: BrepCtx,
+) -> Option<typeo_core.FaceId> fails { typeo_core.ParseError } {
+    let .Some(fnode) = doc.node_view(face_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: face_idx.to_u64() }
+    }
+    let surf_idx = fnode.ptr("surface")
+    if surf_idx == 0u32 {
+        ctx.model.diagnostics.push(
+            typeo_core.Diagnostic.warn("PARASOLID_FACE_NO_SURFACE", "FACE has null surface pointer; skipping")
+                .with_entity(face_idx.to_u64()),
+        )
+        return .None
+    }
+    let (surf_id, surf_sense) = convert_surface(doc, surf_idx, 0u64, mut ctx)?
+    let face_sense = sense_byte(fnode)
+    let same_sense = face_sense == surf_sense
+
+    let loops: Vec<typeo_core.LoopId> = []
+    let visited = make_visited_set()
+    let cur_loop = fnode.ptr("loop")
+    let steps: u64 = 0u64
+    let first_loop: bool = true
+
+    while cur_loop != 0u32 && steps < MAX_CHAIN_STEPS {
+        if visited.contains(cur_loop) {
+            ctx.model.diagnostics.push(
+                typeo_core.Diagnostic.warn("PARASOLID_LOOP_CYCLE", "cyclic LOOP chain detected on FACE")
+                    .with_entity(face_idx.to_u64()),
+            )
+            break
+        }
+        visited.insert(cur_loop, ())
+        steps += 1u64
+        if convert_loop(doc, cur_loop, first_loop, mut ctx)? is .Some(lid) {
+            loops.push(lid)
+            first_loop = false
+        }
+        let .Some(lnode) = doc.node_view(cur_loop) else { break }
+        cur_loop = lnode.ptr("next")
+    }
+
+    let color = doc.extract_entity_color(face_idx)
+    let nid = fnode.int("node_id") ?? face_idx.to_i32()
+    let fid = ctx.model.add_face(typeo_core.Face {
+        surface: surf_id,
+        same_sense,
+        loops,
+        color,
+        name: "F${nid}",
+    })
+    .Some(fid)
+}
+
+/// Converts a `13 SHELL` node into `BRepModel.shells`.
+priv fn convert_shell(
+    doc: XtDocument,
+    shell_idx: u32,
+    closed: bool,
+    mut ctx: BrepCtx,
+) -> Option<typeo_core.ShellId> fails { typeo_core.ParseError } {
+    let .Some(snode) = doc.node_view(shell_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: shell_idx.to_u64() }
+    }
+    let faces: Vec<typeo_core.FaceId> = []
+    let visited = make_visited_set()
+    let cur_face = snode.ptr("face")
+    let steps: u64 = 0u64
+
+    while cur_face != 0u32 && steps < MAX_CHAIN_STEPS {
+        if visited.contains(cur_face) {
+            ctx.model.diagnostics.push(
+                typeo_core.Diagnostic.warn("PARASOLID_FACE_CYCLE", "cyclic FACE chain detected on SHELL")
+                    .with_entity(shell_idx.to_u64()),
+            )
+            break
+        }
+        visited.insert(cur_face, ())
+        steps += 1u64
+        if convert_face(doc, cur_face, mut ctx)? is .Some(fid) {
+            faces.push(fid)
+        }
+        let .Some(fnode) = doc.node_view(cur_face) else { break }
+        cur_face = fnode.ptr("next")
+    }
+
+    if faces.is_empty() { return .None }
+    .Some(ctx.model.add_shell(typeo_core.Shell { closed, faces }))
+}
+
+/// Converts a `100 TRANSFORM` node to a mm-scale `typeo_core.Mat4`.
+priv fn convert_transform(doc: XtDocument, tf_idx: u32) -> typeo_core.Mat4 {
+    let .Some(tnode) = doc.node_view(tf_idx) else { return typeo_core.Mat4.identity() }
+    let .Some(r) = tnode.doubles("rotation_matrix") else { return typeo_core.Mat4.identity() }
+    if r.len() < 9u64 { return typeo_core.Mat4.identity() }
+    let t_m = tnode.vec3("translation_vector") ?? typeo_core.VEC3_ZERO
+    let t_mm = t_m.scale(M_TO_MM)
+    let raw_s = tnode.double("scale") ?? 1.0f64
+    let scale = if raw_s == 0.0f64 { 1.0f64 } else { raw_s }
+    let rot_rm: [f64; 9] = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]]
+    typeo_core.Mat4.from_rot_trans_scale(rot_rm, t_mm, scale)
+}
+
+/// Maps Parasolid `BODY.body_type` byte to [[typeo_core.BodyKind]].
+priv fn map_body_kind(code: u8) -> typeo_core.BodyKind {
+    if code == 2u8 {
+        typeo_core.BodyKind.Sheet
+    } else if code == 3u8 {
+        typeo_core.BodyKind.Wire
+    } else if code == 6u8 {
+        typeo_core.BodyKind.General
+    } else {
+        typeo_core.BodyKind.Solid
+    }
+}
+
+/// Converts a `12 BODY` node (traversing `REGION -> SHELL` and direct `BODY.shell`) into `BRepModel`.
+priv fn convert_body(
+    doc: XtDocument,
+    body_idx: u32,
+    move transform: typeo_core.Mat4,
+    mut ctx: BrepCtx,
+) fails { typeo_core.ParseError } {
+    let .Some(bnode) = doc.node_view(body_idx) else {
+        fail typeo_core.ParseError.EntityNotFound { id: body_idx.to_u64() }
+    }
+    let kind = map_body_kind(bnode.byte_val("body_type"))
+    let default_closed = kind is .Solid
+    let shells: Vec<typeo_core.ShellId> = []
+    let seen_shells = make_visited_set()
+
+    // 1. Traverse REGION -> SHELL chains (solid 'S' and void 'V' regions).
+    let seen_regions = make_visited_set()
+    let cur_reg = bnode.ptr("region")
+    let reg_steps: u64 = 0u64
+    while cur_reg != 0u32 && reg_steps < MAX_CHAIN_STEPS {
+        if seen_regions.contains(cur_reg) {
+            ctx.model.diagnostics.push(
+                typeo_core.Diagnostic.warn("PARASOLID_REGION_CYCLE", "cyclic REGION chain detected on BODY")
+                    .with_entity(body_idx.to_u64()),
+            )
+            break
+        }
+        seen_regions.insert(cur_reg, ())
+        reg_steps += 1u64
+        let .Some(rnode) = doc.node_view(cur_reg) else {
+            fail typeo_core.ParseError.EntityNotFound { id: cur_reg.to_u64() }
+        }
+        let reg_type = rnode.byte_val("type")
+        let shell_closed = default_closed && (reg_type == 'S' || reg_type == 'V' || reg_type == 0u8)
+
+        let cur_sh = rnode.ptr("shell")
+        let sh_steps: u64 = 0u64
+        while cur_sh != 0u32 && sh_steps < MAX_CHAIN_STEPS {
+            if seen_shells.contains(cur_sh) { break }
+            seen_shells.insert(cur_sh, ())
+            sh_steps += 1u64
+            if convert_shell(doc, cur_sh, shell_closed, mut ctx)? is .Some(sid) {
+                shells.push(sid)
+            }
+            let .Some(snode) = doc.node_view(cur_sh) else { break }
+            cur_sh = snode.ptr("next")
+        }
+        cur_reg = rnode.ptr("next")
+    }
+
+    // 2. Also traverse any direct BODY.shell chain not already covered via REGION.
+    let cur_direct_sh = bnode.ptr("shell")
+    let dsh_steps: u64 = 0u64
+    while cur_direct_sh != 0u32 && dsh_steps < MAX_CHAIN_STEPS {
+        if seen_shells.contains(cur_direct_sh) { break }
+        seen_shells.insert(cur_direct_sh, ())
+        dsh_steps += 1u64
+        if convert_shell(doc, cur_direct_sh, default_closed, mut ctx)? is .Some(sid) {
+            shells.push(sid)
+        }
+        let .Some(snode) = doc.node_view(cur_direct_sh) else { break }
+        cur_direct_sh = snode.ptr("next")
+    }
+
+    let name: str = {
+        let key_idx = bnode.ptr("key")
+        if doc.node_view(key_idx) is .Some(knode) {
+            let ks = knode.string_val("string")
+            if !ks.is_empty() { ks } else { "Body_${body_idx}" }
+        } else {
+            "Body_${body_idx}"
+        }
+    }
+    let color = doc.extract_entity_color(body_idx)
+    let _ = ctx.model.add_body(typeo_core.BRepBody {
+        name,
+        kind,
+        shells,
+        color,
+        transform,
+    })
+}
+
+/// Converts a parsed [[XtDocument]] into a millimeter-scale [[typeo_core.BRepModel]].
+/// Validates entity references and emits structured warnings for procedural/cyclic anomalies.
+pub fn xt_to_brep(doc: XtDocument) -> typeo_core.BRepModel fails { typeo_core.ParseError } {
+    doc.validate_pointers()?
+    let ctx = brep_ctx_new()
+    ctx.model.diagnostics.merge(doc.diagnostics.clone())
+
+    let converted_bodies = make_visited_set()
+
+    // First collect bodies referenced via ASSEMBLY -> INSTANCE (preserving instance transforms).
+    let inst_indices = doc.nodes_of_type(NT_INSTANCE)
+    for ii in inst_indices {
+        let .Some(inode) = doc.node_view(ii) else { continue }
+        let part_idx = inode.ptr("part")
+        if part_idx == 0u32 { continue }
+        if doc.node_view(part_idx) is .Some(pnode) {
+            if pnode.node_type == NT_BODY {
+                let tf_idx = inode.ptr("transform")
+                let tf = if tf_idx != 0u32 { convert_transform(doc, tf_idx) } else { typeo_core.Mat4.identity() }
+                convert_body(doc, part_idx, move tf, mut ctx)?
+                converted_bodies.insert(part_idx, ())
+            }
+        }
+    }
+
+    // Then convert all remaining BODY nodes in stream order.
+    let body_indices = doc.nodes_of_type(NT_BODY)
+    for bi in body_indices {
+        if converted_bodies.contains(bi) { continue }
+        converted_bodies.insert(bi, ())
+        convert_body(doc, bi, typeo_core.Mat4.identity(), mut ctx)?
+    }
+
+    ctx.model
+}
+
+/// End-to-end entry point: parses a Parasolid XT binary transmit (`PS\0\0`, BIG-ENDIAN) and
+/// converts its B-Rep bodies into a millimeter-scale [[typeo_core.BRepModel]].
+pub fn decode_xt_to_brep(bytes: [u8]) -> typeo_core.BRepModel fails { typeo_core.ParseError } {
+    let doc = parse_xt(bytes)?
+    xt_to_brep(doc)?
+}

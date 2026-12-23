@@ -1,0 +1,135 @@
+/// Unit and adversarial tests for BIG-ENDIAN compact index decoding, null sentinels,
+/// `SDL/TYSA_COLOUR` attribute extraction, and malformed/corrupt XT stream guards.
+namespace typeo_parasolid
+
+test "read_xt_index handles 1-word, 2-word, boundary, and malformed compact indices" {
+    let w = std.bytes.Writer.new()
+    push_xt_index_be(mut w, 0u32)
+    push_xt_index_be(mut w, 1u32)
+    push_xt_index_be(mut w, 32766u32)
+    push_xt_index_be(mut w, 32767u32)
+    push_xt_index_be(mut w, 100_000u32)
+    let raw = w.into_vec()
+
+    let r = std.bytes.Reader.new(raw.view_of())
+    assert read_xt_index(mut r, "t")? == 0u32
+    assert read_xt_index(mut r, "t")? == 1u32
+    assert read_xt_index(mut r, "t")? == 32766u32
+    assert read_xt_index(mut r, "t")? == 32767u32
+    assert read_xt_index(mut r, "t")? == 100_000u32
+
+    // Raw 0x0000 yields idx = -1 -> must fail MalformedStream
+    let zero_bad: [u8; 2] = [0x00u8, 0x00u8]
+    let r2 = std.bytes.Reader.new(zero_bad)
+    let failed = try {
+        let _ = read_xt_index(mut r2, "t")?
+        false
+    } catch {
+        typeo_core.ParseError.MalformedStream { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert failed
+
+    // Raw i16.MIN (0x8000) + q=0 must not trap on negation!
+    let min_i16: [u8; 4] = [0x80u8, 0x00u8, 0x00u8, 0x00u8]
+    let r3 = std.bytes.Reader.new(min_i16)
+    assert read_xt_index(mut r3, "t")? == 32767u32
+}
+
+test "null sentinels are detected accurately" {
+    assert is_null_int(-32764i32)
+    assert !is_null_int(0i32)
+    assert is_null_double(-3.14158e13f64)
+    assert is_null_double(-3.1415800001e13f64)
+    assert !is_null_double(0.0f64)
+    assert !is_null_double(-1.0e12f64)
+}
+
+test "adversarial truncated stream, duplicate node index, and node limit are rejected" {
+    // 1. Truncated stream (valid header, no terminator)
+    let w1 = std.bytes.Writer.new()
+    push_xt_binary_header(mut w1, "Parasolid (part) version 36.0", "SCH_3600000_36000_13006", .Some(250u16), 0i32)
+    w1.push_u16_be(NT_POINT)
+    w1.push_u8(0xFFu8)
+    let raw1 = w1.into_vec()
+    let trunc_err = try {
+        let _ = parse_xt(raw1.view_of())?
+        false
+    } catch {
+        typeo_core.ParseError.UnexpectedEof { .. } => true,
+        typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert trunc_err
+
+    // 2. Duplicate node index 1
+    let w2 = std.bytes.Writer.new()
+    push_xt_binary_header(mut w2, "Parasolid (part) version 36.0", "SCH_3600000_36000_13006", .Some(250u16), 0i32)
+    w2.push_u16_be(NT_KEY)
+    w2.push_u8(0xFFu8)
+    w2.push_u32_be(1u32)
+    push_xt_index_be(mut w2, 1u32)
+    w2.push_u8('A')
+    w2.push_u16_be(NT_KEY)
+    w2.push_u32_be(1u32)
+    push_xt_index_be(mut w2, 1u32)
+    w2.push_u8('B')
+    w2.push_u16_be(NT_TERMINATOR)
+    w2.push_u16_be(1u16)
+    let raw2 = w2.into_vec()
+    let dup_err = try {
+        let _ = parse_xt(raw2.view_of())?
+        false
+    } catch {
+        typeo_core.ParseError.MalformedStream { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert dup_err
+
+    // 3. Node limit enforcement
+    let w3 = std.bytes.Writer.new()
+    push_xt_binary_header(mut w3, "Parasolid (part) version 36.0", "SCH_3600000_36000_13006", .Some(250u16), 0i32)
+    w3.push_u16_be(NT_KEY)
+    w3.push_u8(0xFFu8)
+    w3.push_u32_be(1u32)
+    push_xt_index_be(mut w3, 1u32)
+    w3.push_u8('X')
+    w3.push_u16_be(NT_KEY)
+    w3.push_u32_be(1u32)
+    push_xt_index_be(mut w3, 2u32)
+    w3.push_u8('Y')
+    w3.push_u16_be(NT_TERMINATOR)
+    w3.push_u16_be(1u16)
+    let raw3 = w3.into_vec()
+    let cap_err = try {
+        let _ = parse_xt_with_limits(raw3.view_of(), 1u64)?
+        false
+    } catch {
+        typeo_core.ParseError.MalformedStream { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert cap_err
+}

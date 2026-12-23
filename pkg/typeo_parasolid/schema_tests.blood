@@ -1,0 +1,161 @@
+/// Unit tests for the clean-room `SCH_13006` baseline table and embedded schema delta engine
+/// (`0xFF`, `C`/`D`/`I`/`A`/`Z` edit scripts, and unknown-type full definitions).
+namespace typeo_parasolid
+
+priv fn push_xt_index_be(mut w: std.bytes.Writer, idx: u32) {
+    let val: u32 = idx + 1u32
+    if val <= 32767u32 {
+        w.push_u16_be(val.to_u16())
+    } else {
+        let q: u32 = (val - 1u32) / 32767u32
+        let r: u32 = ((val - 1u32) % 32767u32) + 1u32
+        let neg_r: i16 = -(r.to_i32().to_i16())
+        w.push_u16_be(neg_r.to_u16())
+        w.push_u16_be(q.to_u16())
+    }
+}
+
+priv fn push_short_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u8(s.len().to_u8())
+    w.push_bytes(std.bytes.of_str(s))
+}
+
+priv fn push_inline_field(
+    mut w: std.bytes.Writer,
+    name: str,
+    ptr_class: u16,
+    n_elts: u32,
+    tstr: str,
+    is_var: bool,
+) {
+    push_short_str(mut w, name)
+    w.push_u16_be(ptr_class)
+    if is_var {
+        push_xt_index_be(mut w, 1u32)
+    } else {
+        push_xt_index_be(mut w, n_elts)
+    }
+    if ptr_class == 0u16 {
+        push_short_str(mut w, tstr)
+    }
+    if is_var {
+        w.push_u8(0u8)
+    }
+}
+
+test "SCH_13006 base schema contains all verified core topology, geometry, and attribute types" {
+    let reg = SchemaRegistry.sch_13006()
+    let expected_types: [u16; 39] = [
+        NT_ASSEMBLY, NT_INSTANCE, NT_BODY, NT_SHELL, NT_FACE, NT_LOOP, NT_EDGE, NT_HALFEDGE, NT_VERTEX, NT_REGION,
+        NT_POINT, NT_LINE, NT_CIRCLE, NT_ELLIPSE, NT_INTERSECTION, NT_CHART, NT_LIMIT, NT_BSPLINE_VERTICES,
+        NT_PLANE, NT_CYLINDER, NT_CONE, NT_SPHERE, NT_TORUS, NT_BLENDED_EDGE, NT_BLEND_BOUND, NT_OFFSET_SURF,
+        NT_SWEPT_SURF, NT_SPUN_SURF, NT_LIST, NT_POINTER_LIS_BLOCK, NT_ATT_DEF_ID, NT_ATTRIB_DEF, NT_ATTRIBUTE,
+        NT_REAL_VALUES, NT_TRANSFORM, NT_WORLD, NT_B_SURFACE, NT_NURBS_SURF, NT_SP_CURVE,
+    ]
+    for nt in expected_types {
+        assert reg.base_of(nt) is .Some(_)
+    }
+    let .Some(body_s) = reg.base_of(NT_BODY) else { assert false; return }
+    assert body_s.fields.len() == 23u64
+    let .Some(face_s) = reg.base_of(NT_FACE) else { assert false; return }
+    assert face_s.fields.len() == 14u64
+    let .Some(cone_s) = reg.base_of(NT_CONE) else { assert false; return }
+    assert cone_s.fields.len() == 13u64
+    let .Some(nurbs_s) = reg.base_of(NT_NURBS_SURF) else { assert false; return }
+    assert nurbs_s.fields.len() == 20u64
+    let .Some(bsv_s) = reg.base_of(NT_BSPLINE_VERTICES) else { assert false; return }
+    assert bsv_s.has_var_tail()
+}
+
+test "embedded schema delta engine applies C/D/I/A/Z edit script and decodes patched node" {
+    // Patch NT_POINT (base: node_id:d, attributes_features:p, owner:p, next:p, previous:p, pvec:v)
+    // Edit script: C (node_id), C (attributes_features), D (owner), C (next), C (previous),
+    //              I (extra_tag:d), C (pvec), A (scale_hint:f), Z => 7 fields total.
+    let w = std.bytes.Writer.new()
+    push_xt_binary_header(
+        mut w,
+        "Parasolid (partition) version 37.0.0",
+        "SCH_3700000_37000_13006",
+        .Some(250u16),
+        0i32,
+    )
+
+    // First occurrence of NT_POINT (29) carries edit script
+    w.push_u16_be(NT_POINT)
+    w.push_u8(7u8)
+    w.push_u8('C')
+    w.push_u8('C')
+    w.push_u8('D')
+    w.push_u8('C')
+    w.push_u8('C')
+    w.push_u8('I')
+    push_inline_field(mut w, "extra_tag", 0u16, 0u32, "int_d", false)
+    w.push_u8('C')
+    w.push_u8('A')
+    push_inline_field(mut w, "scale_hint", 0u16, 0u32, "real_f", false)
+    w.push_u8('Z')
+
+    // Node index 1 payload matching the 7 patched fields
+    push_xt_index_be(mut w, 1u32)
+    w.push_u32_be(77u32)              // node_id
+    push_xt_index_be(mut w, 0u32)     // attributes_features
+    push_xt_index_be(mut w, 0u32)     // next
+    push_xt_index_be(mut w, 0u32)     // previous
+    w.push_u32_be(999u32)             // extra_tag (inserted!)
+    w.push_u64_be(0.1f64.to_bits())   // pvec.x
+    w.push_u64_be(0.2f64.to_bits())   // pvec.y
+    w.push_u64_be(0.3f64.to_bits())   // pvec.z
+    w.push_u64_be(2.5f64.to_bits())   // scale_hint (appended!)
+
+    // Second occurrence of NT_POINT (29) reuses cached patched layout directly (no schema prefix)
+    w.push_u16_be(NT_POINT)
+    push_xt_index_be(mut w, 2u32)
+    w.push_u32_be(78u32)
+    push_xt_index_be(mut w, 0u32)
+    push_xt_index_be(mut w, 0u32)
+    push_xt_index_be(mut w, 0u32)
+    w.push_u32_be(1000u32)
+    w.push_u64_be(0.4f64.to_bits())
+    w.push_u64_be(0.5f64.to_bits())
+    w.push_u64_be(0.6f64.to_bits())
+    w.push_u64_be(3.0f64.to_bits())
+
+    // Unknown modern node type 222 with full inline definition (scalar + variable tail)
+    w.push_u16_be(222u16)
+    w.push_u8(2u8)
+    push_short_str(mut w, "MODERN_META")
+    push_short_str(mut w, "synthetic post-v13 node")
+    push_inline_field(mut w, "flags", 0u16, 0u32, "byte_u", false)
+    push_inline_field(mut w, "samples", 0u16, 1u32, "real_f", true)
+    // var_count = 2, node_index = 3
+    w.push_u32_be(2u32)
+    push_xt_index_be(mut w, 3u32)
+    w.push_u8(0x2Au8)
+    w.push_u64_be(11.5f64.to_bits())
+    w.push_u64_be(22.5f64.to_bits())
+
+    // Terminator
+    w.push_u16_be(NT_TERMINATOR)
+    w.push_u16_be(1u16)
+
+    let raw = w.into_vec()
+    let doc = parse_xt(raw.view_of())?
+    assert doc.node_count() == 3u64
+
+    let .Some(p1) = doc.node_view(1u32) else { assert false; return }
+    assert p1.int("node_id") == .Some(77i32)
+    assert p1.int("extra_tag") == .Some(999i32)
+    assert p1.field_view("owner") is .None
+    assert p1.vec3("pvec") == .Some(typeo_core.Vec3.new(0.1f64, 0.2f64, 0.3f64))
+    assert p1.double("scale_hint") == .Some(2.5f64)
+
+    let .Some(p2) = doc.node_view(2u32) else { assert false; return }
+    assert p2.int("extra_tag") == .Some(1000i32)
+    assert p2.vec3("pvec") == .Some(typeo_core.Vec3.new(0.4f64, 0.5f64, 0.6f64))
+
+    let .Some(m3) = doc.node_view(3u32) else { assert false; return }
+    assert m3.type_name == "MODERN_META"
+    assert m3.byte_val("flags") == 0x2Au8
+    let .Some(samples) = m3.doubles("samples") else { assert false; return }
+    assert samples.len() == 2u64 && samples[0] == 11.5f64 && samples[1] == 22.5f64
+}

@@ -1,0 +1,1109 @@
+/// End-to-end synthetic BIG-ENDIAN Neutral Binary (`PS\0\0`) round-trip tests covering:
+/// 1. Analytic 6-face closed solid box (8 vertices, 12 edges, 6 planar faces, mm scale, valid BRepModel)
+/// 2. Closed solid cylinder (2 planar caps + cylindrical side + closed circular edges + seam edge + ring edge)
+/// 3. Rational NURBS `B_SURFACE` & `B_CURVE` homogeneous unweighting (`[xw, yw, zw, w] -> (x,y,z), w`)
+/// 4. Tolerant edge `SP_CURVE` fallback + multi-loop face with hole + `CONE`/`SPHERE`/`TORUS`/`ELLIPSE`
+/// 5. `OFFSET_SURF` distance negation on `'-'` basis sense + `ROLLING_BALL_BLEND` + `INTERSECTION` warnings
+/// 6. `SDL/TYSA_COLOUR` + `SDL/TYSA_TRANSPARENCY` propagation to `BRepBody` and `Face`
+/// 7. Adversarial cyclic pointer loops and out-of-range pointer indices
+namespace typeo_parasolid
+
+/// Minimal Neutral Binary (`PS\0\0`, BIG-ENDIAN, `SCH_3600000_36000_13006`) synthetic stream builder.
+priv struct XtBuilder {
+    w: std.bytes.Writer
+    seen: Map<u16, bool>
+}
+
+priv fn xt_builder_new() -> XtBuilder {
+    let w = std.bytes.Writer.new()
+    push_xt_binary_header(
+        mut w,
+        "Parasolid (partition) version 36.0.150",
+        "SCH_3600000_36000_13006",
+        .Some(250u16),
+        0i32,
+    )
+    XtBuilder { w, seen: Map.new() }
+}
+
+priv fn xt_begin_node(mut b: XtBuilder, ntype: u16, var_count: Option<u32>, idx: u32) {
+    b.w.push_u16_be(ntype)
+    if !b.seen.contains(ntype) {
+        b.w.push_u8(0xFFu8)
+        b.seen.insert(ntype, true)
+    }
+    if var_count is .Some(vc) {
+        b.w.push_u32_be(vc)
+    }
+    push_xt_index_be(mut b.w, idx)
+}
+
+priv fn xt_f64(mut b: XtBuilder, x: f64) {
+    b.w.push_u64_be(x.to_bits())
+}
+
+priv fn xt_vec3(mut b: XtBuilder, x: f64, y: f64, z: f64) {
+    xt_f64(mut b, x)
+    xt_f64(mut b, y)
+    xt_f64(mut b, z)
+}
+
+priv fn xt_ptr(mut b: XtBuilder, idx: u32) {
+    push_xt_index_be(mut b.w, idx)
+}
+
+priv fn xt_common_geom(mut b: XtBuilder, node_id: i32, sense: u8) {
+    b.w.push_u32_be(node_id.to_u32())
+    xt_ptr(mut b, 0u32) // attributes_features
+    xt_ptr(mut b, 0u32) // owner
+    xt_ptr(mut b, 0u32) // next
+    xt_ptr(mut b, 0u32) // previous
+    xt_ptr(mut b, 0u32) // geometric_owner
+    b.w.push_u8(sense)
+}
+
+priv fn xt_finish(move b: XtBuilder) -> Vec<u8> {
+    let XtBuilder { w, seen: _ } = move b
+    w.push_u16_be(NT_TERMINATOR)
+    w.push_u16_be(1u16)
+    w.into_vec()
+}
+
+priv fn emit_point(mut b: XtBuilder, idx: u32, x: f64, y: f64, z: f64) {
+    xt_begin_node(mut b, NT_POINT, .None, idx)
+    b.w.push_u32_be(idx) // node_id
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_vec3(mut b, x, y, z)
+}
+
+priv fn emit_vertex(mut b: XtBuilder, idx: u32, pt_idx: u32, tol: f64) {
+    xt_begin_node(mut b, NT_VERTEX, .None, idx)
+    b.w.push_u32_be(idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, pt_idx)
+    xt_f64(mut b, tol)
+    xt_ptr(mut b, 0u32)
+}
+
+priv fn emit_line(mut b: XtBuilder, idx: u32, sense: u8, px: f64, py: f64, pz: f64, dx: f64, dy: f64, dz: f64) {
+    xt_begin_node(mut b, NT_LINE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, px, py, pz)
+    xt_vec3(mut b, dx, dy, dz)
+}
+
+priv fn emit_circle(mut b: XtBuilder, idx: u32, sense: u8, cx: f64, cy: f64, cz: f64, nx: f64, ny: f64, nz: f64, xx: f64, xy: f64, xz: f64, r: f64) {
+    xt_begin_node(mut b, NT_CIRCLE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, cx, cy, cz)
+    xt_vec3(mut b, nx, ny, nz)
+    xt_vec3(mut b, xx, xy, xz)
+    xt_f64(mut b, r)
+}
+
+priv fn emit_plane(mut b: XtBuilder, idx: u32, sense: u8, px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64, xx: f64, xy: f64, xz: f64) {
+    xt_begin_node(mut b, NT_PLANE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, px, py, pz)
+    xt_vec3(mut b, nx, ny, nz)
+    xt_vec3(mut b, xx, xy, xz)
+}
+
+priv fn emit_cylinder(mut b: XtBuilder, idx: u32, sense: u8, px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64, r: f64, xx: f64, xy: f64, xz: f64) {
+    xt_begin_node(mut b, NT_CYLINDER, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, px, py, pz)
+    xt_vec3(mut b, ax, ay, az)
+    xt_f64(mut b, r)
+    xt_vec3(mut b, xx, xy, xz)
+}
+
+priv fn emit_edge(mut b: XtBuilder, idx: u32, halfedge_idx: u32, curve_idx: u32, tol: f64) {
+    xt_begin_node(mut b, NT_EDGE, .None, idx)
+    b.w.push_u32_be(idx)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, tol)
+    xt_ptr(mut b, halfedge_idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, curve_idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+}
+
+priv fn emit_fin(mut b: XtBuilder, idx: u32, loop_idx: u32, fwd: u32, bwd: u32, vtx: u32, other: u32, edge: u32, curve: u32, sense: u8) {
+    xt_begin_node(mut b, NT_HALFEDGE, .None, idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, loop_idx)
+    xt_ptr(mut b, fwd)
+    xt_ptr(mut b, bwd)
+    xt_ptr(mut b, vtx)
+    xt_ptr(mut b, other)
+    xt_ptr(mut b, edge)
+    xt_ptr(mut b, curve)
+    xt_ptr(mut b, 0u32)
+    b.w.push_u8(sense)
+}
+
+priv fn emit_loop(mut b: XtBuilder, idx: u32, fin_idx: u32, face_idx: u32, next_loop: u32) {
+    xt_begin_node(mut b, NT_LOOP, .None, idx)
+    b.w.push_u32_be(idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, fin_idx)
+    xt_ptr(mut b, face_idx)
+    xt_ptr(mut b, next_loop)
+}
+
+priv fn emit_face(mut b: XtBuilder, idx: u32, attr_idx: u32, next_face: u32, loop_idx: u32, shell_idx: u32, surf_idx: u32, sense: u8) {
+    xt_begin_node(mut b, NT_FACE, .None, idx)
+    b.w.push_u32_be(idx)
+    xt_ptr(mut b, attr_idx)
+    xt_f64(mut b, 1.0e-7f64)
+    xt_ptr(mut b, next_face)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, loop_idx)
+    xt_ptr(mut b, shell_idx)
+    xt_ptr(mut b, surf_idx)
+    b.w.push_u8(sense)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+}
+
+priv fn emit_shell(mut b: XtBuilder, idx: u32, body_idx: u32, next_shell: u32, first_face: u32, reg_idx: u32) {
+    xt_begin_node(mut b, NT_SHELL, .None, idx)
+    b.w.push_u32_be(idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, body_idx)
+    xt_ptr(mut b, next_shell)
+    xt_ptr(mut b, first_face)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, reg_idx)
+    xt_ptr(mut b, 0u32)
+}
+
+priv fn emit_region(mut b: XtBuilder, idx: u32, body_idx: u32, next_reg: u32, shell_idx: u32, reg_type: u8) {
+    xt_begin_node(mut b, NT_REGION, .None, idx)
+    b.w.push_u32_be(idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, body_idx)
+    xt_ptr(mut b, next_reg)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, shell_idx)
+    b.w.push_u8(reg_type)
+}
+
+priv fn emit_body(mut b: XtBuilder, idx: u32, attr_idx: u32, key_idx: u32, body_type: u8, shell_idx: u32, reg_idx: u32) {
+    xt_begin_node(mut b, NT_BODY, .None, idx)
+    b.w.push_u32_be(100u32)
+    xt_ptr(mut b, attr_idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, key_idx)
+    xt_f64(mut b, 1000.0f64)
+    xt_f64(mut b, 1.0e-8f64)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    b.w.push_u8(1u8)
+    xt_ptr(mut b, 0u32)
+    b.w.push_u8(body_type)
+    b.w.push_u8(0u8)
+    xt_ptr(mut b, shell_idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, reg_idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+}
+
+priv fn emit_att_def_id(mut b: XtBuilder, idx: u32, name: str) {
+    xt_begin_node(mut b, NT_ATT_DEF_ID, .Some(name.len().to_u32()), idx)
+    b.w.push_bytes(std.bytes.of_str(name))
+}
+
+priv fn emit_attrib_def(mut b: XtBuilder, idx: u32, id_idx: u32, type_id: i32) {
+    xt_begin_node(mut b, NT_ATTRIB_DEF, .Some(1u32), idx)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, id_idx)
+    b.w.push_u32_be(type_id.to_u32())
+    for _i in 0..8u64 { b.w.push_u8(0u8) }
+    xt_ptr(mut b, 0u32)
+    for _j in 0..14u64 { b.w.push_u8(1u8) }
+    b.w.push_u8(2u8)
+}
+
+priv fn emit_real_values(mut b: XtBuilder, idx: u32, vals: [f64]) {
+    xt_begin_node(mut b, NT_REAL_VALUES, .Some(vals.len().to_u32()), idx)
+    for v in vals { xt_f64(mut b, v) }
+}
+
+priv fn emit_attribute(mut b: XtBuilder, idx: u32, def_idx: u32, owner_idx: u32, next_attr: u32, val_idx: u32) {
+    xt_begin_node(mut b, NT_ATTRIBUTE, .Some(1u32), idx)
+    b.w.push_u32_be(idx)
+    xt_ptr(mut b, def_idx)
+    xt_ptr(mut b, owner_idx)
+    xt_ptr(mut b, next_attr)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, val_idx)
+}
+
+priv fn emit_bspline_vertices(mut b: XtBuilder, idx: u32, vals: [f64]) {
+    xt_begin_node(mut b, NT_BSPLINE_VERTICES, .Some(vals.len().to_u32()), idx)
+    for v in vals { xt_f64(mut b, v) }
+}
+
+priv fn emit_knot_mult(mut b: XtBuilder, idx: u32, mults: [i16]) {
+    xt_begin_node(mut b, NT_KNOT_MULT, .Some(mults.len().to_u32()), idx)
+    for m in mults { b.w.push_u16_be(m.to_u16()) }
+}
+
+priv fn emit_knot_set(mut b: XtBuilder, idx: u32, knots: [f64]) {
+    xt_begin_node(mut b, NT_KNOT_SET, .Some(knots.len().to_u32()), idx)
+    for k in knots { xt_f64(mut b, k) }
+}
+
+test "analytic 6-face closed solid box decodes cleanly with mm scaling and zero validation errors" {
+    // 100 x 50 x 25 mm box stored in Parasolid meters (0.10 x 0.05 x 0.025 m).
+    let b = xt_builder_new()
+    // Indices:
+    // 1: BODY, 2: REGION('S'), 3: SHELL
+    // 10..17: 8 POINTs, 20..27: 8 VERTEXes
+    // 30..41: 12 LINEs, 50..61: 12 EDGEs
+    // 70..75: 6 PLANEs, 80..85: 6 FACEs, 90..95: 6 LOOPs
+    // 100..123: 24 FINs (4 per face)
+    let lx: f64 = 0.10f64
+    let ly: f64 = 0.05f64
+    let lz: f64 = 0.025f64
+
+    emit_body(mut b, 1u32, 0u32, 0u32, 1u8, 0u32, 2u32)
+    emit_region(mut b, 2u32, 1u32, 0u32, 3u32, 'S')
+    emit_shell(mut b, 3u32, 1u32, 0u32, 80u32, 2u32)
+
+    // 8 box corners
+    emit_point(mut b, 10u32, 0.0f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 11u32, lx,     0.0f64, 0.0f64)
+    emit_point(mut b, 12u32, lx,     ly,     0.0f64)
+    emit_point(mut b, 13u32, 0.0f64, ly,     0.0f64)
+    emit_point(mut b, 14u32, 0.0f64, 0.0f64, lz)
+    emit_point(mut b, 15u32, lx,     0.0f64, lz)
+    emit_point(mut b, 16u32, lx,     ly,     lz)
+    emit_point(mut b, 17u32, 0.0f64, ly,     lz)
+    for i in 0..8u32 {
+        emit_vertex(mut b, 20u32 + i, 10u32 + i, 1.0e-7f64)
+    }
+
+    // 12 edges: 0..3 bottom, 4..7 top, 8..11 vertical
+    emit_line(mut b, 30u32, '+', 0.0f64, 0.0f64, 0.0f64,  1.0f64,  0.0f64, 0.0f64)
+    emit_line(mut b, 31u32, '+', lx,     0.0f64, 0.0f64,  0.0f64,  1.0f64, 0.0f64)
+    emit_line(mut b, 32u32, '+', lx,     ly,     0.0f64, -1.0f64,  0.0f64, 0.0f64)
+    emit_line(mut b, 33u32, '+', 0.0f64, ly,     0.0f64,  0.0f64, -1.0f64, 0.0f64)
+    emit_line(mut b, 34u32, '+', 0.0f64, 0.0f64, lz,      1.0f64,  0.0f64, 0.0f64)
+    emit_line(mut b, 35u32, '+', lx,     0.0f64, lz,      0.0f64,  1.0f64, 0.0f64)
+    emit_line(mut b, 36u32, '+', lx,     ly,     lz,     -1.0f64,  0.0f64, 0.0f64)
+    emit_line(mut b, 37u32, '+', 0.0f64, ly,     lz,      0.0f64, -1.0f64, 0.0f64)
+    emit_line(mut b, 38u32, '+', 0.0f64, 0.0f64, 0.0f64,  0.0f64,  0.0f64, 1.0f64)
+    emit_line(mut b, 39u32, '+', lx,     0.0f64, 0.0f64,  0.0f64,  0.0f64, 1.0f64)
+    emit_line(mut b, 40u32, '+', lx,     ly,     0.0f64,  0.0f64,  0.0f64, 1.0f64)
+    emit_line(mut b, 41u32, '+', 0.0f64, ly,     0.0f64,  0.0f64,  0.0f64, 1.0f64)
+
+    // Each edge points to a representative '+' fin (created below)
+    emit_edge(mut b, 50u32, 108u32, 30u32, 1.0e-7f64) // v0->v1 (front face fin 108)
+    emit_edge(mut b, 51u32, 112u32, 31u32, 1.0e-7f64) // v1->v2 (right face fin 112)
+    emit_edge(mut b, 52u32, 116u32, 32u32, 1.0e-7f64) // v2->v3 (back face fin 116)
+    emit_edge(mut b, 53u32, 120u32, 33u32, 1.0e-7f64) // v3->v0 (left face fin 120)
+    emit_edge(mut b, 54u32, 104u32, 34u32, 1.0e-7f64) // v4->v5 (top face fin 104)
+    emit_edge(mut b, 55u32, 105u32, 35u32, 1.0e-7f64) // v5->v6 (top face fin 105)
+    emit_edge(mut b, 56u32, 106u32, 36u32, 1.0e-7f64) // v6->v7 (top face fin 106)
+    emit_edge(mut b, 57u32, 107u32, 37u32, 1.0e-7f64) // v7->v4 (top face fin 107)
+    emit_edge(mut b, 58u32, 121u32, 38u32, 1.0e-7f64) // v0->v4 (left face fin 121)
+    emit_edge(mut b, 59u32, 109u32, 39u32, 1.0e-7f64) // v1->v5 (front face fin 109)
+    emit_edge(mut b, 60u32, 113u32, 40u32, 1.0e-7f64) // v2->v6 (right face fin 113)
+    emit_edge(mut b, 61u32, 117u32, 41u32, 1.0e-7f64) // v3->v7 (back face fin 117)
+
+    // 6 planes: bottom (Z=0, normal +Z with face sense '-' => same_sense=false),
+    //           top (Z=lz, normal +Z, face '+'), front (Y=0, normal -Y, face '+'),
+    //           right (X=lx, normal +X, face '+'), back (Y=ly, normal +Y, face '+'),
+    //           left (X=0, normal -X, face '+')
+    emit_plane(mut b, 70u32, '+', 0.0f64, 0.0f64, 0.0f64,  0.0f64,  0.0f64,  1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 71u32, '+', 0.0f64, 0.0f64, lz,      0.0f64,  0.0f64,  1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 72u32, '+', 0.0f64, 0.0f64, 0.0f64,  0.0f64, -1.0f64,  0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 73u32, '+', lx,     0.0f64, 0.0f64,  1.0f64,  0.0f64,  0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 74u32, '+', 0.0f64, ly,     0.0f64,  0.0f64,  1.0f64,  0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 75u32, '+', 0.0f64, 0.0f64, 0.0f64, -1.0f64,  0.0f64,  0.0f64, 0.0f64, 1.0f64, 0.0f64)
+
+    emit_face(mut b, 80u32, 0u32, 81u32, 90u32, 3u32, 70u32, '-')
+    emit_face(mut b, 81u32, 0u32, 82u32, 91u32, 3u32, 71u32, '+')
+    emit_face(mut b, 82u32, 0u32, 83u32, 92u32, 3u32, 72u32, '+')
+    emit_face(mut b, 83u32, 0u32, 84u32, 93u32, 3u32, 73u32, '+')
+    emit_face(mut b, 84u32, 0u32, 85u32, 94u32, 3u32, 74u32, '+')
+    emit_face(mut b, 85u32, 0u32, 0u32,  95u32, 3u32, 75u32, '+')
+
+    for f in 0..6u32 {
+        emit_loop(mut b, 90u32 + f, 100u32 + f * 4u32, 80u32 + f, 0u32)
+    }
+
+    // Face 80 (bottom, Z=0, CW from +Z): v0->v3->v2->v1->v0 (edges 53-, 52-, 51-, 50-)
+    emit_fin(mut b, 100u32, 90u32, 101u32, 103u32, 23u32, 120u32, 53u32, 0u32, '-')
+    emit_fin(mut b, 101u32, 90u32, 102u32, 100u32, 22u32, 116u32, 52u32, 0u32, '-')
+    emit_fin(mut b, 102u32, 90u32, 103u32, 101u32, 21u32, 112u32, 51u32, 0u32, '-')
+    emit_fin(mut b, 103u32, 90u32, 100u32, 102u32, 20u32, 108u32, 50u32, 0u32, '-')
+
+    // Face 81 (top, Z=lz, CCW): v4->v5->v6->v7->v4 (edges 54+, 55+, 56+, 57+)
+    emit_fin(mut b, 104u32, 91u32, 105u32, 107u32, 25u32, 110u32, 54u32, 0u32, '+')
+    emit_fin(mut b, 105u32, 91u32, 106u32, 104u32, 26u32, 114u32, 55u32, 0u32, '+')
+    emit_fin(mut b, 106u32, 91u32, 107u32, 105u32, 27u32, 118u32, 56u32, 0u32, '+')
+    emit_fin(mut b, 107u32, 91u32, 104u32, 106u32, 24u32, 122u32, 57u32, 0u32, '+')
+
+    // Face 82 (front, Y=0): v0->v1->v5->v4->v0 (edges 50+, 59+, 54-, 58-)
+    emit_fin(mut b, 108u32, 92u32, 109u32, 111u32, 21u32, 103u32, 50u32, 0u32, '+')
+    emit_fin(mut b, 109u32, 92u32, 110u32, 108u32, 25u32, 115u32, 59u32, 0u32, '+')
+    emit_fin(mut b, 110u32, 92u32, 111u32, 109u32, 24u32, 104u32, 54u32, 0u32, '-')
+    emit_fin(mut b, 111u32, 92u32, 108u32, 110u32, 20u32, 121u32, 58u32, 0u32, '-')
+
+    // Face 83 (right, X=lx): v1->v2->v6->v5->v1 (edges 51+, 60+, 55-, 59-)
+    emit_fin(mut b, 112u32, 93u32, 113u32, 115u32, 22u32, 102u32, 51u32, 0u32, '+')
+    emit_fin(mut b, 113u32, 93u32, 114u32, 112u32, 26u32, 119u32, 60u32, 0u32, '+')
+    emit_fin(mut b, 114u32, 93u32, 115u32, 113u32, 25u32, 105u32, 55u32, 0u32, '-')
+    emit_fin(mut b, 115u32, 93u32, 112u32, 114u32, 21u32, 109u32, 59u32, 0u32, '-')
+
+    // Face 84 (back, Y=ly): v2->v3->v7->v6->v2 (edges 52+, 61+, 56-, 60-)
+    emit_fin(mut b, 116u32, 94u32, 117u32, 119u32, 23u32, 101u32, 52u32, 0u32, '+')
+    emit_fin(mut b, 117u32, 94u32, 118u32, 116u32, 27u32, 123u32, 61u32, 0u32, '+')
+    emit_fin(mut b, 118u32, 94u32, 119u32, 117u32, 26u32, 106u32, 56u32, 0u32, '-')
+    emit_fin(mut b, 119u32, 94u32, 116u32, 118u32, 22u32, 113u32, 60u32, 0u32, '-')
+
+    // Face 85 (left, X=0): v3->v0->v4->v7->v3 (edges 53+, 58+, 57-, 61-)
+    emit_fin(mut b, 120u32, 95u32, 121u32, 123u32, 20u32, 100u32, 53u32, 0u32, '+')
+    emit_fin(mut b, 121u32, 95u32, 122u32, 120u32, 24u32, 111u32, 58u32, 0u32, '+')
+    emit_fin(mut b, 122u32, 95u32, 123u32, 121u32, 27u32, 107u32, 57u32, 0u32, '-')
+    emit_fin(mut b, 123u32, 95u32, 120u32, 122u32, 23u32, 117u32, 61u32, 0u32, '-')
+
+    let bytes = xt_finish(move b)
+    let model = decode_xt_to_brep(bytes.view_of())?
+
+    assert model.units_mm
+    assert model.bodies.len() == 1u64
+    assert model.bodies[0].kind == typeo_core.BodyKind.Solid
+    assert model.shells.len() == 1u64
+    assert model.shells[0].closed
+    assert model.faces.len() == 6u64
+    assert model.loops.len() == 6u64
+    assert model.edges.len() == 12u64
+    assert model.vertices.len() == 8u64
+    assert model.surfaces.len() == 6u64
+    assert model.curves_3d.len() == 12u64
+
+    // Bottom face (index 0) had face sense '-' vs plane sense '+' -> same_sense == false
+    assert !model.faces[0].same_sense
+    // Top face (index 1) had '+' vs '+' -> same_sense == true
+    assert model.faces[1].same_sense
+
+    // Verify bounding coordinates scaled accurately from meters to mm (100 x 50 x 25 mm)
+    let bb = typeo_core.Aabb3.empty()
+    for v in model.vertices {
+        bb.expand_point(v.point)
+    }
+    assert bb.min.approx_eq(typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+    assert bb.max.approx_eq(typeo_core.Vec3.new(100.0f64, 50.0f64, 25.0f64), 1.0e-9f64)
+
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
+
+test "closed solid cylinder with circular edges, seam edge, and planar caps converts cleanly" {
+    // R = 20 mm (0.02 m), H = 60 mm (0.06 m)
+    let b = xt_builder_new()
+    let r: f64 = 0.02f64
+    let h: f64 = 0.06f64
+
+    emit_body(mut b, 1u32, 0u32, 0u32, 1u8, 0u32, 2u32)
+    emit_region(mut b, 2u32, 1u32, 0u32, 3u32, 'S')
+    emit_shell(mut b, 3u32, 1u32, 0u32, 40u32, 2u32)
+
+    // Seam vertices: v0=(r,0,0), v1=(r,0,h)
+    emit_point(mut b, 10u32, r, 0.0f64, 0.0f64)
+    emit_point(mut b, 11u32, r, 0.0f64, h)
+    emit_vertex(mut b, 12u32, 10u32, 1.0e-7f64)
+    emit_vertex(mut b, 13u32, 11u32, 1.0e-7f64)
+
+    // Curves: bottom circle (20), top circle (21), seam line (22)
+    emit_circle(mut b, 20u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, r)
+    emit_circle(mut b, 21u32, '+', 0.0f64, 0.0f64, h,      0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, r)
+    emit_line(mut b, 22u32, '+', r, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+
+    // Edges: bottom circle (25), top circle (26), seam (27)
+    emit_edge(mut b, 25u32, 60u32, 20u32, 1.0e-7f64)
+    emit_edge(mut b, 26u32, 61u32, 21u32, 1.0e-7f64)
+    emit_edge(mut b, 27u32, 63u32, 22u32, 1.0e-7f64)
+
+    // Surfaces: bottom plane (30), top plane (31), cylinder (32)
+    emit_plane(mut b, 30u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 31u32, '+', 0.0f64, 0.0f64, h,      0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 32u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, r, 1.0f64, 0.0f64, 0.0f64)
+
+    // Faces: bottom (40, '-'), top (41, '+'), side (42, '+')
+    emit_face(mut b, 40u32, 0u32, 41u32, 50u32, 3u32, 30u32, '-')
+    emit_face(mut b, 41u32, 0u32, 42u32, 51u32, 3u32, 31u32, '+')
+    emit_face(mut b, 42u32, 0u32, 0u32,  52u32, 3u32, 32u32, '+')
+
+    // Loops
+    emit_loop(mut b, 50u32, 60u32, 40u32, 0u32)
+    emit_loop(mut b, 51u32, 61u32, 41u32, 0u32)
+    emit_loop(mut b, 52u32, 62u32, 42u32, 0u32)
+
+    // Cap fins (1-fin closed rings)
+    emit_fin(mut b, 60u32, 50u32, 60u32, 60u32, 12u32, 62u32, 25u32, 0u32, '-')
+    emit_fin(mut b, 61u32, 51u32, 61u32, 61u32, 13u32, 64u32, 26u32, 0u32, '+')
+
+    // Side face 4-fin seam loop: bottom circle (+), seam (+), top circle (-), seam (-)
+    emit_fin(mut b, 62u32, 52u32, 63u32, 65u32, 12u32, 60u32, 25u32, 0u32, '+')
+    emit_fin(mut b, 63u32, 52u32, 64u32, 62u32, 13u32, 65u32, 27u32, 0u32, '+')
+    emit_fin(mut b, 64u32, 52u32, 65u32, 63u32, 13u32, 61u32, 26u32, 0u32, '-')
+    emit_fin(mut b, 65u32, 52u32, 62u32, 64u32, 12u32, 63u32, 27u32, 0u32, '-')
+
+    let bytes = xt_finish(move b)
+    let model = decode_xt_to_brep(bytes.view_of())?
+
+    assert model.bodies.len() == 1u64
+    assert model.faces.len() == 3u64
+    assert model.edges.len() == 3u64
+    assert model.vertices.len() == 2u64
+    assert model.edges[0].start_vertex == model.edges[0].end_vertex
+    assert model.edges[1].start_vertex == model.edges[1].end_vertex
+    assert model.edges[2].start_vertex != model.edges[2].end_vertex
+
+    // Verify cylinder radius scaled to 20.0 mm
+    let cyl_ok = match model.surfaces[2] {
+        .Cylinder { radius, .. } => (radius - 20.0f64).abs() < 1.0e-9f64,
+        _ => false,
+    }
+    assert cyl_ok
+
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
+
+test "rational NURBS B_SURFACE and B_CURVE accurately unweight homogeneous 4D control points" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32) // Sheet body using direct BODY.shell
+    emit_shell(mut b, 2u32, 1u32, 0u32, 3u32, 0u32)
+    emit_face(mut b, 3u32, 0u32, 0u32, 4u32, 2u32, 10u32, '+')
+    emit_loop(mut b, 4u32, 5u32, 3u32, 0u32)
+
+    // Single rational B_CURVE edge on the sheet
+    emit_point(mut b, 6u32, 0.01f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 7u32, 0.0f64, 0.01f64, 0.0f64)
+    emit_vertex(mut b, 8u32, 6u32, 1.0e-7f64)
+    emit_vertex(mut b, 9u32, 7u32, 1.0e-7f64)
+    emit_fin(mut b, 5u32, 4u32, 5u32, 5u32, 9u32, 0u32, 20u32, 0u32, '+')
+    emit_edge(mut b, 20u32, 5u32, 21u32, 1.0e-7f64)
+
+    // Rational 2x2 B_SURFACE (node 10 -> NURBS_SURF 11 -> vertices 12, mults 13/14, knots 15/16)
+    // True meter points: (0,0,0) w=1, (0.01,0,0) w=2, (0,0.02,0) w=0.5, (0.01,0.02,0.005) w=4
+    // Stored homogeneously as [x*w, y*w, z*w, w]:
+    xt_begin_node(mut b, NT_B_SURFACE, .None, 10u32)
+    xt_common_geom(mut b, 10i32, '+')
+    xt_ptr(mut b, 11u32)
+    xt_ptr(mut b, 0u32)
+
+    xt_begin_node(mut b, NT_NURBS_SURF, .None, 11u32)
+    b.w.push_u8(0u8)   // u_periodic
+    b.w.push_u8(0u8)   // v_periodic
+    b.w.push_u16_be(1u16) // u_degree
+    b.w.push_u16_be(1u16) // v_degree
+    b.w.push_u32_be(2u32) // n_u_vertices
+    b.w.push_u32_be(2u32) // n_v_vertices
+    b.w.push_u8(0u8)   // u_knot_type
+    b.w.push_u8(0u8)   // v_knot_type
+    b.w.push_u32_be(2u32) // n_u_knots
+    b.w.push_u32_be(2u32) // n_v_knots
+    b.w.push_u8(1u8)   // rational = true
+    b.w.push_u8(0u8)   // u_closed
+    b.w.push_u8(0u8)   // v_closed
+    b.w.push_u8(0u8)   // surface_form
+    b.w.push_u16_be(4u16) // vertex_dim = 4
+    xt_ptr(mut b, 12u32)
+    xt_ptr(mut b, 13u32)
+    xt_ptr(mut b, 14u32)
+    xt_ptr(mut b, 15u32)
+    xt_ptr(mut b, 16u32)
+
+    emit_bspline_vertices(mut b, 12u32, [
+        0.0f64,  0.0f64,  0.0f64,  1.0f64,
+        0.02f64, 0.0f64,  0.0f64,  2.0f64,
+        0.0f64,  0.01f64, 0.0f64,  0.5f64,
+        0.04f64, 0.08f64, 0.02f64, 4.0f64,
+    ])
+    emit_knot_mult(mut b, 13u32, [2i16, 2i16])
+    emit_knot_mult(mut b, 14u32, [2i16, 2i16])
+    emit_knot_set(mut b, 15u32, [0.0f64, 1.0f64])
+    emit_knot_set(mut b, 16u32, [0.0f64, 1.0f64])
+
+    // Rational quadratic quarter-circle B_CURVE (21 -> NURBS_CURVE 22 -> verts 23, mults 24, knots 25)
+    let w_mid: f64 = 0.7071067811865476f64
+    xt_begin_node(mut b, NT_B_CURVE, .None, 21u32)
+    xt_common_geom(mut b, 21i32, '+')
+    xt_ptr(mut b, 22u32)
+    xt_ptr(mut b, 0u32)
+
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 22u32)
+    b.w.push_u16_be(2u16) // degree
+    b.w.push_u32_be(3u32) // n_vertices
+    b.w.push_u16_be(4u16) // vertex_dim = 4
+    b.w.push_u32_be(2u32) // n_knots
+    b.w.push_u8(0u8)   // knot_type
+    b.w.push_u8(0u8)   // periodic
+    b.w.push_u8(0u8)   // closed
+    b.w.push_u8(1u8)   // rational = true
+    b.w.push_u8(0u8)   // curve_form
+    xt_ptr(mut b, 23u32)
+    xt_ptr(mut b, 24u32)
+    xt_ptr(mut b, 25u32)
+
+    emit_bspline_vertices(mut b, 23u32, [
+        0.01f64,          0.0f64,           0.0f64, 1.0f64,
+        0.01f64 * w_mid,  0.01f64 * w_mid,  0.0f64, w_mid,
+        0.0f64,           0.01f64,          0.0f64, 1.0f64,
+    ])
+    emit_knot_mult(mut b, 24u32, [3i16, 3i16])
+    emit_knot_set(mut b, 25u32, [0.0f64, 1.0f64])
+
+    let bytes = xt_finish(move b)
+    let model = decode_xt_to_brep(bytes.view_of())?
+
+    assert model.surfaces.len() == 1u64
+    let surf_ok = match model.surfaces[0] {
+        .BSplineSurface { control_points, weights, rational, u_count, v_count, .. } => {
+            rational && u_count == 2u32 && v_count == 2u32 && control_points.len() == 4u64 && weights.len() == 4u64
+                && control_points[1].approx_eq(typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+                && control_points[2].approx_eq(typeo_core.Vec3.new(0.0f64, 20.0f64, 0.0f64), 1.0e-9f64)
+                && control_points[3].approx_eq(typeo_core.Vec3.new(10.0f64, 20.0f64, 5.0f64), 1.0e-9f64)
+                && (weights[1] - 2.0f64).abs() < 1.0e-12f64
+                && (weights[2] - 0.5f64).abs() < 1.0e-12f64
+                && (weights[3] - 4.0f64).abs() < 1.0e-12f64
+        },
+        _ => false,
+    }
+    assert surf_ok
+
+    assert model.curves_3d.len() == 1u64
+    let curve_ok = match model.curves_3d[0] {
+        .BSplineCurve { control_points, weights, rational, degree, .. } => {
+            rational && degree == 2u32 && control_points.len() == 3u64 && weights.len() == 3u64
+                && control_points[1].approx_eq(typeo_core.Vec3.new(10.0f64, 10.0f64, 0.0f64), 1.0e-9f64)
+                && (weights[1] - w_mid).abs() < 1.0e-12f64
+        },
+        _ => false,
+    }
+    assert curve_ok
+
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
+
+test "SDL/TYSA_COLOUR propagation, OFFSET_SURF negation on minus sense, ROLLING_BALL_BLEND, and SP_CURVE fallback" {
+    let b = xt_builder_new()
+
+    // Colour attributes: BODY gets (0.2, 0.4, 0.8) + transparency 0.25 (alpha=0.75); FACE gets (0.9, 0.1, 0.1)
+    emit_att_def_id(mut b, 200u32, "SDL/TYSA_COLOUR")
+    emit_attrib_def(mut b, 201u32, 200u32, 8001i32)
+    emit_att_def_id(mut b, 202u32, "SDL/TYSA_TRANSPARENCY")
+    emit_attrib_def(mut b, 203u32, 202u32, 8002i32)
+
+    emit_real_values(mut b, 210u32, [0.2f64, 0.4f64, 0.8f64])
+    emit_real_values(mut b, 211u32, [0.25f64])
+    emit_attribute(mut b, 220u32, 201u32, 1u32, 221u32, 210u32)
+    emit_attribute(mut b, 221u32, 203u32, 1u32, 0u32,   211u32)
+
+    emit_real_values(mut b, 212u32, [0.9f64, 0.1f64, 0.1f64])
+    emit_attribute(mut b, 222u32, 201u32, 10u32, 0u32,  212u32)
+
+    // Body 1 -> Shell 2 -> 3 faces:
+    //   Face 10: BLENDED_EDGE (56, rolling-ball blend) with colour attr 222 & tolerant SP_CURVE edge
+    //   Face 11: OFFSET_SURF (60) with +0.005m offset on basis PLANE with sense '-' => -5.0 mm!
+    //   Face 12: PLANE with INTERSECTION curve (38 + CHART 40)
+    emit_body(mut b, 1u32, 220u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+
+    emit_face(mut b, 10u32, 222u32, 11u32, 30u32, 2u32, 50u32, '+')
+    emit_face(mut b, 11u32, 0u32,   12u32, 0u32,  2u32, 51u32, '+')
+    emit_face(mut b, 12u32, 0u32,   0u32,  31u32, 2u32, 52u32, '+')
+
+    // Face 10 surface: BLENDED_EDGE (56)
+    xt_begin_node(mut b, NT_BLENDED_EDGE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    b.w.push_u8('R')
+    xt_ptr(mut b, 52u32)
+    xt_ptr(mut b, 53u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 0.002f64)
+    xt_f64(mut b, 0.002f64)
+    xt_f64(mut b, 1.0f64)
+    xt_f64(mut b, 1.0f64)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+
+    // Face 11 surface: OFFSET_SURF (60) referencing basis plane 53 with sense '-'
+    emit_plane(mut b, 53u32, '-', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    xt_begin_node(mut b, NT_OFFSET_SURF, .None, 51u32)
+    xt_common_geom(mut b, 51i32, '+')
+    b.w.push_u8('+')
+    b.w.push_u8(1u8)
+    xt_ptr(mut b, 53u32)
+    xt_f64(mut b, 0.005f64)
+    xt_f64(mut b, 1.0f64)
+
+    // Face 12 surface: PLANE (52, sense '+')
+    emit_plane(mut b, 52u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+    // Tolerant edge 40 on Face 10: edge.curve == 0, fin 35 carries SP_CURVE 60 on plane 52
+    emit_point(mut b, 70u32, 0.0f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 71u32, 0.01f64, 0.02f64, 0.0f64)
+    emit_vertex(mut b, 72u32, 70u32, 1.0e-5f64)
+    emit_vertex(mut b, 73u32, 71u32, 1.0e-5f64)
+    emit_loop(mut b, 30u32, 35u32, 10u32, 0u32)
+    emit_fin(mut b, 35u32, 30u32, 35u32, 35u32, 73u32, 0u32, 40u32, 60u32, '+')
+    emit_edge(mut b, 40u32, 35u32, 0u32, 5.0e-5f64)
+
+    // SP_CURVE 60 -> B_CURVE 61 -> NURBS_CURVE 62 -> 2D UV vertices 63
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '+')
+    xt_ptr(mut b, 52u32)
+    xt_ptr(mut b, 61u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 1.0e-5f64)
+
+    xt_begin_node(mut b, NT_B_CURVE, .None, 61u32)
+    xt_common_geom(mut b, 61i32, '+')
+    xt_ptr(mut b, 62u32)
+    xt_ptr(mut b, 0u32)
+
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 62u32)
+    b.w.push_u16_be(1u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u16_be(2u16) // 2D UV non-rational
+    b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    xt_ptr(mut b, 63u32)
+    xt_ptr(mut b, 64u32)
+    xt_ptr(mut b, 65u32)
+
+    emit_bspline_vertices(mut b, 63u32, [0.0f64, 0.0f64, 0.01f64, 0.02f64])
+    emit_knot_mult(mut b, 64u32, [2i16, 2i16])
+    emit_knot_set(mut b, 65u32, [0.0f64, 1.0f64])
+
+    // Face 12 loop with INTERSECTION curve (80 -> CHART 81)
+    emit_loop(mut b, 31u32, 36u32, 12u32, 0u32)
+    emit_fin(mut b, 36u32, 31u32, 36u32, 36u32, 73u32, 0u32, 41u32, 0u32, '+')
+    emit_edge(mut b, 41u32, 36u32, 80u32, 1.0e-6f64)
+
+    xt_begin_node(mut b, NT_INTERSECTION, .None, 80u32)
+    xt_common_geom(mut b, 80i32, '+')
+    xt_ptr(mut b, 52u32)
+    xt_ptr(mut b, 53u32)
+    xt_ptr(mut b, 81u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+
+    xt_begin_node(mut b, NT_CHART, .Some(2u32), 81u32)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 1.0f64)
+    b.w.push_u32_be(2u32)
+    xt_f64(mut b, 1.0e-5f64)
+    xt_f64(mut b, 1.0e-4f64)
+    xt_f64(mut b, 1.0e-6f64)
+    xt_f64(mut b, 1.0e-6f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.015f64, 0.025f64, 0.0f64)
+
+    let bytes = xt_finish(move b)
+    let doc = parse_xt(bytes.view_of())?
+
+    // Verify OFFSET_SURF negation on '-' basis sense
+    let .Some(eff_mm) = resolve_offset_surface_mm(doc, 51u32) else { assert false; return }
+    assert (eff_mm - (-5.0f64)).abs() < 1.0e-9f64
+
+    let model = xt_to_brep(doc)?
+
+    // Body colour & face colour propagated cleanly
+    let .Some(bc) = model.bodies[0].color else { assert false; return }
+    assert (bc.r - 0.2f32).abs() < 1.0e-5f32
+    assert (bc.g - 0.4f32).abs() < 1.0e-5f32
+    assert (bc.b - 0.8f32).abs() < 1.0e-5f32
+    assert (bc.a - 0.75f32).abs() < 1.0e-5f32
+
+    let .Some(fc) = model.faces[0].color else { assert false; return }
+    assert (fc.r - 0.9f32).abs() < 1.0e-5f32
+
+    // Procedural warnings emitted for ROLLING_BALL_BLEND, OFFSET_SURF, and INTERSECTION
+    let proc_warnings: u64 = 0u64
+    for d in model.diagnostics.entries {
+        if d.code == "PARASOLID_PROCEDURAL_ENTITY" { proc_warnings += 1u64 }
+    }
+    assert proc_warnings == 3u64
+
+    // Tolerant edge 0 lifted from SP_CURVE into 3D Polyline in mm + CoEdge pcurve attached
+    assert model.edges[0].curve is .Some(_)
+    assert (model.edges[0].tolerance - 0.05f64).abs() < 1.0e-9f64
+    assert model.loops[0].coedges[0].pcurve is .Some(_)
+    assert model.curves_2d.len() == 1u64
+
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
+
+test "adversarial cyclic FACE pointer loop and out-of-range pointer index are handled safely" {
+    // 1. Cyclic FACE.next loop (Face 10 -> Face 11 -> Face 10) must terminate & emit warning
+    let b1 = xt_builder_new()
+    emit_body(mut b1, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b1, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_plane(mut b1, 20u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_face(mut b1, 10u32, 0u32, 11u32, 0u32, 2u32, 20u32, '+')
+    emit_face(mut b1, 11u32, 0u32, 10u32, 0u32, 2u32, 20u32, '+')
+    let raw1 = xt_finish(move b1)
+
+    let model1 = decode_xt_to_brep(raw1.view_of())?
+    assert model1.faces.len() == 2u64
+    let saw_cycle = for d in model1.diagnostics.entries {
+        if d.code == "PARASOLID_FACE_CYCLE" { break true }
+    } else {
+        false
+    }
+    assert saw_cycle
+
+    // 2. Out-of-range dangling pointer (Face 10 references missing surface 9999) fails EntityNotFound
+    let b2 = xt_builder_new()
+    emit_body(mut b2, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b2, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b2, 10u32, 0u32, 0u32, 0u32, 2u32, 9999u32, '+')
+    let raw2 = xt_finish(move b2)
+
+    let dangling_err = try {
+        let _ = decode_xt_to_brep(raw2.view_of())?
+        false
+    } catch {
+        typeo_core.ParseError.EntityNotFound { id: 9999u64 } => true,
+        typeo_core.ParseError.EntityNotFound { .. }
+        | typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. } => false,
+    }
+    assert dangling_err
+}
+
+test "multi-loop face with hole, CONE/SPHERE/TORUS/ELLIPSE, vertexless ring edge, and INSTANCE transform" {
+    let b = xt_builder_new()
+
+    // INSTANCE (2) referencing BODY (1) with TRANSFORM (3) translating (+0.05, -0.02, +0.01) m => (+50, -20, +10) mm
+    xt_begin_node(mut b, NT_INSTANCE, .None, 2u32)
+    b.w.push_u32_be(2u32)
+    xt_ptr(mut b, 0u32)
+    b.w.push_u8(1u8)
+    xt_ptr(mut b, 1u32)
+    xt_ptr(mut b, 3u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+
+    xt_begin_node(mut b, NT_TRANSFORM, .None, 3u32)
+    b.w.push_u32_be(3u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    // Identity 3x3 rotation
+    xt_f64(mut b, 1.0f64); xt_f64(mut b, 0.0f64); xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 0.0f64); xt_f64(mut b, 1.0f64); xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 0.0f64); xt_f64(mut b, 0.0f64); xt_f64(mut b, 1.0f64)
+    xt_vec3(mut b, 0.05f64, -0.02f64, 0.01f64)
+    xt_f64(mut b, 1.0f64)
+    b.w.push_u32_be(0u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 4u32, 0u32)
+    emit_shell(mut b, 4u32, 1u32, 0u32, 10u32, 0u32)
+
+    // Face 10: PLANE with 2 loops (outer loop 30 + inner circular hole loop 31 using vertexless ring edge 41!)
+    // Face 11: CONE (sin=0.5, cos=0.8660254037844386 => pi/6 = 30 deg, radius=0.01m => 10mm)
+    // Face 12: SPHERE (radius=0.015m => 15mm)
+    // Face 13: TORUS (major=0.03m => 30mm, minor=0.004m => 4mm)
+    emit_face(mut b, 10u32, 0u32, 11u32, 30u32, 4u32, 20u32, '+')
+    emit_face(mut b, 11u32, 0u32, 12u32, 0u32,  4u32, 21u32, '+')
+    emit_face(mut b, 12u32, 0u32, 13u32, 0u32,  4u32, 22u32, '+')
+    emit_face(mut b, 13u32, 0u32, 0u32,  0u32,  4u32, 23u32, '+')
+
+    emit_plane(mut b, 20u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+    xt_begin_node(mut b, NT_CONE, .None, 21u32)
+    xt_common_geom(mut b, 21i32, '+')
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 0.01f64)
+    xt_f64(mut b, 0.5f64)
+    xt_f64(mut b, 0.8660254037844386f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+
+    xt_begin_node(mut b, NT_SPHERE, .None, 22u32)
+    xt_common_geom(mut b, 22i32, '+')
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.015f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+
+    xt_begin_node(mut b, NT_TORUS, .None, 23u32)
+    xt_common_geom(mut b, 23i32, '+')
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 0.03f64)
+    xt_f64(mut b, 0.004f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+
+    // Outer loop 30 (vertexless ellipse ring edge 40) -> next inner hole loop 31 (vertexless circle ring edge 41)
+    emit_loop(mut b, 30u32, 35u32, 10u32, 31u32)
+    emit_loop(mut b, 31u32, 36u32, 10u32, 0u32)
+    emit_fin(mut b, 35u32, 30u32, 35u32, 35u32, 0u32, 0u32, 40u32, 0u32, '+')
+    emit_fin(mut b, 36u32, 31u32, 36u32, 36u32, 0u32, 0u32, 41u32, 0u32, '-')
+    emit_edge(mut b, 40u32, 35u32, 50u32, 1.0e-7f64)
+    emit_edge(mut b, 41u32, 36u32, 51u32, 1.0e-7f64)
+
+    xt_begin_node(mut b, NT_ELLIPSE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.05f64)
+    xt_f64(mut b, 0.025f64)
+
+    emit_circle(mut b, 51u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.008f64)
+
+    let raw = xt_finish(move b)
+    let model = decode_xt_to_brep(raw.view_of())?
+
+    assert model.bodies.len() == 1u64
+    let origin_xformed = model.bodies[0].transform.transform_point(typeo_core.VEC3_ZERO)
+    assert origin_xformed.approx_eq(typeo_core.Vec3.new(50.0f64, -20.0f64, 10.0f64), 1.0e-9f64)
+
+    // Multi-loop outer + inner hole check
+    assert model.faces[0].loops.len() == 2u64
+    assert model.loops[0].outer
+    assert !model.loops[1].outer
+    assert model.loops[0].coedges[0].forward
+    assert !model.loops[1].coedges[0].forward
+
+    // Synthesized ring seam vertices on Ellipse (50,0,0) and Circle (8,0,0)
+    assert model.vertices.len() == 2u64
+    assert model.vertices[0].point.approx_eq(typeo_core.Vec3.new(50.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+    assert model.vertices[1].point.approx_eq(typeo_core.Vec3.new(8.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+
+    // Analytic surfaces converted accurately
+    let cone_ok = match model.surfaces[1] {
+        .Cone { radius, semi_angle_rad, .. } => {
+            (radius - 10.0f64).abs() < 1.0e-9f64 && (semi_angle_rad - (std.f64.PI / 6.0f64)).abs() < 1.0e-9f64
+        },
+        _ => false,
+    }
+    let sphere_ok = match model.surfaces[2] {
+        .Sphere { radius, .. } => (radius - 15.0f64).abs() < 1.0e-9f64,
+        _ => false,
+    }
+    let torus_ok = match model.surfaces[3] {
+        .Torus { major_radius, minor_radius, .. } => {
+            (major_radius - 30.0f64).abs() < 1.0e-9f64 && (minor_radius - 4.0f64).abs() < 1.0e-9f64
+        },
+        _ => false,
+    }
+    let ell_ok = match model.curves_3d[0] {
+        .Ellipse { semi_major, semi_minor, .. } => {
+            (semi_major - 50.0f64).abs() < 1.0e-9f64 && (semi_minor - 25.0f64).abs() < 1.0e-9f64
+        },
+        _ => false,
+    }
+    assert cone_ok && sphere_ok && torus_ok && ell_ok
+
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
+
+test "classic SCH_13006 stream without embedded schema, cyclic attributes, and SWEPT/SPUN warnings" {
+    // 2-part SCH_13006 header (no embedded schema prefix bytes) + user_field_size=1
+    let w = std.bytes.Writer.new()
+    push_xt_binary_header(
+        mut w,
+        "Parasolid TRANSMIT FILE created by version 13.0",
+        "SCH_13006",
+        .None,
+        1i32,
+    )
+    // Mark all types as already seen so helper emits raw SCH_13006 without 0xFF bytes!
+    let seen: Map<u16, bool> = Map.new()
+    seen.insert(NT_BODY, true)
+    seen.insert(NT_SHELL, true)
+    seen.insert(NT_FACE, true)
+    seen.insert(NT_SWEPT_SURF, true)
+    seen.insert(NT_SPUN_SURF, true)
+    seen.insert(NT_ATTRIBUTE, true)
+    let b = XtBuilder { w, seen }
+
+    // BODY (1) with self-cyclic attribute 30 (plus 4B user_field_size)
+    emit_body(mut b, 1u32, 30u32, 0u32, 2u8, 2u32, 0u32)
+    b.w.push_u32_be(0xDEAD_BEEFu32) // user field on BODY
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    b.w.push_u32_be(0u32)           // user field on SHELL
+    emit_face(mut b, 10u32, 0u32, 11u32, 0u32, 2u32, 20u32, '+')
+    b.w.push_u32_be(0u32)           // user field on FACE 10
+    emit_face(mut b, 11u32, 0u32, 0u32,  0u32, 2u32, 21u32, '+')
+    b.w.push_u32_be(0u32)           // user field on FACE 11
+
+    // SWEPT_SURF (20) & SPUN_SURF (21) — non-topology, so NO user_field_size words
+    xt_begin_node(mut b, NT_SWEPT_SURF, .None, 20u32)
+    xt_common_geom(mut b, 20i32, '+')
+    xt_ptr(mut b, 0u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 1.0f64)
+
+    xt_begin_node(mut b, NT_SPUN_SURF, .None, 21u32)
+    xt_common_geom(mut b, 21i32, '+')
+    xt_ptr(mut b, 0u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 6.283185307179586f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 1.0f64)
+
+    // Self-cyclic ATTRIBUTE (30 -> next=30) must terminate safely
+    emit_attribute(mut b, 30u32, 0u32, 1u32, 30u32, 0u32)
+
+    let raw = xt_finish(move b)
+    let model = decode_xt_to_brep(raw.view_of())?
+    assert model.faces.len() == 2u64
+    assert model.bodies[0].color is .None
+    assert model.diagnostics.warning_count() == 2u64
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
+
+test "shared TRIMMED_CURVE preserves combined sense across multiple edges and negative NURBS counts clamp safely" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 3u32, 0u32)
+    emit_face(mut b, 3u32, 0u32, 4u32, 5u32, 2u32, 10u32, '+')
+    emit_face(mut b, 4u32, 0u32, 0u32, 0u32, 2u32, 50u32, '+')
+
+    emit_plane(mut b, 10u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+    // Basis LINE 20 has sense '-', TRIMMED_CURVE 21 has sense '+' => combined sense is '-' (`same_sense == false`).
+    emit_line(mut b, 20u32, '-', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    xt_begin_node(mut b, NT_TRIMMED_CURVE, .None, 21u32)
+    xt_common_geom(mut b, 21i32, '+')
+    xt_ptr(mut b, 20u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.01f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 0.01f64)
+
+    // Two distinct edges (30 and 31) sharing TRIMMED_CURVE 21, plus edge 32 with malformed negative NURBS counts
+    emit_point(mut b, 11u32, 0.0f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 12u32, 0.01f64, 0.0f64, 0.0f64)
+    emit_vertex(mut b, 13u32, 11u32, 1.0e-7f64)
+    emit_vertex(mut b, 14u32, 12u32, 1.0e-7f64)
+
+    emit_loop(mut b, 5u32, 40u32, 3u32, 0u32)
+    emit_fin(mut b, 40u32, 5u32, 41u32, 42u32, 14u32, 0u32, 30u32, 0u32, '+')
+    emit_fin(mut b, 41u32, 5u32, 42u32, 40u32, 13u32, 0u32, 31u32, 0u32, '+')
+    emit_fin(mut b, 42u32, 5u32, 40u32, 41u32, 14u32, 0u32, 32u32, 0u32, '+')
+    emit_edge(mut b, 30u32, 40u32, 21u32, 1.0e-7f64)
+    emit_edge(mut b, 31u32, 41u32, 21u32, 1.0e-7f64)
+    emit_edge(mut b, 32u32, 42u32, 60u32, 1.0e-7f64)
+
+    // Malformed B_SURFACE (50 -> 51) with negative u_degree, v_degree, n_u_vertices, n_v_vertices, vertex_dim
+    xt_begin_node(mut b, NT_B_SURFACE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_ptr(mut b, 51u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_SURF, .None, 51u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u16_be(0xFFFFu16) // u_degree = -1
+    b.w.push_u16_be(0xFFFEu16) // v_degree = -2
+    b.w.push_u32_be(0xFFFF_FFFFu32) // n_u_vertices = -1
+    b.w.push_u32_be(0xFFFF_FFFFu32) // n_v_vertices = -1
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u32_be(0u32); b.w.push_u32_be(0u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u16_be(0xFFFFu16) // vertex_dim = -1
+    xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32)
+
+    // Malformed B_CURVE (60 -> 61) with negative degree, n_vertices, vertex_dim
+    xt_begin_node(mut b, NT_B_CURVE, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '+')
+    xt_ptr(mut b, 61u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 61u32)
+    b.w.push_u16_be(0xFFFFu16) // degree = -1
+    b.w.push_u32_be(0xFFFF_FFFFu32) // n_vertices = -1
+    b.w.push_u16_be(0xFFFFu16) // vertex_dim = -1
+    b.w.push_u32_be(0u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+    xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32)
+
+    let raw = xt_finish(move b)
+    let model = decode_xt_to_brep(raw.view_of())?
+
+    // Both edges sharing TRIMMED_CURVE('+') over LINE('-') must have same_sense == false and same Curve3DId!
+    assert model.edges.len() == 3u64
+    assert !model.edges[0].same_sense
+    assert !model.edges[1].same_sense
+    assert model.edges[0].curve == model.edges[1].curve
+
+    // Negative NURBS surface/curve fields must clamp cleanly instead of wrapping to 4294967295
+    let surf_clamped = match model.surfaces[1] {
+        .BSplineSurface { u_degree, v_degree, u_count, v_count, .. } => {
+            u_degree == 1u32 && v_degree == 1u32 && u_count == 0u32 && v_count == 0u32
+        },
+        _ => false,
+    }
+    let curve_clamped = match model.curves_3d[1] {
+        .BSplineCurve { degree, control_points, .. } => degree == 1u32 && control_points.is_empty(),
+        _ => false,
+    }
+    assert surf_clamped && curve_clamped
+
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
