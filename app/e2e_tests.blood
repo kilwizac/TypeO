@@ -146,7 +146,10 @@ priv fn e2e_xt_geom_hdr(mut b: E2eXtBuilder, node_id: u32, sense: u8) {
 
 /// Builds a BIG-ENDIAN Parasolid `PS\0\0` closed solid box (`0.10 x 0.05 x 0.025 m` = `100 x 50 x 25 mm`)
 /// with an `SDL/TYSA_COLOUR` attribute `(0.2, 0.5, 0.8)` attached to the body.
-priv fn e2e_build_xt_box_100x50x25() -> Vec<u8> {
+priv fn e2e_build_xt_box_100x50x25() -> Vec<u8> { e2e_build_xt_box_at(0.0f64) }
+
+/// The same box moved along X by `dx` meters.
+priv fn e2e_build_xt_box_at(dx: f64) -> Vec<u8> {
     let b = e2e_xt_new()
     let lx: f64 = 0.10f64
     let ly: f64 = 0.05f64
@@ -217,6 +220,7 @@ priv fn e2e_build_xt_box_100x50x25() -> Vec<u8> {
         typeo_core.Vec3.new(lx,     ly,     lz),
         typeo_core.Vec3.new(0.0f64, ly,     lz),
     ]
+    for c in mut corners { c.x += dx }
     for i in 0..8u32 {
         let p = corners[i.to_u64()]
         e2e_xt_begin(mut b, typeo_parasolid.NT_POINT, .None, 10u32 + i)
@@ -419,15 +423,47 @@ priv fn build_synthetic_sw2024_sldprt() -> Vec<u8> {
 
     // Config-0-Partition holding GUID + zlib + BIG-ENDIAN Parasolid PS\0\0 100x50x25mm solid box
     let xt = e2e_build_xt_box_100x50x25()
-    let z_xt = std.compress.deflate.deflate_zlib(xt.view_of())
+    let blob = e2e_wrap_xt_blob(xt.view_of())
+    e2e_push_modern_chunk(mut w, shift, "Contents/Config-0-Partition", blob.view_of())
+
+    w.into_vec()
+}
+
+priv fn e2e_wrap_xt_blob(xt: [u8]) -> Vec<u8> {
+    let z_xt = std.compress.deflate.deflate_zlib(xt)
     let part_w = std.bytes.Writer.new()
     part_w.push_u32_le((16u64 + 8u64 + z_xt.len()).to_u32())
     part_w.push_bytes(typeo_sw.PARASOLID_BLOB_GUID)
     part_w.push_u32_le(xt.len().to_u32())
     part_w.push_u32_le(z_xt.len().to_u32())
     part_w.push_bytes(z_xt.view_of())
-    e2e_push_modern_chunk(mut w, shift, "Contents/Config-0-Partition", part_w.into_vec().view_of())
+    part_w.into_vec()
+}
 
+/// Builds a `.SLDPRT` that holds only the given Parasolid streams and, for the named configurations,
+/// a `CMgrHdr2` list whose last entry is active.
+priv fn e2e_build_part(names: [str], streams: [(str, Vec<u8>)]) -> Vec<u8> {
+    let shift: u8 = 3u8
+    let w = std.bytes.Writer.new()
+    w.push_bytes([0x53u8, 0x57u8, 0x24u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, shift])
+    w.push_bytes([0u8; 8])
+    let list = std.bytes.Writer.new()
+    list.push_bytes(b"dmConfigMgrHeader_c")
+    list.push_u16_le(names.len().to_u16())
+    list.push_bytes(b"dmConfigHeader_c")
+    for i in 0..names.len() {
+        if i > 0u64 { list.push_u16_le(0x8003u16) }
+        list.push_u32_le(if i + 1u64 == names.len() { 1u32 } else { 0u32 })
+        let units = std.utf16.utf8_to_utf16(names[i])
+        list.push_bytes([0xFFu8, 0xFEu8, 0xFFu8, units.len().to_u8()])
+        for u in units { list.push_u16_le(u) }
+        list.push_u32_le(i.to_u32())
+    }
+    e2e_push_modern_chunk(mut w, shift, "Contents/CMgrHdr2", list.into_vec().view_of())
+    for (path, xt) in streams {
+        let blob = e2e_wrap_xt_blob(xt.view_of())
+        e2e_push_modern_chunk(mut w, shift, path, blob.view_of())
+    }
     w.into_vec()
 }
 
@@ -929,5 +965,57 @@ test "CLI handlers execute end-to-end on MemFs for inspect, streams, thumb, bom,
 
         assert run_convert(in_path, ExportTarget.Json, std.path.OsPath.from_str("out/box.json"), false, .None, .None) == 0u8
         assert std.sys.Fs.read_text("out/box.json")?.contains("Precision Block")
+    }
+}
+
+test "convert exports the active configuration only" {
+    let part = e2e_build_part(["Short", "Long"], [
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+        ("Contents/Config-1-Partition", e2e_build_xt_box_at(1.0f64)),
+    ])
+    let loaded = load_sw_from_bytes(part.view_of(), "part.SLDPRT")?
+    assert loaded.doc.meta.active_configuration == .Some("Long")
+    assert loaded.doc.parasolid_blobs.len() == 2u64
+    let diag = typeo_core.DiagnosticLog.new()
+    let model = decode_active_configuration(loaded.doc, mut diag)?
+    assert model.bodies.len() == 1u64
+    for v in model.vertices { assert v.point.x >= 1000.0f64 }
+
+    // Without geometry for the active configuration, one other configuration is used and named.
+    let uncached = e2e_build_part(["Short", "Mid", "Long"], [
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+        ("Contents/Config-1-Partition", e2e_build_xt_box_at(1.0f64)),
+    ])
+    let other = load_sw_from_bytes(uncached.view_of(), "part.SLDPRT")?
+    let warned = typeo_core.DiagnosticLog.new()
+    assert decode_active_configuration(other.doc, mut warned)?.bodies.len() == 1u64
+    assert warned.warning_count() == 1u64
+    assert warned.entries[0].message.contains("'Long'") && warned.entries[0].message.contains("'Short'")
+}
+
+test "imported bodies are kept beside native ones unless they are an earlier state of the same body" {
+    for (imported_dx, bodies) in [(0.0f64, 1u64), (1.0f64, 2u64)] {
+        let part = e2e_build_part(["Default"], [
+            ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+            ("Contents/Config-0-FeatureBodies/LocalBodies", e2e_build_xt_box_at(imported_dx)),
+        ])
+        let loaded = load_sw_from_bytes(part.view_of(), "part.SLDPRT")?
+        let diag = typeo_core.DiagnosticLog.new()
+        assert decode_active_configuration(loaded.doc, mut diag)?.bodies.len() == bodies
+    }
+}
+
+test "convert writes nothing when part of the geometry cannot be decoded" {
+    let cut = e2e_build_xt_box_at(1.0f64)
+    cut.truncate(cut.len() / 2u64)
+    let part = e2e_build_part(["Default"], [
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+        ("Contents/Config-0-FeatureBodies/LocalBodies", move cut),
+    ])
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("part.SLDPRT", part)?
+        let out = std.path.OsPath.from_str("part.step")
+        assert run_convert(std.path.OsPath.from_str("part.SLDPRT"), ExportTarget.Step, out, false, .None, .None) == 1u8
+        assert !std.sys.Fs.exists("part.step")?
     }
 }

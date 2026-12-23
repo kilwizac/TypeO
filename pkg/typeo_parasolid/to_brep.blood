@@ -89,23 +89,30 @@ pub fn resolve_offset_surface_mm(doc: XtDocument, offset_node_idx: u32) -> Optio
     .Some(signed_m * M_TO_MM)
 }
 
-/// Reads a `127 KNOT_MULT` node into `Vec<u32>`.
-priv fn read_knot_mults(doc: XtDocument, idx: u32) -> Vec<u32> {
+priv fn used_knots(n_knots: Option<i32>, stored: u64) -> u64 {
+    let n = non_neg_u64(n_knots, 0u64)
+    if n > 0u64 { std.num.min<u64>(n, stored) } else { stored }
+}
+
+/// Reads a `127 KNOT_MULT` node into `Vec<u32>`. The array can be longer than the `n_knots` in use.
+priv fn read_knot_mults(doc: XtDocument, idx: u32, n_knots: Option<i32>) -> Vec<u32> {
     let .Some(node) = doc.node_view(idx) else { return [] }
     let .Some(raw) = node.ints("mult") else { return [] }
-    let out: Vec<u32> = Vec.with_capacity(raw.len())
-    for v in raw {
-        out.push(if v > 0i32 { v.to_u32() } else { 1u32 })
+    let used = used_knots(n_knots, raw.len())
+    let out: Vec<u32> = Vec.with_capacity(used)
+    for i in 0..used {
+        out.push(if raw[i] > 0i32 { raw[i].to_u32() } else { 1u32 })
     }
     out
 }
 
-/// Reads a `128 KNOT_SET` node into `Vec<f64>`.
-priv fn read_knot_values(doc: XtDocument, idx: u32) -> Vec<f64> {
+/// Reads a `128 KNOT_SET` node into `Vec<f64>`. The array can be longer than the `n_knots` in use.
+priv fn read_knot_values(doc: XtDocument, idx: u32, n_knots: Option<i32>) -> Vec<f64> {
     let .Some(node) = doc.node_view(idx) else { return [] }
     let .Some(raw) = node.doubles("knots") else { return [] }
-    let out: Vec<f64> = Vec.with_capacity(raw.len())
-    for v in raw { out.push(v) }
+    let used = used_knots(n_knots, raw.len())
+    let out: Vec<f64> = Vec.with_capacity(used)
+    for i in 0..used { out.push(raw[i]) }
     out
 }
 
@@ -250,10 +257,12 @@ priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) ->
         let frame = build_frame_mm(p0, axis, xref)
         let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
         let (su, cu) = u.sin_cos()
+        if cos_a == 0.0f64 { return .None }
+        // `v` is the distance along the axis, not along the slant.
         let v_mm = v * M_TO_MM
-        let r_at_v = rad + v_mm * sin_a
+        let r_at_v = rad + v_mm * sin_a / cos_a
         let radial = frame.ref_direction.scale(cu * r_at_v).add(y_axis.scale(su * r_at_v))
-        return .Some(frame.origin.add(radial).add(frame.axis.scale(v_mm * cos_a)))
+        return .Some(frame.origin.add(radial).add(frame.axis.scale(v_mm)))
     }
     if node.node_type == NT_SPHERE {
         let c = node.vec3("centre") ?? typeo_core.VEC3_ZERO
@@ -356,7 +365,26 @@ priv fn convert_surface(
         )
         let major_radius = (node.double("major_radius") ?? 0.0f64) * M_TO_MM
         let minor_radius = (node.double("minor_radius") ?? 0.0f64) * M_TO_MM
-        typeo_core.Surface.Torus { frame, major_radius, minor_radius }
+        if major_radius < 0.0f64 && -major_radius < minor_radius {
+            // A negative major radius means the lemon-shaped inner part of a self-crossing torus. STEP has
+            // no plain torus for that, so it becomes a revolved arc that starts and ends on the axis.
+            let cos_half = -major_radius / minor_radius
+            let half_height = minor_radius * (1.0f64 - cos_half * cos_half).sqrt()
+            let up = frame.axis.scale(half_height)
+            let bulge = frame.ref_direction.scale(major_radius + minor_radius / cos_half)
+            let profile = ctx.model.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+                degree: 2u32,
+                control_points: [frame.origin.sub(up), frame.origin.add(bulge), frame.origin.add(up)],
+                weights: [1.0f64, cos_half, 1.0f64],
+                knots: [0.0f64, 1.0f64],
+                mults: [3u32, 3u32],
+                closed: false,
+                rational: true,
+            })
+            typeo_core.Surface.Revolution { profile, origin: frame.origin, axis: frame.axis }
+        } else {
+            typeo_core.Surface.Torus { frame, major_radius, minor_radius }
+        }
     } else if node.node_type == NT_B_SURFACE {
         let nurbs_idx = node.ptr("nurbs")
         if doc.node_view(nurbs_idx) is .Some(ns) {
@@ -378,10 +406,10 @@ priv fn convert_surface(
                 surf_idx,
                 mut ctx.model.diagnostics,
             )
-            let u_mults = read_knot_mults(doc, ns.ptr("u_knot_mult"))
-            let v_mults = read_knot_mults(doc, ns.ptr("v_knot_mult"))
-            let u_knots = read_knot_values(doc, ns.ptr("u_knots"))
-            let v_knots = read_knot_values(doc, ns.ptr("v_knots"))
+            let u_mults = read_knot_mults(doc, ns.ptr("u_knot_mult"), ns.int("n_u_knots"))
+            let v_mults = read_knot_mults(doc, ns.ptr("v_knot_mult"), ns.int("n_v_knots"))
+            let u_knots = read_knot_values(doc, ns.ptr("u_knots"), ns.int("n_u_knots"))
+            let v_knots = read_knot_values(doc, ns.ptr("v_knots"), ns.int("n_v_knots"))
             typeo_core.Surface.BSplineSurface {
                 u_degree: u_deg,
                 v_degree: v_deg,
@@ -406,13 +434,16 @@ priv fn convert_surface(
         }
     } else if node.node_type == NT_OFFSET_SURF {
         let basis_idx = node.ptr("surface")
-        let fallback: Option<typeo_core.SurfaceId> = if basis_idx != 0u32 && basis_idx != surf_idx {
+        let eff_opt = resolve_offset_surface_mm(doc, surf_idx)
+        let eff_mm = eff_opt ?? 0.0f64
+        // The basis stands in for the offset surface only when the two coincide.
+        let coincident = eff_opt is .Some(_) && eff_mm == 0.0f64
+        let fallback: Option<typeo_core.SurfaceId> = if coincident && basis_idx != 0u32 && basis_idx != surf_idx {
             let (bid, _) = convert_surface(doc, basis_idx, depth + 1u64, mut ctx)?
             .Some(bid)
         } else {
             .None
         }
-        let eff_mm = resolve_offset_surface_mm(doc, surf_idx) ?? 0.0f64
         let dist_text: str = ""
         std.text.push_f64_shortest(mut dist_text, eff_mm)
         ctx.model.diagnostics.push(
@@ -425,13 +456,23 @@ priv fn convert_surface(
             kind: "OFFSET_SURF(offset_mm=${dist_text})",
             fallback,
         }
+    } else if node.node_type == NT_SWEPT_SURF && doc.contains_node(node.ptr("section")) {
+        let (section, csense) = convert_curve_3d(doc, node.ptr("section"), depth + 1u64, mut ctx)?
+        let sweep = node.vec3("sweep") ?? typeo_core.VEC3_Z
+        // A reversed section turns the natural normal over, and so does a reversed direction.
+        typeo_core.Surface.LinearExtrusion { section, direction: if csense == '-' { sweep.neg() } else { sweep } }
+    } else if node.node_type == NT_SPUN_SURF && doc.contains_node(node.ptr("profile")) {
+        let (profile, csense) = convert_curve_3d(doc, node.ptr("profile"), depth + 1u64, mut ctx)?
+        let axis = node.vec3("axis") ?? typeo_core.VEC3_Z
+        // Parasolid's normal is `profile' x (axis x r)`, the opposite of `Surface.Revolution`.
+        typeo_core.Surface.Revolution {
+            profile,
+            origin: (node.vec3("base") ?? typeo_core.VEC3_ZERO).scale(M_TO_MM),
+            axis: if csense == '-' { axis } else { axis.neg() },
+        }
     } else {
         let proc_kind: str = if node.node_type == NT_BLENDED_EDGE {
             "ROLLING_BALL_BLEND"
-        } else if node.node_type == NT_SWEPT_SURF {
-            "SWEPT_SURF"
-        } else if node.node_type == NT_SPUN_SURF {
-            "SPUN_SURF"
         } else if node.node_type == NT_PE_SURF {
             "PE_SURF"
         } else {
@@ -473,8 +514,8 @@ priv fn convert_sp_curve_2d(
     let closed = nc.bool_val("closed") || nc.bool_val("periodic")
     let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 3u64 } else { 2u64 })
     let (pts, weights) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), n_vtx, vdim, rational)
-    let mults = read_knot_mults(doc, nc.ptr("knot_mult"))
-    let knots = read_knot_values(doc, nc.ptr("knots"))
+    let mults = read_knot_mults(doc, nc.ptr("knot_mult"), nc.int("n_knots"))
+    let knots = read_knot_values(doc, nc.ptr("knots"), nc.int("n_knots"))
     let id = ctx.model.add_curve_2d(typeo_core.Curve2D.BSplineCurve2D {
         degree: deg,
         control_points: pts,
@@ -488,36 +529,23 @@ priv fn convert_sp_curve_2d(
     .Some(id)
 }
 
-/// Lifts a tolerant-edge `137 SP_CURVE` onto its host surface to produce a 3D `Curve3D.Polyline`.
-priv fn lift_sp_curve_to_3d(
-    doc: XtDocument,
-    sp_idx: u32,
-    start_pt_mm: typeo_core.Vec3,
-    end_pt_mm: typeo_core.Vec3,
+/// Adds a sampled `137 SP_CURVE` as a `Curve3D.Polyline`, or an unresolved `ProceduralApprox` when it could
+/// not be evaluated, so that an exporter never replaces the curve with a straight line.
+priv fn add_sampled_curve(
+    sampled: Option<Vec<typeo_core.Vec3>>,
+    curve_idx: u32,
     mut ctx: BrepCtx,
 ) -> typeo_core.Curve3DId {
-    let pts3d: Vec<typeo_core.Vec3> = []
-    if doc.node_view(sp_idx) is .Some(sp) {
-        let surf_idx = sp.ptr("surface")
-        let bc_idx = sp.ptr("b_curve")
-        if doc.node_view(bc_idx) is .Some(bc) {
-            if doc.node_view(bc.ptr("nurbs")) is .Some(nc) {
-                let n_vtx = non_neg_u64(nc.int("n_vertices"), 0u64)
-                let rational = nc.bool_val("rational")
-                let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 3u64 } else { 2u64 })
-                let (uvs, _) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), n_vtx, vdim, rational)
-                for uv in uvs {
-                    if eval_xt_surface_uv_mm(doc, surf_idx, uv.x, uv.y) is .Some(p3) {
-                        pts3d.push(p3)
-                    }
-                }
-            }
-        }
+    if sampled is .Some(points) {
+        return ctx.model.add_curve_3d(typeo_core.Curve3D.Polyline { points: points.clone() })
     }
-    if pts3d.len() < 2u64 {
-        pts3d = [start_pt_mm, end_pt_mm]
-    }
-    ctx.model.add_curve_3d(typeo_core.Curve3D.Polyline { points: pts3d })
+    ctx.model.diagnostics.push(
+        typeo_core.Diagnostic.warn(
+            "PARASOLID_PROCEDURAL_ENTITY",
+            "Parasolid curve SP_CURVE could not be evaluated on its host surface",
+        ).with_entity(curve_idx.to_u64()),
+    )
+    ctx.model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "SP_CURVE", fallback: .None })
 }
 
 /// Converts a 3D Parasolid curve node into `BRepModel.curves_3d`.
@@ -595,8 +623,8 @@ priv fn convert_curve_3d(
                 curve_idx,
                 mut ctx.model.diagnostics,
             )
-            let mults = read_knot_mults(doc, nc.ptr("knot_mult"))
-            let knots = read_knot_values(doc, nc.ptr("knots"))
+            let mults = read_knot_mults(doc, nc.ptr("knot_mult"), nc.int("n_knots"))
+            let knots = read_knot_values(doc, nc.ptr("knots"), nc.int("n_knots"))
             typeo_core.Curve3D.BSplineCurve {
                 degree,
                 control_points: cps,
@@ -642,7 +670,7 @@ priv fn convert_curve_3d(
         )
         typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback }
     } else if node.node_type == NT_SP_CURVE {
-        let cid = lift_sp_curve_to_3d(doc, curve_idx, typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO, mut ctx)
+        let cid = add_sampled_curve(sample_fin_curve_mm(doc, curve_idx), curve_idx, mut ctx)
         ctx.curve3d_map.insert(curve_idx, (cid, csense))
         return (cid, csense)
     } else {
@@ -699,25 +727,47 @@ priv fn convert_vertex(
     (id, pt_mm, tol_mm)
 }
 
-/// Finds the first `SP_CURVE` (`137`) attached to any fin on `edge_idx` (for tolerant edges).
-priv fn find_tolerant_edge_sp_curve(doc: XtDocument, start_fin_idx: u32) -> u32 {
+/// True for an `SP_CURVE` or a `TRIMMED_CURVE` over one.
+priv fn is_surface_curve(doc: XtDocument, curve_idx: u32) -> bool {
+    let .Some(node) = doc.node_view(curve_idx) else { return false }
+    if node.node_type == NT_SP_CURVE { return true }
+    if node.node_type != NT_TRIMMED_CURVE { return false }
+    if doc.node_view(node.ptr("basis_curve")) is .Some(basis) { basis.node_type == NT_SP_CURVE } else { false }
+}
+
+/// Builds the 3D curve of a tolerant edge (`EDGE.curve == 0`) from the first of its fins whose curve can be
+/// evaluated. A fin curve runs in the direction of its fin; the returned flag is true when that is also
+/// the direction of the edge. `.None` when no fin has a curve.
+priv fn convert_fin_curve(
+    doc: XtDocument,
+    start_fin_idx: u32,
+    mut ctx: BrepCtx,
+) -> Option<(typeo_core.Curve3DId, bool)> fails { typeo_core.ParseError } {
     let visited = make_visited_set()
     let cur: u32 = start_fin_idx
     let steps: u64 = 0u64
+    let unresolved: u32 = 0u32
     while cur != 0u32 && steps < MAX_CHAIN_STEPS {
         if visited.contains(cur) { break }
         visited.insert(cur, ())
         steps += 1u64
         let .Some(fnode) = doc.node_view(cur) else { break }
-        let fc = fnode.ptr("curve")
-        if fc != 0u32 {
-            if doc.node_view(fc) is .Some(cnode) {
-                if cnode.node_type == NT_SP_CURVE { return fc }
+        let along_edge = sense_byte(fnode) != '-'
+        let curve_idx = fnode.ptr("curve")
+        if curve_idx != 0u32 {
+            if !is_surface_curve(doc, curve_idx) {
+                let (cid, csense) = convert_curve_3d(doc, curve_idx, 0u64, mut ctx)?
+                return .Some((cid, (csense != '-') == along_edge))
             }
+            if sample_fin_curve_mm(doc, curve_idx) is .Some(points) {
+                return .Some((add_sampled_curve(.Some(points.clone()), curve_idx, mut ctx), along_edge))
+            }
+            if unresolved == 0u32 { unresolved = curve_idx }
         }
         cur = fnode.ptr("other")
     }
-    0u32
+    if unresolved == 0u32 { return .None }
+    .Some((add_sampled_curve(.None, unresolved, mut ctx), true))
 }
 
 /// Picks a seam point (in mm) on a periodic 3D curve for vertexless Parasolid ring edges.
@@ -734,6 +784,9 @@ priv fn curve_seam_point_mm(model: typeo_core.BRepModel, cid: typeo_core.Curve3D
             if !points.is_empty() { points[0] } else { typeo_core.VEC3_ZERO }
         },
         .Line { origin, .. } => origin,
+        .ProceduralApprox { fallback: .Some(basis), .. } => {
+            if basis.to_u64() < i { curve_seam_point_mm(model, basis) } else { typeo_core.VEC3_ZERO }
+        },
         .ProceduralApprox { .. } => typeo_core.VEC3_ZERO,
     }
 }
@@ -793,6 +846,8 @@ priv fn convert_edge(
     let (curve_opt, edge_same_sense): (Option<typeo_core.Curve3DId>, bool) = if curve_idx != 0u32 {
         let (cid, csense) = convert_curve_3d(doc, curve_idx, 0u64, mut ctx)?
         (.Some(cid), csense != '-')
+    } else if convert_fin_curve(doc, rep_fin_idx, mut ctx)? is .Some((cid, along)) {
+        (.Some(cid), along)
     } else {
         (.None, true)
     }
@@ -819,20 +874,8 @@ priv fn convert_edge(
 
     let edge_tol_mm = std.f64.max(std.f64.max(base_tol_mm, sv_tol), ev_tol)
 
-    // Tolerant edge fallback: if `edge.curve == 0`, lift SP_CURVE from an incident fin.
-    let final_curve_opt: Option<typeo_core.Curve3DId> = if curve_opt is .Some(_) {
-        curve_opt
-    } else {
-        let sp_idx = find_tolerant_edge_sp_curve(doc, rep_fin_idx)
-        if sp_idx != 0u32 {
-            .Some(lift_sp_curve_to_3d(doc, sp_idx, sv_pt, ev_pt, mut ctx))
-        } else {
-            .None
-        }
-    }
-
     let id = ctx.model.add_edge(typeo_core.Edge {
-        curve: final_curve_opt,
+        curve: curve_opt,
         start_vertex: sv_id,
         end_vertex: ev_id,
         tolerance: edge_tol_mm,

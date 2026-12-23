@@ -87,10 +87,14 @@ pub fn parse_document(
     // 4. Extract preview thumbnail (with wrapper-byte PNG scan)
     let active_idx: u32 = if tree_opt is .Some(tree) {
         tree.active_config_id
-    } else if !configs.is_empty() {
-        configs[0].index
     } else {
-        0u32
+        for cfg in configs {
+            if meta.active_configuration is .Some(name) {
+                if cfg.name == name { break cfg.index }
+            }
+        } else {
+            if configs.is_empty() { 0u32 } else { configs[0].index }
+        }
     }
     let thumbnail = extract_thumbnail(archive, active_idx, mut diag)
     if thumbnail is .Some(thumb) {

@@ -451,6 +451,25 @@ priv fn emit_surface(
                 w.emit("(BOUNDED_SURFACE()B_SPLINE_SURFACE(${u_degree},${v_degree},$grid_str,.UNSPECIFIED.,$uc_str,$vc_str,.F.)B_SPLINE_SURFACE_WITH_KNOTS($um_str,$vm_str,$uk_str,$vk_str,.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE($wg_str)REPRESENTATION_ITEM('')SURFACE())")
             }
         },
+        .LinearExtrusion { section, direction } => {
+            let c_id = emit_curve_3d(mut w, model, m, is_id, scale, .Some(section), typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO)?
+            let .Some(dir) = transform_dir_unit(m, is_id, direction) else {
+                fail typeo_core.ExportError.InvalidTopology { detail: "extrusion direction must not be zero" }
+            }
+            let d_id = emit_direction(mut w, "", dir)?
+            let v_id = w.emit("VECTOR('',#$d_id,1.0)")
+            w.emit("SURFACE_OF_LINEAR_EXTRUSION('',#$c_id,#$v_id)")
+        },
+        .Revolution { profile, origin, axis } => {
+            let c_id = emit_curve_3d(mut w, model, m, is_id, scale, .Some(profile), typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO)?
+            let .Some(dir) = transform_dir_unit(m, is_id, axis) else {
+                fail typeo_core.ExportError.InvalidTopology { detail: "revolution axis must not be zero" }
+            }
+            let p_id = emit_cartesian_point(mut w, "", transform_point_mm(m, is_id, scale, origin))?
+            let d_id = emit_direction(mut w, "", dir)?
+            let ax_id = w.emit("AXIS1_PLACEMENT('',#$p_id,#$d_id)")
+            w.emit("SURFACE_OF_REVOLUTION('',#$c_id,#$ax_id)")
+        },
         .ProceduralApprox { kind, .. } => {
             fail typeo_core.ExportError.UnsupportedGeometry {
                 detail: "unresolved procedural surface '${kind}'",

@@ -255,11 +255,20 @@ pub fn XtDocument.nodes_of_type(doc: XtDocument, ntype: u16) -> Vec<u32> {
     out
 }
 
-/// Validates that every non-zero pointer field across all nodes resolves to an existing node.
+/// True for list links to siblings in the original modelling session. A part transmit (such as
+/// `LocalBodies`) holds one body out of that session, so these can name nodes that were not written.
+priv fn is_session_link(ntype: u16, field: str) -> bool {
+    (ntype == NT_BODY && (field == "next" || field == "previous"))
+        || (ntype == NT_ATTRIB_DEF && field == "next")
+}
+
+/// Validates that every non-zero pointer field across all nodes resolves to an existing node,
+/// apart from sibling links out of a part transmit.
 /// Fails `ParseError.EntityNotFound` on the first out-of-range/dangling pointer index.
 pub fn XtDocument.validate_pointers(doc: XtDocument) fails { typeo_core.ParseError } {
     for n in doc.nodes {
         for f in n.fields {
+            if is_session_link(n.node_type, f.name) { continue }
             match f.value {
                 .Ptrs { values } => {
                     for p in values {

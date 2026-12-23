@@ -50,14 +50,16 @@ priv fn parse_sw_bool(val: str) -> bool {
 
 /// Parses a SOLIDWORKS 16-double `swTransform` attribute string into a row-major `Mat4` (meters).
 ///
-/// Standard SOLIDWORKS `IMathTransform.ArrayData` layout:
+/// `COMPINSTANCETREE` stores a homogeneous 4x4 matrix for row vectors (`p' = p * M`):
+/// - `arr[0..3]`, `arr[4..7]`, `arr[8..11]`: images of the local X, Y and Z axes
+/// - `arr[12..15]`: translation `(tx, ty, tz)` in meters
+/// - `arr[15]`: homogeneous weight, `1`
+///
+/// The `IMathTransform.ArrayData` layout is also accepted, recognised by `arr[15] == 0`:
 /// - `arr[0..9]`: 3x3 rotation/basis (`[r00, r10, r20, r01, r11, r21, r02, r12, r22]`)
 /// - `arr[9..12]`: translation `(tx, ty, tz)` in meters
 /// - `arr[12]`: uniform scale (treated as `1.0` if `0.0`)
-/// - `arr[13..15]`: unused (`0, 0, 0`)
-///
-/// If an input instead uses standard homogeneous 4x4 row-major layout (`arr[15] != 0.0 && arr[12] == 0.0`),
-/// it is decoded via `Mat4.from_array`.
+/// - `arr[13..16]`: unused (`0, 0, 0`)
 pub fn parse_sw_transform(text: str) -> Option<typeo_core.Mat4> {
     let nums = parse_f64_list(text)
     if nums.len() < 16u64 { return .None }
@@ -67,8 +69,15 @@ pub fn parse_sw_transform(text: str) -> Option<typeo_core.Mat4> {
         nums[8], nums[9], nums[10], nums[11],
         nums[12], nums[13], nums[14], nums[15],
     ]
-    if arr[15] != 0.0f64 && arr[12] == 0.0f64 && arr[13] == 0.0f64 && arr[14] == 0.0f64 {
-        .Some(typeo_core.Mat4.from_array(arr))
+    if arr[15] != 0.0f64 {
+        if arr[3] != 0.0f64 || arr[7] != 0.0f64 || arr[11] != 0.0f64 { return .None }
+        let w = arr[15]
+        .Some(typeo_core.Mat4.from_array([
+            arr[0] / w, arr[4] / w, arr[8] / w, arr[12] / w,
+            arr[1] / w, arr[5] / w, arr[9] / w, arr[13] / w,
+            arr[2] / w, arr[6] / w, arr[10] / w, arr[14] / w,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ]))
     } else {
         .Some(typeo_core.Mat4.from_sw_transform(arr))
     }
@@ -215,8 +224,8 @@ priv fn collect_model_references(
 }
 
 /// Parses `swXmlContents/COMPINSTANCETREE` into a structured [[AssemblyTree]].
-/// Selects the top-level `<swModel>` matching `config_index` (or `swMostRecentConfiguration="YES"`
-/// when `.None`) and `swFileRef == top_file_id` per §3.4.
+/// Selects the top-level `<swModel>` matching `config_index` and `swFileRef == top_file_id`, or, when
+/// `config_index` is `.None`, the one the `swMostRecentConfiguration="YES"` configuration names (§3.4).
 pub fn parse_comp_instance_tree(
     bytes: [u8],
     config_index: Option<u32>,
@@ -298,7 +307,23 @@ pub fn parse_comp_instance_tree(
 
     // 3. Pick active top-level model matching top_file_id + requested/recent configuration + refs
     let chosen: Option<u64> = .None
+    if config_index is .None {
+        for cid in doc.find_all_local_ci("swconfiguration") {
+            let .Some(cnode) = doc.node_view(cid) else { continue }
+            let recent = if cnode.attr_local_ci("swmostrecentconfiguration") is .Some(v) {
+                parse_sw_bool(v.to_owned())
+            } else {
+                false
+            }
+            if !recent { continue }
+            if cnode.attr_local_ci("swmodelref") is .Some(v) {
+                chosen = model_index.get_cloned_str(v.to_owned())
+            }
+            break
+        }
+    }
     for i in 0..models.len() {
+        if chosen is .Some(_) { break }
         let m = models.get_view(i)
         if m is .Some(rec) {
             if !rec.has_refs { continue }

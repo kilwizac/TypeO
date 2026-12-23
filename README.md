@@ -32,7 +32,7 @@ $ typeo convert bracket.SLDPRT --to step -o bracket.step
 - **Old and new files.** Reads parts, assemblies and drawings from SOLIDWORKS 2000 through 2026.
 - **Exact geometry.** STEP export carries the real surfaces and curves, not a mesh approximation.
 - **Safe on untrusted files.** The parsers can't touch your filesystem or network, and the compiler enforces it.
-- **Honest output.** When something can't be converted exactly, TypeO tells you.
+- **No silent gaps.** If part of the exact geometry can't be converted, STEP export stops with an error instead of leaving it out.
 
 ## Quickstart
 
@@ -133,10 +133,15 @@ STEP and Parasolid come from the exact geometry stored in the file. GLB, STL and
 TypeO reads what SOLIDWORKS saved. It doesn't rebuild the model.
 
 - **Feature history** (sketches, mates, constraints) isn't evaluated.
-- **Inactive configurations** only have geometry if SOLIDWORKS saved it.
+- **Files with no saved geometry** can't be converted. Some parts hold only sketches, or were saved without a solid body or display mesh.
+- **Some fillets and offset surfaces** can't be written to STEP yet, so the export stops with an error ([#4](https://github.com/kilwizac/TypeO/issues/4)). You can still extract the Parasolid data with `--to x_b`.
+- **Some threaded and conical faces** export to STEP but fail Open CASCADE's shape check, which can break later operations such as booleans ([#5](https://github.com/kilwizac/TypeO/issues/5)).
+- **GLB, STL and OBJ** use the display mesh saved in the file, which can be out of date. STEP uses the exact geometry.
+- **Configurations:** STEP export writes the active one. Others only have geometry if SOLIDWORKS saved it.
 - **Assemblies** export to GLB, STL and OBJ, plus the bill of materials. For STEP or Parasolid, convert each part file.
 - **Drawings** give you metadata, sheet info and previews, but not DXF or SVG yet.
-- **Complex blends** may be approximated, always with a warning.
+
+In a test on 105 public parts, 90 exported to STEP and 86 of those passed Open CASCADE's shape check. Of the 15 that didn't export, 13 had no saved geometry and 2 had unsupported fillets.
 
 The [compatibility matrix](docs/COMPATIBILITY.md) has the full picture by version, file type and geometry type.
 

@@ -98,8 +98,12 @@ pub enum Surface {
         v_closed: bool
         rational: bool
     }
-    /// Procedural Parasolid surface (e.g. `ROLLING_BALL_BLEND`, `OFFSET_SURF`, `SWEPT_SURF`,
-    /// `SPUN_SURF`) optionally referencing a fitted `BSplineSurface` in the surface arena.
+    /// `section` moved along `direction`. The natural normal is `section' x direction`.
+    LinearExtrusion { section: Curve3DId, direction: Vec3 }
+    /// `profile` turned about the axis through `origin`. With `r` pointing from the axis to the profile,
+    /// the natural normal is `(axis x r) x profile'`, as for STEP `SURFACE_OF_REVOLUTION`.
+    Revolution { profile: Curve3DId, origin: Vec3, axis: Vec3 }
+    /// Procedural Parasolid surface (e.g. `ROLLING_BALL_BLEND`, `OFFSET_SURF`) optionally referencing a fitted `BSplineSurface` in the surface arena.
     ProceduralApprox {
         kind: str
         fallback: Option<SurfaceId> = .None
@@ -289,6 +293,33 @@ pub fn BRepModel.add_body(mut m: BRepModel, move b: BRepBody) -> BodyId {
     id
 }
 
+/// Vertex positions quantised to 1e-3 model units, sorted for lookup. Out-of-range points are skipped.
+priv fn BRepModel.sorted_vertex_keys(m: BRepModel) -> Vec<(i64, i64, i64)> {
+    let keys: Vec<(i64, i64, i64)> = Vec.with_capacity(m.vertices.len())
+    for v in m.vertices {
+        let p = v.point.scale(1000.0f64)
+        if !(p.x.abs() < 1.0e15f64 && p.y.abs() < 1.0e15f64 && p.z.abs() < 1.0e15f64) { continue }
+        keys.push((p.x.round().to_i64(), p.y.round().to_i64(), p.z.round().to_i64()))
+    }
+    keys.sort()
+    keys
+}
+
+/// Fraction (`0..=1`) of the vertices of `m` that coincide with a vertex of `other`. Tells an earlier
+/// state of a body, which shares most of its vertices with the edited one, from a separate body.
+pub fn BRepModel.vertex_overlap(m: BRepModel, other: BRepModel) -> f64 {
+    let mine = m.sorted_vertex_keys()
+    if mine.is_empty() { return 0.0f64 }
+    let theirs = other.sorted_vertex_keys()
+    let shared: u64 = 0u64
+    let at: u64 = 0u64
+    for key in mine {
+        while at < theirs.len() && theirs[at] < key { at += 1u64 }
+        if at < theirs.len() && theirs[at] == key { shared += 1u64 }
+    }
+    shared.to_f64() / mine.len().to_f64()
+}
+
 /// Validates arena referential integrity and core B-spline array invariants, returning any
 /// errors or warnings found in a [[DiagnosticLog]].
 pub fn BRepModel.validate(m: BRepModel) -> DiagnosticLog {
@@ -366,6 +397,11 @@ pub fn BRepModel.validate(m: BRepModel) -> DiagnosticLog {
                 }
                 if u_knots.len() != u_mults.len() || v_knots.len() != v_mults.len() {
                     log.push(Diagnostic.error("brep.bad_bspline_knots", "surface knot/multiplicity length mismatch").with_entity(si))
+                }
+            },
+            .LinearExtrusion { section: curve, .. } | .Revolution { profile: curve, .. } => {
+                if curve.to_u64() >= nc3 {
+                    log.push(Diagnostic.error("brep.bad_surface_curve", "surface section or profile curve out of bounds").with_entity(si))
                 }
             },
             .ProceduralApprox { fallback, .. } => {

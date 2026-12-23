@@ -812,6 +812,57 @@ pub fn parse_config_index_from_path(path: str) -> Option<u32> {
     .Some(idx)
 }
 
+/// One configuration listed in `Contents/CMgrHdr2`. `index` is the `N` in its `Config-<N>` streams.
+@derive(Eq, Show)
+pub struct ConfigHeader {
+    pub index: u32
+    pub name: str
+    pub active: bool
+}
+
+priv const CMGR_LIST_CLASS: str = "dmConfigMgrHeader_c"
+priv const CMGR_ENTRY_CLASS: str = "dmConfigHeader_c"
+
+/// Reads one `[u32 active][MFC UTF-16 name][u32 index]` record at `pos`.
+priv fn read_config_header_at(bytes: [u8], pos: u64) -> Option<ConfigHeader> {
+    if pos + 8u64 > bytes.len() { return .None }
+    let flag = std.bytes.load_u32_le(bytes, pos)
+    if flag > 1u32 { return .None }
+    let .Some((name, after)) = read_mfc_utf16_at(bytes, pos + 4u64) else { return .None }
+    if after + 4u64 > bytes.len() { return .None }
+    .Some(ConfigHeader { index: std.bytes.load_u32_le(bytes, after), name, active: flag == 1u32 })
+}
+
+/// Parses `Contents/CMgrHdr2` (§3.6). Returns no entries unless the stored count matches and exactly
+/// one configuration is active, so a caller never acts on a partly understood list.
+pub fn parse_config_headers(bytes: [u8]) -> Vec<ConfigHeader> {
+    let n = bytes.len()
+    let list_class: [u8] = CMGR_LIST_CLASS
+    let entry_class: [u8] = CMGR_ENTRY_CLASS
+    let list_at = bytes.find(0u64, n, list_class)
+    let entry_at = bytes.find(0u64, n, entry_class)
+    if list_at >= n || entry_at >= n { return [] }
+    let count_at = list_at + list_class.len()
+    if count_at + 2u64 > entry_at { return [] }
+    let count = std.bytes.load_u16_le(bytes, count_at).to_u64()
+
+    let out: Vec<ConfigHeader> = []
+    // The first record follows its class name; later ones follow the MFC class tag 0x8003.
+    if read_config_header_at(bytes, entry_at + entry_class.len()) is .Some(first) { out.push(first) }
+    let at = entry_at + entry_class.len()
+    while at + 2u64 <= n {
+        if bytes[at] == 0x03u8 && bytes[at + 1u64] == 0x80u8 {
+            if read_config_header_at(bytes, at + 2u64) is .Some(rec) { out.push(rec) }
+        }
+        at += 1u64
+    }
+    let active: u64 = 0u64
+    for rec in out {
+        if rec.active { active += 1u64 }
+    }
+    if out.len() == count && active == 1u64 { out } else { [] }
+}
+
 /// Scans `swXmlContents/KeyWords` for `<Configuration SourceIndex="..." id="..."/>` mappings.
 priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
@@ -855,7 +906,7 @@ priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag
 }
 
 /// Discovers configurations from stream names and resolves their display names using priority:
-/// `comp_configs` -> `cutlist` -> `Config-<N>-Properties.xml` -> `ISolidWorksInformation.xml` -> `"Config-<N>"`.
+/// `CMgrHdr2` -> `comp_configs` -> `cutlist` -> `Config-<N>-Properties.xml` -> `ISolidWorksInformation.xml` -> `"Config-<N>"`.
 pub fn discover_configurations(
     archive: typeo_core.ContainerArchive,
     comp_configs: [(u32, str)],
@@ -880,15 +931,27 @@ pub fn discover_configurations(
         indices.push(0u32)
     }
 
+    let headers: Vec<ConfigHeader> = if archive.get_bytes_ci("Contents/CMgrHdr2") is .Some(hb) {
+        parse_config_headers(hb)
+    } else {
+        []
+    }
     let kw_map = parse_keywords_config_map(archive, mut diag)
     let configs: Vec<ConfigInfo> = []
     let all_cfg_props: Vec<typeo_core.CustomProperty> = []
 
     for idx in indices {
         let resolved: str = ""
+        // 0. From CMgrHdr2
+        for h in headers {
+            if h.index == idx && !h.name.is_empty() {
+                resolved = h.name.clone()
+                break
+            }
+        }
         // 1. From COMPINSTANCETREE
         for pair in comp_configs {
-            if pair.0 == idx && !pair.1.is_empty() {
+            if resolved.is_empty() && pair.0 == idx && !pair.1.is_empty() {
                 resolved = pair.1.clone()
                 break
             }
@@ -946,7 +1009,14 @@ pub fn discover_configurations(
         configs.push(ConfigInfo { index: idx, name: move resolved, source_index: src_idx })
     }
 
-    let active: Option<str> = if info_config_name is .Some(nm) {
+    let header_active: Option<str> = for h in headers {
+        if h.active { break .Some(h.name.clone()) }
+    } else {
+        .None
+    }
+    let active: Option<str> = if header_active is .Some(nm) {
+        .Some(nm.clone())
+    } else if info_config_name is .Some(nm) {
         .Some(nm.clone())
     } else if !configs.is_empty() {
         .Some(configs[0].name.clone())
