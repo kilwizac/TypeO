@@ -1017,3 +1017,93 @@ test "classic SCH_13006 stream without embedded schema, cyclic attributes, and S
     assert !val_diag.has_errors()
     assert val_diag.is_empty()
 }
+
+test "shared TRIMMED_CURVE preserves combined sense across multiple edges and negative NURBS counts clamp safely" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 3u32, 0u32)
+    emit_face(mut b, 3u32, 0u32, 4u32, 5u32, 2u32, 10u32, '+')
+    emit_face(mut b, 4u32, 0u32, 0u32, 0u32, 2u32, 50u32, '+')
+
+    emit_plane(mut b, 10u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+    // Basis LINE 20 has sense '-', TRIMMED_CURVE 21 has sense '+' => combined sense is '-' (`same_sense == false`).
+    emit_line(mut b, 20u32, '-', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    xt_begin_node(mut b, NT_TRIMMED_CURVE, .None, 21u32)
+    xt_common_geom(mut b, 21i32, '+')
+    xt_ptr(mut b, 20u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.01f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 0.01f64)
+
+    // Two distinct edges (30 and 31) sharing TRIMMED_CURVE 21, plus edge 32 with malformed negative NURBS counts
+    emit_point(mut b, 11u32, 0.0f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 12u32, 0.01f64, 0.0f64, 0.0f64)
+    emit_vertex(mut b, 13u32, 11u32, 1.0e-7f64)
+    emit_vertex(mut b, 14u32, 12u32, 1.0e-7f64)
+
+    emit_loop(mut b, 5u32, 40u32, 3u32, 0u32)
+    emit_fin(mut b, 40u32, 5u32, 41u32, 42u32, 14u32, 0u32, 30u32, 0u32, '+')
+    emit_fin(mut b, 41u32, 5u32, 42u32, 40u32, 13u32, 0u32, 31u32, 0u32, '+')
+    emit_fin(mut b, 42u32, 5u32, 40u32, 41u32, 14u32, 0u32, 32u32, 0u32, '+')
+    emit_edge(mut b, 30u32, 40u32, 21u32, 1.0e-7f64)
+    emit_edge(mut b, 31u32, 41u32, 21u32, 1.0e-7f64)
+    emit_edge(mut b, 32u32, 42u32, 60u32, 1.0e-7f64)
+
+    // Malformed B_SURFACE (50 -> 51) with negative u_degree, v_degree, n_u_vertices, n_v_vertices, vertex_dim
+    xt_begin_node(mut b, NT_B_SURFACE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_ptr(mut b, 51u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_SURF, .None, 51u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u16_be(0xFFFFu16) // u_degree = -1
+    b.w.push_u16_be(0xFFFEu16) // v_degree = -2
+    b.w.push_u32_be(0xFFFF_FFFFu32) // n_u_vertices = -1
+    b.w.push_u32_be(0xFFFF_FFFFu32) // n_v_vertices = -1
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u32_be(0u32); b.w.push_u32_be(0u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u16_be(0xFFFFu16) // vertex_dim = -1
+    xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32)
+
+    // Malformed B_CURVE (60 -> 61) with negative degree, n_vertices, vertex_dim
+    xt_begin_node(mut b, NT_B_CURVE, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '+')
+    xt_ptr(mut b, 61u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 61u32)
+    b.w.push_u16_be(0xFFFFu16) // degree = -1
+    b.w.push_u32_be(0xFFFF_FFFFu32) // n_vertices = -1
+    b.w.push_u16_be(0xFFFFu16) // vertex_dim = -1
+    b.w.push_u32_be(0u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+    xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32); xt_ptr(mut b, 0u32)
+
+    let raw = xt_finish(move b)
+    let model = decode_xt_to_brep(raw.view_of())?
+
+    // Both edges sharing TRIMMED_CURVE('+') over LINE('-') must have same_sense == false and same Curve3DId!
+    assert model.edges.len() == 3u64
+    assert !model.edges[0].same_sense
+    assert !model.edges[1].same_sense
+    assert model.edges[0].curve == model.edges[1].curve
+
+    // Negative NURBS surface/curve fields must clamp cleanly instead of wrapping to 4294967295
+    let surf_clamped = match model.surfaces[1] {
+        .BSplineSurface { u_degree, v_degree, u_count, v_count, .. } => {
+            u_degree == 1u32 && v_degree == 1u32 && u_count == 0u32 && v_count == 0u32
+        },
+        _ => false,
+    }
+    let curve_clamped = match model.curves_3d[1] {
+        .BSplineCurve { degree, control_points, .. } => degree == 1u32 && control_points.is_empty(),
+        _ => false,
+    }
+    assert surf_clamped && curve_clamped
+
+    let val_diag = model.validate()
+    assert !val_diag.has_errors()
+    assert val_diag.is_empty()
+}
