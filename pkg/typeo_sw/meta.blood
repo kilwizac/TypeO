@@ -1,0 +1,954 @@
+/// SOLIDWORKS version detection, file kind heuristics, preview thumbnail extraction,
+/// dual-era property merging (modern XML `docProps/*` + classic `[MS-OLEPS]`),
+/// `swXmlContents/MATERIALTREE` parsing, and configuration discovery.
+namespace typeo_sw
+
+/// Physical mass properties extracted from `docProps/ISolidWorksInformation.xml` (SI units).
+/// Affine (non-`Copy`, 96B): read parameters borrow at zero cost; call `.clone()` to duplicate.
+@derive(Eq, Show, std.Json)
+pub struct MassProperties {
+    pub cog: typeo_core.Vec3 = typeo_core.VEC3_ZERO
+    pub volume_m3: f64 = 0.0f64
+    pub surface_area_m2: f64 = 0.0f64
+    pub mass_kg: f64 = 0.0f64
+    pub ixx: f64 = 0.0f64
+    pub iyy: f64 = 0.0f64
+    pub izz: f64 = 0.0f64
+    pub ixy: f64 = 0.0f64
+    pub ixz: f64 = 0.0f64
+    pub iyz: f64 = 0.0f64
+}
+
+/// Discovered SOLIDWORKS configuration slot and resolved display name.
+@derive(Eq, Show, std.Json)
+pub struct ConfigInfo {
+    pub index: u32
+    pub name: str
+    pub source_index: Option<u32> = .None
+}
+
+/// Weldment cutlist properties extracted from `docProps/Config-<N>-Cutlist-Properties.xml`.
+@derive(Eq, Show)
+pub struct CutlistItem {
+    pub configuration: str
+    pub feature: str
+    pub properties: Vec<typeo_core.CustomProperty> = []
+}
+
+priv const PNG_MAGIC: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+priv const PNG_IEND: [u8; 8] = [0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8]
+
+priv const FMTID_SUMMARY_LOWER: str = "{f29f85e0-4ff9-1068-ab91-08002b27b3d9}"
+priv const FMTID_SUMMARY_BARE: str = "f29f85e0-4ff9-1068-ab91-08002b27b3d9"
+priv const FMTID_USER_LOWER: str = "{d5cdd505-2e9c-101b-9397-08002b2cf9ae}"
+priv const FMTID_USER_BARE: str = "d5cdd505-2e9c-101b-9397-08002b2cf9ae"
+
+/// Parses a leading decimal `u32` from `s[start..]`, returning `.Some((value, end_offset))`.
+priv fn parse_leading_u32(s: str, start: u64) -> Option<(u32, u64)> {
+    let n = s.len()
+    if start >= n { return .None }
+    let at = start
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while at < n {
+        let b = s.byte(at)
+        if b < '0' || b > '9' { break }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > std.u32.MAX.to_u64() { return .None }
+        digits += 1u64
+        at += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some((acc.to_u32(), at)) }
+}
+
+/// Scans `text` for a commercial SOLIDWORKS release year like `"SOLIDWORKS 2024"` or `"SW2023"`.
+priv fn scan_year_in_text(text: str) -> Option<u32> {
+    let low = typeo_core.ascii_lower(text)
+    let n = low.len()
+    let at: u64 = 0u64
+    while at + 4u64 <= n {
+        let b0 = low.byte(at)
+        let b1 = low.byte(at + 1u64)
+        if b0 == '2' && b1 == '0' {
+            let b2 = low.byte(at + 2u64)
+            let b3 = low.byte(at + 3u64)
+            if b2 >= '0' && b2 <= '3' && b3 >= '0' && b3 <= '9' {
+                let yr: u32 = 2000u32 + (b2 - '0').to_u32() * 10u32 + (b3 - '0').to_u32()
+                if yr >= 2000u32 && yr <= 2035u32 {
+                    return .Some(yr)
+                }
+            }
+        }
+        at += 1u64
+    }
+    .None
+}
+
+/// Scans UTF-16LE or ASCII legacy binary streams (`Header2`, `ISolidWorksInformation`) for a
+/// `"SOLIDWORKS 20XX"` version string or numeric build code.
+priv fn scan_version_from_binary_stream(bytes: [u8]) -> (u32, u32, str) {
+    let best_year: u32 = 0u32
+    let best_build: u32 = 0u32
+    let raw_str: str = ""
+
+    // Pass 1: ASCII scan for "SOLIDWORKS" / "SolidWorks"
+    let ascii_text = std.text.from_utf8_lossy(bytes)
+    let low_ascii = typeo_core.ascii_lower(ascii_text)
+    let sw_pos: Option<u64> = try { .Some(low_ascii.find("solidworks")?) } catch { std.NotFound => .None }
+    if sw_pos is .Some(p) {
+        let end = if p + 48u64 < ascii_text.len() { p + 48u64 } else { ascii_text.len() }
+        let snippet: view str = ascii_text[p..end]
+        if scan_year_in_text(snippet.to_owned()) is .Some(yr) {
+            best_year = yr
+            raw_str = clean_printable_prefix(snippet.to_owned())
+        }
+    }
+
+    // Pass 2: UTF-16LE scan for "SolidWorks" / "SOLIDWORKS"
+    if best_year == 0u32 && bytes.len() >= 20u64 {
+        let max_start = bytes.len() - 20u64
+        for i in 0..max_start + 1u64 {
+            let b0 = bytes[i]
+            if (b0 == 'S' || b0 == 's') && bytes[i + 1u64] == 0u8 {
+                let b2 = bytes[i + 2u64]
+                let b4 = bytes[i + 4u64]
+                if (b2 == 'o' || b2 == 'O') && bytes[i + 3u64] == 0u8
+                    && (b4 == 'l' || b4 == 'L') && bytes[i + 5u64] == 0u8 {
+                    let end = if i + 96u64 < bytes.len() { i + 96u64 } else { bytes.len() }
+                    let decoded = typeo_core.decode_utf16le(bytes[i..end])
+                    if typeo_core.ascii_lower(decoded).starts_with("solidworks") {
+                        if scan_year_in_text(decoded) is .Some(yr) {
+                            best_year = yr
+                            raw_str = clean_printable_prefix(decoded)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Header2 little-endian u32 build code probe in first 64 bytes if nothing else matched
+    if best_year == 0u32 && bytes.len() >= 8u64 {
+        let lim = if bytes.len() > 64u64 { 64u64 } else { bytes.len() }
+        let off: u64 = 0u64
+        while off + 4u64 <= lim {
+            let candidate = std.bytes.load_u32_le(bytes, off)
+            if candidate >= 1500u32 && candidate <= 25000u32 && (candidate % 50u32) == 0u32 {
+                let yr = typeo_core.sw_year_from_build_code(candidate)
+                if yr >= 2000u32 && yr <= 2030u32 {
+                    best_build = candidate
+                    best_year = yr
+                    break
+                }
+            }
+            off += 4u64
+        }
+    }
+
+    (best_year, best_build, raw_str)
+}
+
+/// Keeps leading printable ASCII characters from a scanned binary snippet.
+priv fn clean_printable_prefix(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b > 0x7Eu8 { break }
+        out.push_byte(b)
+    }
+    let cleaned = out.to_str() ?? ""
+    cleaned.trim()
+}
+
+/// Detects SOLIDWORKS build code and release year (2000–2026+) from `_MO_VERSION_<N>`,
+/// `_DL_VERSION_<N>`, `docProps/ISolidWorksInformation.xml`, `Header2`, `ISolidWorksInformation`,
+/// and `[MS-OLEPS]` `SummaryInformation`.
+pub fn detect_version(
+    archive: typeo_core.ContainerArchive,
+    ole_props: [typeo_core.PropertySet],
+    mut diag: typeo_core.DiagnosticLog,
+) -> typeo_core.SwVersion {
+    let max_mo_code: u32 = 0u32
+    let max_dl_code: u32 = 0u32
+    let mo_raw: str = ""
+
+    for entry in archive.entries_view() {
+        let low = typeo_core.ascii_lower(entry.path)
+        let mo_pos: Option<u64> = try { .Some(low.find("_mo_version_")?) } catch { std.NotFound => .None }
+        if mo_pos is .Some(p) {
+            if parse_leading_u32(low, p + 12u64) is .Some((code, _)) {
+                if code > max_mo_code {
+                    max_mo_code = code
+                    mo_raw = "_MO_VERSION_${code}"
+                }
+            }
+        }
+        let dl_pos: Option<u64> = try { .Some(low.find("_dl_version_")?) } catch { std.NotFound => .None }
+        if dl_pos is .Some(p) {
+            if parse_leading_u32(low, p + 12u64) is .Some((code, _)) {
+                if code > max_dl_code {
+                    max_dl_code = code
+                }
+            }
+        }
+    }
+
+    let build_code: u32 = if max_mo_code > 0u32 { max_mo_code } else { max_dl_code }
+    let year: u32 = if build_code >= 1500u32 { typeo_core.sw_year_from_build_code(build_code) } else { 0u32 }
+    let raw_str: str = mo_raw
+
+    // Check docProps/ISolidWorksInformation.xml for explicit commercial version string
+    if archive.get_bytes_ci("docProps/ISolidWorksInformation.xml") is .Some(info_bytes) {
+        let parsed: Option<XmlDoc> = try {
+            .Some(parse_xml("docProps/ISolidWorksInformation.xml", info_bytes)?)
+        } catch {
+            typeo_core.ParseError.InvalidXml { detail, .. } => {
+                diag.push(typeo_core.Diagnostic.warn("sw.info_xml_invalid", detail).with_stream("docProps/ISolidWorksInformation.xml"))
+                .None
+            },
+            typeo_core.ParseError.UnexpectedEof { .. }
+            | typeo_core.ParseError.MalformedStream { .. }
+            | typeo_core.ParseError.UnsupportedFormat { .. }
+            | typeo_core.ParseError.UnsupportedSchema { .. }
+            | typeo_core.ParseError.InvalidUtf16 { .. }
+            | typeo_core.ParseError.MissingRequiredStream { .. }
+            | typeo_core.ParseError.EntityNotFound { .. } => .None,
+        }
+        if parsed is .Some(doc) {
+            for node in doc.nodes {
+                if !node.text.is_empty() && typeo_core.ascii_lower(node.text).contains("solidworks") {
+                    if scan_year_in_text(node.text) is .Some(yr) {
+                        year = yr
+                        raw_str = node.text.trim()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Check legacy Header2 and ISolidWorksInformation binary streams
+    let bin_streams: [str; 3] = ["ISolidWorksInformation", "Header2", "Contents/Header2"]
+    for sp in bin_streams {
+        if year == 0u32 || raw_str.is_empty() {
+            if archive.get_bytes_ci(sp) is .Some(bs) {
+                let (by, bb, br) = scan_version_from_binary_stream(bs)
+                if year == 0u32 && by > 0u32 { year = by }
+                if build_code == 0u32 && bb > 0u32 { build_code = bb }
+                if raw_str.is_empty() && !br.is_empty() { raw_str = br }
+            }
+        }
+    }
+
+    // Check OLE SummaryInformation PID 18 (AppName) / PID 9 (RevNumber)
+    if year == 0u32 || raw_str.is_empty() {
+        for ps in ole_props {
+            let f = typeo_core.ascii_lower(ps.fmtid)
+            if f == FMTID_SUMMARY_LOWER || f == FMTID_SUMMARY_BARE {
+                if ps.get_by_id(18u32) is .Some(app_entry) {
+                    let app_txt = app_entry.value.display_text()
+                    if scan_year_in_text(app_txt) is .Some(yr) {
+                        if year == 0u32 { year = yr }
+                        if raw_str.is_empty() { raw_str = app_txt }
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_str.is_empty() && year > 0u32 {
+        raw_str = "SOLIDWORKS ${year}"
+    }
+    typeo_core.SwVersion { major_year: year, build_code, raw_string: raw_str }
+}
+
+/// Detects [[typeo_core.SwFileKind]] from file extension first, falling back to internal stream
+/// heuristics (§3.1) when the extension is absent or unknown.
+pub fn detect_file_kind(archive: typeo_core.ContainerArchive, path_hint: str) -> typeo_core.SwFileKind {
+    let by_ext = typeo_core.SwFileKind.from_path(path_hint)
+    if !(by_ext is .Unknown) { return by_ext }
+
+    if archive.get_bytes_ci("swXmlContents/COMPINSTANCETREE") is .Some(bs) {
+        let txt = decode_xml_bytes(bs)
+        if typeo_core.ascii_lower(txt).contains("<swreference") {
+            return typeo_core.SwFileKind.Assembly
+        }
+    }
+    if archive.contains_ci("SheetPreviews/SheetNames") {
+        return typeo_core.SwFileKind.Drawing
+    }
+    if archive.get_bytes_ci("swXmlContents/KeyWords") is .Some(kw) {
+        let txt = decode_xml_bytes(kw)
+        if typeo_core.ascii_lower(txt).contains("<sheet") {
+            return typeo_core.SwFileKind.Drawing
+        }
+    }
+    for e in archive.entries_view() {
+        let low = typeo_core.ascii_lower(e.path)
+        if low.contains("-partition") || low.contains("localbodies") || low.ends_with("materialtree") {
+            return typeo_core.SwFileKind.Part
+        }
+    }
+    typeo_core.SwFileKind.Unknown
+}
+
+/// Extracts a PNG slice from `raw`, scanning for the 8-byte PNG signature (`89 50 4E 47 0D 0A 1A 0A`)
+/// to skip any SOLIDWORKS binary wrapper bytes (§8), and trimming after `IEND` when present.
+priv fn slice_embedded_png(raw: [u8], stream_path: str, mut diag: typeo_core.DiagnosticLog) -> Option<Vec<u8>> {
+    let n = raw.len()
+    let sig_pos = raw.find(0u64, n, PNG_MAGIC)
+    if sig_pos >= n { return .None }
+    if sig_pos > 0u64 {
+        diag.push(
+            typeo_core.Diagnostic.info("sw.preview_wrapper_skipped", "skipped ${sig_pos} wrapper bytes before PNG header")
+                .with_stream(stream_path.clone()),
+        )
+    }
+    let iend_pos = raw.find(sig_pos + 8u64, n, PNG_IEND)
+    let end = if iend_pos < n && iend_pos + 8u64 <= n { iend_pos + 8u64 } else { n }
+    let out: Vec<u8> = Vec.with_capacity(end - sig_pos)
+    out.push_bytes(raw[sig_pos..end])
+    .Some(out)
+}
+
+/// Extracts the best available preview thumbnail (`Config-<N>-PreviewPNG` -> `PreviewPNG` ->
+/// `Images/Sheet_0` -> legacy `Preview`).
+pub fn extract_thumbnail(
+    archive: typeo_core.ContainerArchive,
+    active_config_idx: u32,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<typeo_core.Thumbnail> {
+    let candidates: Vec<str> = [
+        "Config-${active_config_idx}-PreviewPNG",
+        "Contents/Config-${active_config_idx}-PreviewPNG",
+        "PreviewPNG",
+        "Images/Sheet_0",
+    ]
+    for path in candidates {
+        if archive.get_bytes_ci(path) is .Some(raw) {
+            if slice_embedded_png(raw, path, mut diag) is .Some(png_bytes) {
+                return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Png, bytes: move png_bytes })
+            }
+        }
+    }
+
+    // Fallback: any stream whose name ends with PreviewPNG
+    for entry in archive.entries_view() {
+        if typeo_core.ascii_lower(entry.path).ends_with("previewpng") {
+            if archive.get_bytes(entry.path) is .Some(raw) {
+                if slice_embedded_png(raw, entry.path, mut diag) is .Some(png_bytes) {
+                    return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Png, bytes: move png_bytes })
+                }
+            }
+        }
+    }
+
+    // Legacy `Preview` fallback (PNG, BMP, or WMF)
+    if archive.get_bytes_ci("Preview") is .Some(raw) {
+        if raw.len() == 0u64 { return .None }
+        if slice_embedded_png(raw, "Preview", mut diag) is .Some(png_bytes) {
+            return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Png, bytes: move png_bytes })
+        }
+        let bmp_pos = raw.find(0u64, raw.len(), b"BM")
+        if bmp_pos < raw.len() && raw.len() - bmp_pos >= 14u64 {
+            let out: Vec<u8> = Vec.with_capacity(raw.len() - bmp_pos)
+            out.push_bytes(raw[bmp_pos..raw.len()])
+            return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Bmp, bytes: move out })
+        }
+        let wmf_magic: [u8; 4] = [0xD7u8, 0xCDu8, 0xC6u8, 0x9Au8]
+        let wmf_pos = raw.find(0u64, raw.len(), wmf_magic)
+        if wmf_pos < raw.len() {
+            let out: Vec<u8> = Vec.with_capacity(raw.len() - wmf_pos)
+            out.push_bytes(raw[wmf_pos..raw.len()])
+            return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Wmf, bytes: move out })
+        }
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        out.push_bytes(raw)
+        return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Unknown, bytes: move out })
+    }
+    .None
+}
+
+/// Parses `docProps/core.xml` (Dublin Core) into `meta`.
+pub fn parse_core_xml(bytes: [u8], mut meta: typeo_core.DocumentMeta, mut diag: typeo_core.DiagnosticLog) {
+    let doc: XmlDoc = try {
+        parse_xml("docProps/core.xml", bytes)?
+    } catch {
+        typeo_core.ParseError.InvalidXml { detail, .. } => {
+            diag.push(typeo_core.Diagnostic.warn("sw.core_xml_invalid", detail).with_stream("docProps/core.xml"))
+            return
+        },
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => return,
+    }
+    for node in doc.nodes {
+        let tag = typeo_core.ascii_lower(node.local_tag)
+        let txt = node.text.trim()
+        if txt.is_empty() { continue }
+        if tag == "title" {
+            meta.title = .Some(txt)
+        } else if tag == "creator" {
+            meta.author = .Some(txt)
+        } else if tag == "lastmodifiedby" {
+            meta.last_author = .Some(txt)
+        } else if tag == "subject" {
+            meta.subject = .Some(txt)
+        } else if tag == "keywords" {
+            meta.keywords = .Some(txt)
+        } else if tag == "description" {
+            meta.comments = .Some(txt)
+        }
+    }
+}
+
+/// Converts a `<vt:*>` XML value element to a [[typeo_core.PropertyValue]].
+priv fn decode_vt_node(tag_lower: str, raw_text: str) -> typeo_core.PropertyValue {
+    let trimmed = raw_text.trim()
+    if tag_lower == "i4" || tag_lower == "i2" || tag_lower == "i8" || tag_lower == "int"
+        || tag_lower == "ui4" || tag_lower == "ui2" || tag_lower == "ui8" {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(trimmed)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow => .None,
+        }
+        if parsed is .Some(n) { return typeo_core.PropertyValue.Int(n) }
+    } else if tag_lower == "r8" || tag_lower == "r4" {
+        let parsed: Option<f64> = try { .Some(std.num.parse_f64(trimmed)?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if parsed is .Some(f) { return typeo_core.PropertyValue.Float(f) }
+    } else if tag_lower == "bool" {
+        let low = typeo_core.ascii_lower(trimmed)
+        let b = low == "true" || low == "yes" || low == "1"
+        return typeo_core.PropertyValue.Bool(b)
+    } else if tag_lower == "filetime" {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow => .None,
+        }
+        if parsed is .Some(ft) { return typeo_core.PropertyValue.Filetime(ft) }
+    }
+    typeo_core.PropertyValue.Text(raw_text.clone())
+}
+
+/// Parses `docProps/custom.xml` or `docProps/Config-<N>-Properties.xml` into custom properties.
+pub fn parse_custom_properties_xml(
+    stream_name: str,
+    bytes: [u8],
+    config_name: Option<str>,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Vec<typeo_core.CustomProperty> {
+    let out: Vec<typeo_core.CustomProperty> = []
+    let doc: XmlDoc = try {
+        parse_xml(stream_name, bytes)?
+    } catch {
+        typeo_core.ParseError.InvalidXml { detail, .. } => {
+            diag.push(typeo_core.Diagnostic.warn("sw.custom_xml_invalid", detail).with_stream(stream_name.clone()))
+            return out
+        },
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => return out,
+    }
+
+    for prop_id in doc.find_all_local_ci("property") {
+        let .Some(pnode) = doc.node_view(prop_id) else { continue }
+        let .Some(name_view) = pnode.attr_local_ci("name") else { continue }
+        let prop_name = name_view.to_owned()
+        let val: Option<typeo_core.PropertyValue> = if !pnode.children.is_empty() {
+            let cid = pnode.children[0]
+            if doc.node_view(cid) is .Some(vnode) {
+                .Some(decode_vt_node(typeo_core.ascii_lower(vnode.local_tag), vnode.text.clone()))
+            } else {
+                .None
+            }
+        } else if !pnode.text.trim().is_empty() {
+            .Some(typeo_core.PropertyValue.Text(pnode.text.trim()))
+        } else {
+            .Some(typeo_core.PropertyValue.Text(""))
+        }
+        if val is .Some(v) {
+            out.push(typeo_core.CustomProperty {
+                name: move prop_name,
+                value: move v,
+                configuration: config_name.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Parses a whitespace/comma-separated list of `f64` numbers.
+pub fn parse_f64_list(text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let at: u64 = 0u64
+    while at < n {
+        while at < n && (is_xml_ws(bytes[at]) || bytes[at] == ',' || bytes[at] == ';') {
+            at += 1u64
+        }
+        if at >= n { break }
+        let start = at
+        while at < n && !is_xml_ws(bytes[at]) && bytes[at] != ',' && bytes[at] != ';' {
+            at += 1u64
+        }
+        let tok: view str = text[start..at]
+        let parsed: Option<f64> = try { .Some(std.num.parse_f64(tok.to_owned())?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if parsed is .Some(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Parses `docProps/ISolidWorksInformation.xml`, returning `(active_config_name, mass_props, extra_props)`.
+pub fn parse_sw_info_xml(
+    bytes: [u8],
+    mut diag: typeo_core.DiagnosticLog,
+) -> (Option<str>, Option<MassProperties>, Vec<typeo_core.CustomProperty>) {
+    let cfg_name: Option<str> = .None
+    let mass: Option<MassProperties> = .None
+    let props = parse_custom_properties_xml("docProps/ISolidWorksInformation.xml", bytes, .None, mut diag)
+
+    for p in props {
+        let low = typeo_core.ascii_lower(p.name)
+        if low == "sw-configuration name" || low == "configuration name" {
+            let txt = p.value.display_text().trim()
+            if !txt.is_empty() { cfg_name = .Some(txt) }
+        } else if low.contains("massprop") || low.contains("mass properties") {
+            let nums = parse_f64_list(p.value.display_text())
+            if nums.len() >= 12u64 {
+                mass = .Some(MassProperties {
+                    cog: typeo_core.Vec3.new(nums[0], nums[1], nums[2]),
+                    volume_m3: nums[3],
+                    surface_area_m2: nums[4],
+                    mass_kg: nums[5],
+                    ixx: nums[6],
+                    iyy: nums[7],
+                    izz: nums[8],
+                    ixy: nums[9],
+                    ixz: nums[10],
+                    iyz: nums[11],
+                })
+            }
+        }
+    }
+    (cfg_name, mass, props)
+}
+
+/// Parses `docProps/Config-<N>-Cutlist-Properties.xml` for weldment cutlist entries.
+pub fn parse_cutlist_xml(stream_name: str, bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> Vec<CutlistItem> {
+    let out: Vec<CutlistItem> = []
+    let doc: XmlDoc = try {
+        parse_xml(stream_name, bytes)?
+    } catch {
+        typeo_core.ParseError.InvalidXml { detail, .. } => {
+            diag.push(typeo_core.Diagnostic.warn("sw.cutlist_xml_invalid", detail).with_stream(stream_name.clone()))
+            return out
+        },
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => return out,
+    }
+
+    for cfg_id in doc.find_all_local_ci("configuration") {
+        let .Some(cnode) = doc.node_view(cfg_id) else { continue }
+        let cfg_name = if cnode.attr_local_ci("name") is .Some(v) { v.to_owned() } else { "" }
+        for feat_id in doc.children_named_ci(cfg_id, "feature") {
+            let .Some(fnode) = doc.node_view(feat_id) else { continue }
+            let feat_name = if fnode.attr_local_ci("name") is .Some(v) { v.to_owned() } else { "" }
+            let cprops: Vec<typeo_core.CustomProperty> = []
+            for cp_id in doc.children_named_ci(feat_id, "customproperty") {
+                let .Some(cpnode) = doc.node_view(cp_id) else { continue }
+                let pname = if cpnode.attr_local_ci("name") is .Some(v) { v.to_owned() } else { continue }
+                let pval = cpnode.text.trim()
+                let cfg_opt: Option<str> = if cfg_name.is_empty() { .None } else { .Some(cfg_name.clone()) }
+                cprops.push(typeo_core.CustomProperty {
+                    name: move pname,
+                    value: typeo_core.PropertyValue.Text(move pval),
+                    configuration: move cfg_opt,
+                })
+            }
+            out.push(CutlistItem { configuration: cfg_name.clone(), feature: move feat_name, properties: move cprops })
+        }
+    }
+    out
+}
+
+/// Parses `swXmlContents/MATERIALTREE` for material name, database, RGBA color, PBR factors, and density.
+pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> Vec<typeo_core.MaterialInfo> {
+    let out: Vec<typeo_core.MaterialInfo> = []
+    let doc: XmlDoc = try {
+        parse_xml("swXmlContents/MATERIALTREE", bytes)?
+    } catch {
+        typeo_core.ParseError.InvalidXml { detail, .. } => {
+            diag.push(typeo_core.Diagnostic.warn("sw.material_xml_invalid", detail).with_stream("swXmlContents/MATERIALTREE"))
+            return out
+        },
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => return out,
+    }
+
+    let mat_ids = doc.find_all_local_ci("material")
+    for mid in mat_ids {
+        let .Some(mnode) = doc.node_view(mid) else { continue }
+        let name = if mnode.attr_local_ci("name") is .Some(v) { v.to_owned() } else { "" }
+        if name.is_empty() { continue }
+        let db = if mnode.attr_local_ci("database") is .Some(v) {
+            v.to_owned()
+        } else if mnode.attr_local_ci("matid") is .Some(v) {
+            v.to_owned()
+        } else {
+            ""
+        }
+
+        let r: f32 = 0.8f32
+        let g: f32 = 0.8f32
+        let b: f32 = 0.8f32
+        let a: f32 = 1.0f32
+        let metallic: f32 = 0.0f32
+        let roughness: f32 = 0.5f32
+        let density: Option<f64> = .None
+
+        // Walk descendants of `mid` iteratively to extract density & shader/color attributes.
+        let queue: Vec<u32> = [mid]
+        let q_at: u64 = 0u64
+        while q_at < queue.len() {
+            let cur_id = queue[q_at]
+            q_at += 1u64
+            let .Some(cnode) = doc.node_view(cur_id) else { continue }
+            for ch in cnode.children {
+                queue.push(ch)
+            }
+            let tag = typeo_core.ascii_lower(cnode.local_tag)
+
+            if tag == "dens" {
+                if cnode.attr_local_ci("value") is .Some(vs) {
+                    let parsed: Option<f64> = try { .Some(std.num.parse_f64(vs.to_owned())?) } catch { std.Malformed { .. } => .None }
+                    if parsed is .Some(d) { density = .Some(d) }
+                }
+            } else if tag == "property" {
+                if cnode.attr_local_ci("name") is .Some(pn) {
+                    let pnl = typeo_core.ascii_lower(pn.to_owned())
+                    if pnl == "dens" || pnl == "density" {
+                        if cnode.attr_local_ci("value") is .Some(vs) {
+                            let parsed: Option<f64> = try { .Some(std.num.parse_f64(vs.to_owned())?) } catch { std.Malformed { .. } => .None }
+                            if parsed is .Some(d) { density = .Some(d) }
+                        }
+                    }
+                }
+            }
+
+            // Color & optical attributes on shader/material nodes
+            if cnode.attr_local_ci("rgb") is .Some(rgb_str) {
+                let nums = parse_f64_list(rgb_str.to_owned())
+                if nums.len() >= 3u64 {
+                    let scale = if nums[0] > 1.0f64 || nums[1] > 1.0f64 || nums[2] > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
+                    r = (nums[0] * scale).to_f32()
+                    g = (nums[1] * scale).to_f32()
+                    b = (nums[2] * scale).to_f32()
+                }
+            } else if cnode.attr_local_ci("color") is .Some(col_str) {
+                let nums = parse_f64_list(col_str.to_owned())
+                if nums.len() >= 3u64 {
+                    let scale = if nums[0] > 1.0f64 || nums[1] > 1.0f64 || nums[2] > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
+                    r = (nums[0] * scale).to_f32()
+                    g = (nums[1] * scale).to_f32()
+                    b = (nums[2] * scale).to_f32()
+                    if nums.len() >= 4u64 {
+                        a = (nums[3] * scale).to_f32()
+                    }
+                }
+            } else if cnode.attr_local_ci("r") is .Some(rs) {
+                if cnode.attr_local_ci("g") is .Some(gs) {
+                    if cnode.attr_local_ci("b") is .Some(bs) {
+                        let rv = try { std.num.parse_f64(rs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                        let gv = try { std.num.parse_f64(gs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                        let bv = try { std.num.parse_f64(bs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                        if rv >= 0.0f64 && gv >= 0.0f64 && bv >= 0.0f64 {
+                            let scale = if rv > 1.0f64 || gv > 1.0f64 || bv > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
+                            r = (rv * scale).to_f32()
+                            g = (gv * scale).to_f32()
+                            b = (bv * scale).to_f32()
+                        }
+                    }
+                }
+            }
+
+            if cnode.attr_local_ci("transparency") is .Some(ts) {
+                let tv = try { std.num.parse_f64(ts.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                if tv >= 0.0f64 && tv <= 1.0f64 {
+                    a = (1.0f64 - tv).to_f32()
+                }
+            }
+            if cnode.attr_local_ci("metallic") is .Some(ms) {
+                let mv = try { std.num.parse_f64(ms.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                if mv >= 0.0f64 && mv <= 1.0f64 { metallic = mv.to_f32() }
+            } else if cnode.attr_local_ci("reflectivity") is .Some(ms) {
+                let mv = try { std.num.parse_f64(ms.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                if mv >= 0.0f64 && mv <= 1.0f64 { metallic = mv.to_f32() }
+            }
+            if cnode.attr_local_ci("roughness") is .Some(rgs) {
+                let rv = try { std.num.parse_f64(rgs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                if rv >= 0.0f64 && rv <= 1.0f64 { roughness = rv.to_f32() }
+            } else if cnode.attr_local_ci("shininess") is .Some(shs) {
+                let sv = try { std.num.parse_f64(shs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
+                if sv >= 0.0f64 && sv <= 1.0f64 { roughness = (1.0f64 - sv).to_f32() }
+            }
+        }
+
+        out.push(typeo_core.MaterialInfo {
+            name: move name,
+            database: move db,
+            color_rgba: typeo_core.ColorRgba.new(r, g, b, a),
+            metallic,
+            roughness,
+            density_kg_m3: density,
+        })
+    }
+    out
+}
+
+/// Inserts or updates a custom property in `list`, matching `(name, configuration)` ASCII case-insensitively.
+priv fn upsert_custom_property(mut list: Vec<typeo_core.CustomProperty>, move prop: typeo_core.CustomProperty, overwrite: bool) {
+    let want_name = typeo_core.ascii_lower(prop.name)
+    let want_cfg = match prop.configuration {
+        .Some(c) => typeo_core.ascii_lower(c),
+        .None => "",
+    }
+    for i in 0..list.len() {
+        let cur_cfg = match list[i].configuration {
+            .Some(c) => typeo_core.ascii_lower(c),
+            .None => "",
+        }
+        if typeo_core.ascii_lower(list[i].name) == want_name && cur_cfg == want_cfg {
+            if overwrite {
+                let _ = std.mem.replace(mut list[i], move prop)
+            }
+            return
+        }
+    }
+    list.push(move prop)
+}
+
+/// Merges `[MS-OLEPS]` property sets (`SummaryInformation`, `UserDefinedProperties`) into `meta`,
+/// keeping existing XML-derived values when already populated.
+pub fn merge_ole_properties(ole_props: [typeo_core.PropertySet], mut meta: typeo_core.DocumentMeta) {
+    for ps in ole_props {
+        meta.property_sets.push(ps.clone())
+        let f = typeo_core.ascii_lower(ps.fmtid)
+        if f == FMTID_SUMMARY_LOWER || f == FMTID_SUMMARY_BARE {
+            for e in ps.entries {
+                if e.id == 2u32 && meta.title is .None {
+                    meta.title = .Some(e.value.display_text())
+                } else if e.id == 3u32 && meta.subject is .None {
+                    meta.subject = .Some(e.value.display_text())
+                } else if e.id == 4u32 && meta.author is .None {
+                    meta.author = .Some(e.value.display_text())
+                } else if e.id == 5u32 && meta.keywords is .None {
+                    meta.keywords = .Some(e.value.display_text())
+                } else if e.id == 6u32 && meta.comments is .None {
+                    meta.comments = .Some(e.value.display_text())
+                } else if e.id == 8u32 && meta.last_author is .None {
+                    meta.last_author = .Some(e.value.display_text())
+                } else if e.id == 12u32 && meta.created_filetime is .None {
+                    if e.value is .Filetime(ft) { meta.created_filetime = .Some(ft) }
+                } else if e.id == 13u32 && meta.modified_filetime is .None {
+                    if e.value is .Filetime(ft) { meta.modified_filetime = .Some(ft) }
+                }
+            }
+        } else if f == FMTID_USER_LOWER || f == FMTID_USER_BARE {
+            for e in ps.entries {
+                if e.name is .Some(nm) {
+                    upsert_custom_property(
+                        mut meta.custom_properties,
+                        typeo_core.CustomProperty { name: nm.clone(), value: e.value.clone(), configuration: .None },
+                        false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Extracts a `Config-<N>` index from a stream path (e.g., `Contents/Config-0-Partition` -> `.Some(0)`).
+pub fn parse_config_index_from_path(path: str) -> Option<u32> {
+    let low = typeo_core.ascii_lower(path)
+    let pos: Option<u64> = try { .Some(low.find("config-")?) } catch { std.NotFound => .None }
+    let .Some(p) = pos else { return .None }
+    if p > 0u64 {
+        let prev = low.byte(p - 1u64)
+        if prev != '/' && prev != '\\' && prev != '_' { return .None }
+    }
+    let .Some((idx, end)) = parse_leading_u32(low, p + 7u64) else { return .None }
+    if end < low.len() {
+        let next = low.byte(end)
+        if next != '-' && next != '/' && next != '.' { return .None }
+    }
+    .Some(idx)
+}
+
+/// Scans `swXmlContents/KeyWords` for `<Configuration SourceIndex="..." id="..."/>` mappings.
+priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let .Some(bs) = archive.get_bytes_ci("swXmlContents/KeyWords") else { return out }
+    let doc: XmlDoc = try {
+        parse_xml("swXmlContents/KeyWords", bs)?
+    } catch {
+        typeo_core.ParseError.InvalidXml { detail, .. } => {
+            diag.push(typeo_core.Diagnostic.warn("sw.keywords_xml_invalid", detail).with_stream("swXmlContents/KeyWords"))
+            return out
+        },
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => return out,
+    }
+    for cid in doc.find_all_local_ci("configuration") {
+        let .Some(cnode) = doc.node_view(cid) else { continue }
+        if cnode.attr_local_ci("id") is .Some(id_s) {
+            if cnode.attr_local_ci("sourceindex") is .Some(src_s) {
+                let id_v: Option<u32> = try { .Some(std.num.parse_u64(id_s.to_owned())?.to_u32()) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow => .None,
+                }
+                let src_v: Option<u32> = try { .Some(std.num.parse_u64(src_s.to_owned())?.to_u32()) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow => .None,
+                }
+                if id_v is .Some(id_n) {
+                    if src_v is .Some(src_n) {
+                        out.push((id_n, src_n))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Discovers configurations from stream names and resolves their display names using priority:
+/// `comp_configs` -> `cutlist` -> `Config-<N>-Properties.xml` -> `ISolidWorksInformation.xml` -> `"Config-<N>"`.
+pub fn discover_configurations(
+    archive: typeo_core.ContainerArchive,
+    comp_configs: [(u32, str)],
+    info_config_name: Option<str>,
+    mut diag: typeo_core.DiagnosticLog,
+) -> (Vec<ConfigInfo>, Vec<typeo_core.CustomProperty>, Option<str>) {
+    let indices: Vec<u32> = []
+    for entry in archive.entries_view() {
+        if parse_config_index_from_path(entry.path) is .Some(idx) {
+            if !indices.contains(idx) {
+                indices.push(idx)
+            }
+        }
+    }
+    for pair in comp_configs {
+        if !indices.contains(pair.0) {
+            indices.push(pair.0)
+        }
+    }
+    indices.sort()
+    if indices.is_empty() {
+        indices.push(0u32)
+    }
+
+    let kw_map = parse_keywords_config_map(archive, mut diag)
+    let configs: Vec<ConfigInfo> = []
+    let all_cfg_props: Vec<typeo_core.CustomProperty> = []
+
+    for idx in indices {
+        let resolved: str = ""
+        // 1. From COMPINSTANCETREE
+        for pair in comp_configs {
+            if pair.0 == idx && !pair.1.is_empty() {
+                resolved = pair.1.clone()
+                break
+            }
+        }
+        // 2. From Config-<N>-Cutlist-Properties.xml
+        let cutlist_path = "docProps/Config-${idx}-Cutlist-Properties.xml"
+        if archive.get_bytes_ci(cutlist_path) is .Some(cb) {
+            let items = parse_cutlist_xml(cutlist_path, cb, mut diag)
+            if resolved.is_empty() && !items.is_empty() && !items[0].configuration.is_empty() {
+                resolved = items[0].configuration.clone()
+            }
+        }
+        // 3. From Config-<N>-Properties.xml
+        let prop_path = "docProps/Config-${idx}-Properties.xml"
+        let cfg_props: Vec<typeo_core.CustomProperty> = if archive.get_bytes_ci(prop_path) is .Some(pb) {
+            let tmp_name = if resolved.is_empty() { "Config-${idx}" } else { resolved.clone() }
+            let ps = parse_custom_properties_xml(prop_path, pb, .Some(tmp_name), mut diag)
+            if resolved.is_empty() {
+                for p in ps {
+                    if typeo_core.ascii_lower(p.name) == "configuration" {
+                        let candidate = p.value.display_text().trim()
+                        if !candidate.is_empty() {
+                            resolved = candidate
+                            break
+                        }
+                    }
+                }
+            }
+            ps
+        } else {
+            []
+        }
+        // 4. From ISolidWorksInformation.xml for config 0
+        if resolved.is_empty() && idx == 0u32 {
+            if info_config_name is .Some(nm) {
+                resolved = nm.clone()
+            }
+        }
+        // 5. Fallback "Config-<N>"
+        if resolved.is_empty() {
+            resolved = "Config-${idx}"
+        }
+        for p in cfg_props {
+            upsert_custom_property(
+                mut all_cfg_props,
+                typeo_core.CustomProperty { name: p.name.clone(), value: p.value.clone(), configuration: .Some(resolved.clone()) },
+                true,
+            )
+        }
+        let src_idx: Option<u32> = for kv in kw_map {
+            if kv.0 == idx { break .Some(kv.1) }
+        } else {
+            .None
+        }
+        configs.push(ConfigInfo { index: idx, name: move resolved, source_index: src_idx })
+    }
+
+    let active: Option<str> = if info_config_name is .Some(nm) {
+        .Some(nm.clone())
+    } else if !configs.is_empty() {
+        .Some(configs[0].name.clone())
+    } else {
+        .None
+    }
+    (configs, all_cfg_props, active)
+}

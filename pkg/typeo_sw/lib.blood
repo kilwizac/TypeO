@@ -1,11 +1,141 @@
-/// SOLIDWORKS document streams, `[MS-OLEPS]` property sets, XML manifests, thumbnails,
-/// tessellation, and assembly tree decoders (Stage 2 implementation target).
+/// SOLIDWORKS document streams, dual-era metadata/properties, preview thumbnails, XML manifests,
+/// assembly hierarchy/BOM, embedded Parasolid XT unpacking, and tessellation decoders.
+/// Pure Blood (`caps: []`, zero FFI), decoupled from `typeo_container` via `typeo_core`.
 namespace typeo_sw
 
-/// Extracts high-level document metadata from a parsed [[typeo_core.ContainerArchive]].
-/// Stage 1 stub — full stream decoding lands in Stage 2.
-pub fn inspect_meta(archive: typeo_core.ContainerArchive, path_hint: str) -> typeo_core.DocumentMeta {
-    let meta = typeo_core.DocumentMeta.new(typeo_core.SwFileKind.from_path(path_hint), archive.kind)
+/// Complete best-effort parsed representation of a native SOLIDWORKS document
+/// (`.SLDPRT`, `.SLDASM`, or `.SLDDRW`).
+@derive(Eq, Show)
+pub struct SwDocument {
+    pub meta: typeo_core.DocumentMeta
+    pub thumbnail: Option<typeo_core.Thumbnail>
+    pub scene: typeo_core.SceneIR
+    pub bom: typeo_core.BomReport
+    pub external_refs: Vec<str>
+    pub parasolid_blobs: Vec<ExtractedParasolid>
+    pub diagnostics: typeo_core.DiagnosticLog
+}
+
+/// Parses a SOLIDWORKS document from an already-unpacked [[typeo_core.ContainerArchive]] and
+/// optional `[MS-OLEPS]` property sets (`ole_props`), collecting structured diagnostics rather
+/// than failing hard on partial or unfamiliar streams.
+pub fn parse_document(
+    archive: typeo_core.ContainerArchive,
+    ole_props: [typeo_core.PropertySet],
+    file_path: str,
+) -> SwDocument {
+    let diag = typeo_core.DiagnosticLog.new()
+    for d in archive.diagnostics.entries_view() {
+        diag.push(d.clone())
+    }
+
+    let file_kind = detect_file_kind(archive, file_path)
+    let meta = typeo_core.DocumentMeta.new(file_kind, archive.kind)
     meta.stream_count = archive.stream_count()
-    meta
+    meta.version = detect_version(archive, ole_props, mut diag)
+
+    // 1. Parse modern XML metadata streams (`docProps/*`, `swXmlContents/MATERIALTREE`)
+    if archive.get_bytes_ci("docProps/core.xml") is .Some(core_bytes) {
+        parse_core_xml(core_bytes, mut meta, mut diag)
+    }
+
+    let info_cfg_name: Option<str> = .None
+    if archive.get_bytes_ci("docProps/ISolidWorksInformation.xml") is .Some(info_bytes) {
+        let (cfg_opt, _mass_opt, _info_props) = parse_sw_info_xml(info_bytes, mut diag)
+        info_cfg_name = cfg_opt
+    }
+
+    if archive.get_bytes_ci("docProps/custom.xml") is .Some(custom_bytes) {
+        let file_props = parse_custom_properties_xml("docProps/custom.xml", custom_bytes, .None, mut diag)
+        for p in move file_props {
+            meta.custom_properties.push(move p)
+        }
+    }
+
+    if archive.get_bytes_ci("swXmlContents/MATERIALTREE") is .Some(mat_bytes) {
+        meta.materials = parse_material_tree(mat_bytes, mut diag)
+    }
+
+    // 2. Parse assembly hierarchy (`swXmlContents/COMPINSTANCETREE`) if present
+    let tree_opt: Option<AssemblyTree> = if archive.get_bytes_ci("swXmlContents/COMPINSTANCETREE") is .Some(comp_bytes) {
+        parse_comp_instance_tree(comp_bytes, .None, mut diag)
+    } else {
+        .None
+    }
+
+    // 3. Discover configurations & merge config-level XML + OLE properties
+    let comp_configs: Vec<(u32, str)> = if tree_opt is .Some(tree) {
+        tree.top_configs.clone()
+    } else {
+        []
+    }
+    let (configs, cfg_props, active_cfg) = discover_configurations(
+        archive,
+        comp_configs.view_of(),
+        info_cfg_name,
+        mut diag,
+    )
+    for cfg in configs {
+        meta.configurations.push(cfg.name.clone())
+    }
+    meta.active_configuration = active_cfg
+    for p in move cfg_props {
+        meta.custom_properties.push(move p)
+    }
+    merge_ole_properties(ole_props, mut meta)
+
+    // 4. Extract preview thumbnail (with wrapper-byte PNG scan)
+    let active_idx: u32 = if tree_opt is .Some(tree) {
+        tree.active_config_id
+    } else if !configs.is_empty() {
+        configs[0].index
+    } else {
+        0u32
+    }
+    let thumbnail = extract_thumbnail(archive, active_idx, mut diag)
+    if thumbnail is .Some(thumb) {
+        meta.has_thumbnail = true
+        meta.thumbnail_format = .Some(thumb.format)
+        meta.thumbnail_bytes_len = thumb.bytes.len()
+    }
+
+    // 5. Extract external references & build BOM
+    let tree_view: Option<view AssemblyTree> = match tree_opt {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let external_refs = extract_external_references(archive, tree_view)
+    for r in external_refs {
+        meta.external_references.push(r.clone())
+    }
+    let doc_name = if !file_path.is_empty() { path_basename(file_path) } else { "document" }
+    let bom = build_bom(doc_name, tree_view, external_refs.view_of(), mut diag)
+
+    // 6. Locate & unpack embedded Parasolid XT payloads (with LocalBodies fallback)
+    let parasolid_blobs = extract_parasolid_blobs(archive, configs.view_of(), mut diag)
+
+    // 7. Decode cached tessellations & assemble SceneIR
+    let scene = build_scene(archive, meta.materials.view_of(), tree_view, doc_name, mut diag)
+
+    // Copy final diagnostics into meta summary as well
+    for d in diag.entries_view() {
+        meta.diagnostics.push(d.clone())
+    }
+
+    SwDocument {
+        meta: move meta,
+        thumbnail: move thumbnail,
+        scene: move scene,
+        bom: move bom,
+        external_refs: move external_refs,
+        parasolid_blobs: move parasolid_blobs,
+        diagnostics: move diag,
+    }
+}
+
+/// Convenience entry point returning only [[typeo_core.DocumentMeta]] (used by `app` CLI inspect).
+pub fn inspect_meta(archive: typeo_core.ContainerArchive, path_hint: str) -> typeo_core.DocumentMeta {
+    let empty_props: [typeo_core.PropertySet; 0] = []
+    let doc = parse_document(archive, empty_props, path_hint)
+    doc.meta
 }

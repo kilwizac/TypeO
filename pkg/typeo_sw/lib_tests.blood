@@ -1,0 +1,97 @@
+namespace typeo_sw
+
+test "parse_document end-to-end on synthetic SW 2024 part archive" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("_MO_VERSION_17000/Contents/Config-0-ModelHeader", [0u8, 1u8], false)
+
+    let core_xml = "<cp:coreProperties><dc:title>Motor Mount</dc:title><dc:creator>Engineer</dc:creator></cp:coreProperties>"
+    let core_vec: Vec<u8> = std.bytes.of_str(core_xml)
+    a.add_stream("docProps/core.xml", move core_vec, false)
+
+    let info_xml = "<Properties><property name=\"SW-Configuration Name\"><vt:lpwstr>Default</vt:lpwstr></property></Properties>"
+    let info_vec: Vec<u8> = std.bytes.of_str(info_xml)
+    a.add_stream("docProps/ISolidWorksInformation.xml", move info_vec, false)
+
+    let mat_raw: Vec<u8> = [0x56u8]
+    mat_raw.append_copy(b"<materials><material name=\"304 Stainless\" database=\"solidworks materials.sldmat\"><shaders><pwshader2 rgb=\"0.7 0.72 0.74\" metallic=\"0.9\" roughness=\"0.2\"/></shaders><physicalproperties><DENS value=\"8000\"/></physicalproperties></material></materials>")
+    a.add_stream("swXmlContents/MATERIALTREE", move mat_raw, false)
+
+    // PreviewPNG with 4 wrapper bytes
+    let png = std.bytes.Writer.new()
+    png.push_u32_le(16u32)
+    png.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    png.push_bytes([0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8])
+    a.add_stream("PreviewPNG", png.into_vec(), false)
+
+    // Embedded Parasolid partition blob
+    let ps_raw = b"PS\x00\x00\x00\x16Parasolid (partition)!"
+    let z_ps = std.compress.deflate.deflate_zlib(ps_raw)
+    let part_w = std.bytes.Writer.new()
+    part_w.push_u32_le((16u64 + 8u64 + z_ps.len()).to_u32())
+    part_w.push_bytes(PARASOLID_BLOB_GUID)
+    part_w.push_u32_le(ps_raw.len().to_u32())
+    part_w.push_u32_le(z_ps.len().to_u32())
+    part_w.push_bytes(z_ps.view_of())
+    a.add_stream("Contents/Config-0-Partition", part_w.into_vec(), true)
+
+    // FaceTessellations
+    a.add_stream("FaceTessellations", build_synthetic_face_tess("MotorMount.SLDPRT"), false)
+
+    let empty_ole: [typeo_core.PropertySet; 0] = []
+    let doc = parse_document(a, empty_ole, "cad/MotorMount.SLDPRT")
+    assert doc.meta.file_kind == typeo_core.SwFileKind.Part
+    assert doc.meta.version.major_year == 2024u32
+    assert doc.meta.title == .Some("Motor Mount")
+    assert doc.meta.active_configuration == .Some("Default")
+    assert doc.meta.materials.len() == 1u64
+    assert doc.meta.has_thumbnail
+    assert doc.thumbnail is .Some(_)
+    assert doc.parasolid_blobs.len() == 1u64
+    assert doc.parasolid_blobs[0].bytes.view_of().eq(ps_raw)
+    assert doc.scene.meshes.len() == 1u64
+    assert doc.scene.meshes[0].material_index == .Some(0u32)
+    assert doc.scene.total_triangles() == 3u64
+
+    // Meta summary JSON round-trip works cleanly
+    let j = std.json.encode(doc.meta)
+    let decoded = std.json.decode<typeo_core.DocumentMeta>(j)?
+    assert decoded.title == .Some("Motor Mount")
+
+    // inspect_meta compatibility wrapper works cleanly
+    let m2 = inspect_meta(a, "cad/MotorMount.SLDPRT")
+    assert m2.version.major_year == 2024u32
+}
+
+test "parse_document end-to-end on synthetic SW 2024 assembly archive" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("_MO_VERSION_17000/Contents/Config-0", [0u8], false)
+
+    let comp: Vec<u8> = [0x56u8]
+    comp.append_copy(b"<swSolidWorks><swHeader>")
+    comp.append_copy(b"<swFile id=\"f0\" swPath=\"C:\\Proj\\Drive.SLDASM\" />")
+    comp.append_copy(b"<swFile id=\"f1\" swPath=\"C:\\Proj\\Parts\\Bracket.SLDPRT\" />")
+    comp.append_copy(b"</swHeader><swModelList>")
+    comp.append_copy(b"<swModel id=\"m0\" swFileRef=\"f0\" swConfigurationId=\"0\" swConfigurationName=\"AsBuilt\" swMostRecentConfiguration=\"YES\">")
+    comp.append_copy(b"<swReference swName=\"Bracket-1\" swModelRef=\"m1\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 1 0 0 0 1 0.25 0 0 1 0 0 0\" />")
+    comp.append_copy(b"<swReference swName=\"Bracket-2\" swModelRef=\"m1\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 1 0 0 0 1 -0.25 0 0 1 0 0 0\" />")
+    comp.append_copy(b"</swModel>")
+    comp.append_copy(b"<swModel id=\"m1\" swFileRef=\"f1\" swConfigurationId=\"0\" swConfigurationName=\"Default\" />")
+    comp.append_copy(b"</swModelList></swSolidWorks>")
+    a.add_stream("swXmlContents/COMPINSTANCETREE", move comp, false)
+    a.add_stream("FaceTessellations", build_synthetic_face_tess("Bracket.SLDPRT"), false)
+
+    let empty_ole: [typeo_core.PropertySet; 0] = []
+    let doc = parse_document(a, empty_ole, "Drive.SLDASM")
+    assert doc.meta.file_kind == typeo_core.SwFileKind.Assembly
+    assert doc.bom.total_instances == 2u32
+    assert doc.bom.unique_parts == 1u32
+    assert doc.bom.items[0].quantity == 2u32
+    assert doc.external_refs.len() == 1u64
+    assert doc.scene.root_nodes.len() == 1u64
+    // Root node has 2 child instance nodes, both referencing mesh 0 ("Bracket")
+    let root = doc.scene.nodes[doc.scene.root_nodes[0].to_u64()].clone()
+    assert root.children.len() == 2u64
+    let c0 = doc.scene.nodes[root.children[0].to_u64()].clone()
+    assert c0.mesh_indices.len() == 1u64 && c0.mesh_indices[0] == 0u32
+    assert c0.transform.transform_point(typeo_core.VEC3_ZERO).approx_eq(typeo_core.Vec3.new(0.25f64, 0.0f64, 0.0f64), 1.0e-12f64)
+}

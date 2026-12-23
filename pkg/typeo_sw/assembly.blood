@@ -1,0 +1,758 @@
+/// SOLIDWORKS assembly hierarchy (`swXmlContents/COMPINSTANCETREE`), 16-double `swTransform`
+/// decoding, `ExternalReferences` UTF-16LE extraction, Windows->POSIX path resolution, and
+/// `typeo_core.BomReport` construction.
+namespace typeo_sw
+
+/// One component occurrence in a parsed SOLIDWORKS assembly hierarchy.
+/// Child instances are indexed into [[AssemblyTree.instances]].
+@derive(Eq, Show)
+pub struct AssemblyInstance {
+    pub name: str
+    pub model_ref: str
+    pub file_path: str
+    pub config_name: str
+    pub component_ref: str = ""
+    pub transform: typeo_core.Mat4 = typeo_core.Mat4.identity()
+    pub suppressed: bool = false
+    pub hidden: bool = false
+    pub exclude_from_bom: bool = false
+    pub children: Vec<u32> = []
+}
+
+/// Parsed assembly hierarchy from `swXmlContents/COMPINSTANCETREE`.
+@derive(Eq, Show)
+pub struct AssemblyTree {
+    pub top_file_path: str = ""
+    pub active_config_name: str = ""
+    pub active_config_id: u32 = 0u32
+    /// `(file_id, raw_sw_path)` entries from `<swHeader>/<swFile>`.
+    pub files: Vec<(str, str)> = []
+    /// `(config_id, config_name)` entries discovered on top-level `<swModel>` nodes.
+    pub top_configs: Vec<(u32, str)> = []
+    pub instances: Vec<AssemblyInstance> = []
+    pub root_instances: Vec<u32> = []
+}
+
+/// Domain-separated SipKey for pure `caps: []` assembly/BOM lookup tables.
+priv const SW_ASM_SIP_KEY: [u8; 16] = [
+    0x54u8, 0x79u8, 0x70u8, 0x65u8, 0x4Fu8, 0x53u8, 0x57u8, 0x41u8,
+    0x53u8, 0x4Du8, 0x42u8, 0x4Fu8, 0x4Du8, 0x32u8, 0x30u8, 0x32u8,
+]
+
+priv fn sw_secure_map<V>() -> std.SecureMap<str, V> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(SW_ASM_SIP_KEY))
+}
+
+priv fn parse_sw_bool(val: str) -> bool {
+    let low = typeo_core.ascii_lower(val.trim())
+    low == "yes" || low == "true" || low == "1"
+}
+
+/// Parses a SOLIDWORKS 16-double `swTransform` attribute string into a row-major `Mat4` (meters).
+///
+/// Standard SOLIDWORKS `IMathTransform.ArrayData` layout:
+/// - `arr[0..9]`: 3x3 rotation/basis (`[r00, r10, r20, r01, r11, r21, r02, r12, r22]`)
+/// - `arr[9..12]`: translation `(tx, ty, tz)` in meters
+/// - `arr[12]`: uniform scale (treated as `1.0` if `0.0`)
+/// - `arr[13..15]`: unused (`0, 0, 0`)
+///
+/// If an input instead uses standard homogeneous 4x4 row-major layout (`arr[15] != 0.0 && arr[12] == 0.0`),
+/// it is decoded via `Mat4.from_array`.
+pub fn parse_sw_transform(text: str) -> Option<typeo_core.Mat4> {
+    let nums = parse_f64_list(text)
+    if nums.len() < 16u64 { return .None }
+    let arr: [f64; 16] = [
+        nums[0], nums[1], nums[2], nums[3],
+        nums[4], nums[5], nums[6], nums[7],
+        nums[8], nums[9], nums[10], nums[11],
+        nums[12], nums[13], nums[14], nums[15],
+    ]
+    if arr[15] != 0.0f64 && arr[12] == 0.0f64 && arr[13] == 0.0f64 && arr[14] == 0.0f64 {
+        .Some(typeo_core.Mat4.from_array(arr))
+    } else {
+        .Some(typeo_core.Mat4.from_sw_transform(arr))
+    }
+}
+
+priv struct SwModelRecord {
+    id: str
+    node_id: u32
+    file_ref: str
+    config_id: u32
+    config_name: str
+    most_recent: bool
+    has_refs: bool
+}
+
+/// Recursively expands `<swReference>` children of `model_node_id` into `tree.instances`,
+/// guarding against cyclic `swModelRef` graphs via `ancestors`.
+priv fn collect_model_references(
+    doc: XmlDoc,
+    model_node_id: u32,
+    models: [SwModelRecord],
+    model_index: std.SecureMap<str, u64>,
+    file_map: std.SecureMap<str, str>,
+    mut ancestors: Vec<str>,
+    mut tree: AssemblyTree,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let ref_ids = doc.children_named_ci(model_node_id, "swreference")
+    for rid in ref_ids {
+        let .Some(rnode) = doc.node_view(rid) else { continue }
+        let inst_name = if rnode.attr_local_ci("swname") is .Some(v) { v.to_owned() } else { "" }
+        let model_ref = if rnode.attr_local_ci("swmodelref") is .Some(v) { v.to_owned() } else { "" }
+        let comp_ref = if rnode.attr_local_ci("swcomponentreference") is .Some(v) { v.to_owned() } else { "" }
+
+        // Look up referenced model record for default file path & config name
+        let ref_model_idx: Option<u64> = if !model_ref.is_empty() {
+            model_index.get_cloned_str(model_ref)
+        } else {
+            .None
+        }
+        let file_path: str = if ref_model_idx is .Some(mi) {
+            let fref = models[mi].file_ref.clone()
+            if file_map.get_view_str(fref) is .Some(fp) { fp.to_owned() } else { "" }
+        } else {
+            ""
+        }
+        let model_cfg_name: str = if ref_model_idx is .Some(mi) {
+            models[mi].config_name.clone()
+        } else {
+            ""
+        }
+
+        // §8 quirk: missing `swSuppressed` attribute means SOLIDWORKS wrote an abbreviated
+        // suppressed component entry!
+        let has_suppressed_attr = rnode.attr_local_ci("swsuppressed") is .Some(_)
+        let suppressed: bool = if rnode.attr_local_ci("swsuppressed") is .Some(sv) {
+            parse_sw_bool(sv.to_owned())
+        } else {
+            true
+        }
+        let hidden: bool = if rnode.attr_local_ci("swhidden") is .Some(hv) {
+            parse_sw_bool(hv.to_owned())
+        } else {
+            !has_suppressed_attr
+        }
+        let exclude_from_bom: bool = if rnode.attr_local_ci("swexcludefrombom") is .Some(ev) {
+            parse_sw_bool(ev.to_owned())
+        } else {
+            !has_suppressed_attr
+        }
+
+        let cfg_name: str = if rnode.attr_local_ci("swconfigurationname") is .Some(cv) {
+            let s = cv.to_owned()
+            if s.is_empty() { model_cfg_name } else { s }
+        } else {
+            model_cfg_name
+        }
+
+        let xform: typeo_core.Mat4 = if rnode.attr_local_ci("swtransform") is .Some(tv) {
+            if parse_sw_transform(tv.to_owned()) is .Some(m) {
+                m
+            } else {
+                if !suppressed {
+                    diag.push(
+                        typeo_core.Diagnostic.warn("sw.bad_transform", "malformed swTransform on '$inst_name'; defaulting to identity")
+                            .with_stream("swXmlContents/COMPINSTANCETREE"),
+                    )
+                }
+                typeo_core.Mat4.identity()
+            }
+        } else {
+            typeo_core.Mat4.identity()
+        }
+
+        // Expand nested sub-assembly references if referenced model has `<swReference>` children
+        let child_indices: Vec<u32> = if ref_model_idx is .Some(mi) {
+            if models[mi].has_refs {
+                if ancestors.contains(model_ref) {
+                    diag.push(
+                        typeo_core.Diagnostic.warn("sw.asm_cycle", "cyclic swModelRef '$model_ref' detected; stopping recursion")
+                            .with_stream("swXmlContents/COMPINSTANCETREE"),
+                    )
+                    []
+                } else {
+                    let saved = ancestors.len()
+                    ancestors.push(model_ref.clone())
+                    let kids = collect_model_references(
+                        doc,
+                        models[mi].node_id,
+                        models,
+                        model_index,
+                        file_map,
+                        mut ancestors,
+                        mut tree,
+                        mut diag,
+                    )
+                    ancestors.truncate(saved)
+                    kids
+                }
+            } else {
+                []
+            }
+        } else {
+            []
+        }
+
+        let inst_idx: u32 = tree.instances.len().to_u32()
+        tree.instances.push(AssemblyInstance {
+            name: move inst_name,
+            model_ref: move model_ref,
+            file_path: move file_path,
+            config_name: move cfg_name,
+            component_ref: move comp_ref,
+            transform: move xform,
+            suppressed,
+            hidden,
+            exclude_from_bom,
+            children: move child_indices,
+        })
+        out.push(inst_idx)
+    }
+    out
+}
+
+/// Parses `swXmlContents/COMPINSTANCETREE` into a structured [[AssemblyTree]].
+/// Selects the top-level `<swModel>` matching `config_index` (or `swMostRecentConfiguration="YES"`
+/// when `.None`) and `swFileRef == top_file_id` per §3.4.
+pub fn parse_comp_instance_tree(
+    bytes: [u8],
+    config_index: Option<u32>,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<AssemblyTree> {
+    let doc: XmlDoc = try {
+        parse_xml("swXmlContents/COMPINSTANCETREE", bytes)?
+    } catch {
+        typeo_core.ParseError.InvalidXml { detail, .. } => {
+            diag.push(typeo_core.Diagnostic.warn("sw.comp_tree_xml_invalid", detail).with_stream("swXmlContents/COMPINSTANCETREE"))
+            return .None
+        },
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => return .None,
+    }
+
+    let tree = AssemblyTree {}
+    let file_map: std.SecureMap<str, str> = sw_secure_map()
+    let top_file_id: str = ""
+
+    // 1. Collect <swFile> entries from <swHeader>
+    for fid in doc.find_all_local_ci("swfile") {
+        let .Some(fnode) = doc.node_view(fid) else { continue }
+        let .Some(id_v) = fnode.attr_local_ci("id") else { continue }
+        let id = id_v.to_owned()
+        let path = if fnode.attr_local_ci("swpath") is .Some(pv) { pv.to_owned() } else { "" }
+        if top_file_id.is_empty() {
+            top_file_id = id.clone()
+            tree.top_file_path = path.clone()
+        }
+        tree.files.push((id.clone(), path.clone()))
+        file_map.insert(move id, move path)
+    }
+
+    // 2. Collect <swModel> entries from <swModelList>
+    let models: Vec<SwModelRecord> = []
+    let model_index: std.SecureMap<str, u64> = sw_secure_map()
+    for mid in doc.find_all_local_ci("swmodel") {
+        let .Some(mnode) = doc.node_view(mid) else { continue }
+        let id = if mnode.attr_local_ci("id") is .Some(v) { v.to_owned() } else { "" }
+        let file_ref = if mnode.attr_local_ci("swfileref") is .Some(v) { v.to_owned() } else { "" }
+        let cfg_id: u32 = if mnode.attr_local_ci("swconfigurationid") is .Some(v) {
+            try { std.num.parse_u64(v.to_owned())?.to_u32() } catch {
+                std.Malformed { .. } => 0u32,
+                std.Overflow => 0u32,
+            }
+        } else {
+            0u32
+        }
+        let cfg_name = if mnode.attr_local_ci("swconfigurationname") is .Some(v) { v.to_owned() } else { "" }
+        let most_recent = if mnode.attr_local_ci("swmostrecentconfiguration") is .Some(v) {
+            parse_sw_bool(v.to_owned())
+        } else {
+            false
+        }
+        let has_refs = !doc.children_named_ci(mid, "swreference").is_empty()
+        if !top_file_id.is_empty() && file_ref == top_file_id && !cfg_name.is_empty() {
+            tree.top_configs.push((cfg_id, cfg_name.clone()))
+        }
+        let rec_idx = models.len()
+        if !id.is_empty() {
+            model_index.insert(id.clone(), rec_idx)
+        }
+        models.push(SwModelRecord {
+            id: move id,
+            node_id: mid,
+            file_ref: move file_ref,
+            config_id: cfg_id,
+            config_name: move cfg_name,
+            most_recent,
+            has_refs,
+        })
+    }
+
+    // 3. Pick active top-level model matching top_file_id + requested/recent configuration + refs
+    let chosen: Option<u64> = .None
+    for i in 0..models.len() {
+        let m = models.get_view(i)
+        if m is .Some(rec) {
+            if !rec.has_refs { continue }
+            let is_top = top_file_id.is_empty() || rec.file_ref == top_file_id
+            if !is_top { continue }
+            if config_index is .Some(want) {
+                if rec.config_id == want {
+                    chosen = .Some(i)
+                    break
+                }
+            } else if rec.most_recent {
+                chosen = .Some(i)
+                break
+            }
+        }
+    }
+    // Fallback: first top-level model with refs
+    if chosen is .None {
+        for i in 0..models.len() {
+            if models[i].has_refs && (top_file_id.is_empty() || models[i].file_ref == top_file_id) {
+                chosen = .Some(i)
+                break
+            }
+        }
+    }
+    // Last fallback: any model with refs
+    if chosen is .None {
+        for i in 0..models.len() {
+            if models[i].has_refs {
+                chosen = .Some(i)
+                break
+            }
+        }
+    }
+
+    if chosen is .Some(ci) {
+        tree.active_config_id = models[ci].config_id
+        tree.active_config_name = models[ci].config_name.clone()
+        let ancestors: Vec<str> = [models[ci].id.clone()]
+        let roots = collect_model_references(
+            doc,
+            models[ci].node_id,
+            models.view_of(),
+            model_index,
+            file_map,
+            mut ancestors,
+            mut tree,
+            mut diag,
+        )
+        tree.root_instances = roots
+    }
+
+    .Some(tree)
+}
+
+/// True if `path` ends with a SOLIDWORKS file extension (`.sldprt`, `.sldasm`, `.slddrw`).
+priv fn is_sw_cad_path(path: str) -> bool {
+    let low = typeo_core.ascii_lower(path)
+    low.ends_with(".sldprt") || low.ends_with(".sldasm") || low.ends_with(".slddrw")
+}
+
+/// Scans an MFC length-prefixed UTF-16LE string (`FF FE FF <u8 unit_count> <2*n UTF-16LE>`) at `pos`.
+pub fn read_mfc_utf16_at(bytes: [u8], pos: u64) -> Option<(str, u64)> {
+    let n = bytes.len()
+    if pos + 4u64 > n { return .None }
+    if bytes[pos] != 0xFFu8 || bytes[pos + 1u64] != 0xFEu8 || bytes[pos + 2u64] != 0xFFu8 {
+        return .None
+    }
+    let ucount: u64 = bytes[pos + 3u64].to_u64()
+    if ucount == 0u64 || ucount == 0xFFu64 { return .None }
+    let byte_len = ucount * 2u64
+    let start = pos + 4u64
+    if start + byte_len > n { return .None }
+    let text = typeo_core.decode_utf16le(bytes[start..start + byte_len])
+    .Some((move text, start + byte_len))
+}
+
+/// Scans binary stream bytes (`ExternalReferences` / `ReferenceData`) for UTF-16LE Windows
+/// drive paths (`C:\...`), UNC paths (`\\server\...`), and MFC-prefixed `.SLD*` paths.
+pub fn scan_external_refs_binary(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.SecureMap<str, u8> = sw_secure_map()
+    let n = bytes.len()
+
+    // Pass 1: MFC length-prefixed UTF-16LE strings (`FF FE FF <len>`)
+    let at: u64 = 0u64
+    while at + 4u64 <= n {
+        if bytes[at] == 0xFFu8 && bytes[at + 1u64] == 0xFEu8 && bytes[at + 2u64] == 0xFFu8 {
+            if read_mfc_utf16_at(bytes, at) is .Some((s, next_pos)) {
+                if is_sw_cad_path(s) {
+                    let key = typeo_core.ascii_lower(s)
+                    if !seen.contains_str(key) {
+                        seen.insert(move key, 1u8)
+                        out.push(move s)
+                    }
+                }
+                at = next_pos
+                continue
+            }
+        }
+        at += 1u64
+    }
+
+    // Pass 2: Raw UTF-16LE Windows drive (`[A-Za-z]:\`) or UNC (`\\`) paths ending in `.sld*`
+    let p: u64 = 0u64
+    while p + 12u64 <= n {
+        let is_drive = ((bytes[p] >= 'A' && bytes[p] <= 'Z') || (bytes[p] >= 'a' && bytes[p] <= 'z'))
+            && bytes[p + 1u64] == 0u8
+            && bytes[p + 2u64] == ':' && bytes[p + 3u64] == 0u8
+            && (bytes[p + 4u64] == '\\' || bytes[p + 4u64] == '/') && bytes[p + 5u64] == 0u8
+        let is_unc = bytes[p] == '\\' && bytes[p + 1u64] == 0u8
+            && bytes[p + 2u64] == '\\' && bytes[p + 3u64] == 0u8
+            && bytes[p + 4u64] >= 0x21u8 && bytes[p + 5u64] == 0u8
+
+        if is_drive || is_unc {
+            let units: Vec<u16> = []
+            let q = p
+            while q + 2u64 <= n && units.len() < 512u64 {
+                let u = std.bytes.load_u16_le(bytes, q)
+                if u < 0x0020u16 || u == 0xFFFFu16 || u == 0xFFFEu16 { break }
+                units.push(u)
+                q += 2u64
+                if units.len() >= 8u64 {
+                    let cand = std.utf16.utf16_to_utf8_lossy(units.view_of())
+                    if is_sw_cad_path(cand) {
+                        let key = typeo_core.ascii_lower(cand)
+                        if !seen.contains_str(key) {
+                            seen.insert(move key, 1u8)
+                            out.push(move cand)
+                        }
+                        break
+                    }
+                }
+            }
+            p = if q > p { q } else { p + 2u64 }
+            continue
+        }
+        p += 1u64
+    }
+    out
+}
+
+/// Extracts and deduplicates all external reference paths from both `COMPINSTANCETREE` and
+/// binary `ExternalReferences` / `ReferenceData` streams.
+pub fn extract_external_references(
+    archive: typeo_core.ContainerArchive,
+    tree_opt: Option<view AssemblyTree>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.SecureMap<str, u8> = sw_secure_map()
+
+    if tree_opt is .Some(tree) {
+        let top_lower = typeo_core.ascii_lower(tree.top_file_path)
+        for pair in tree.files {
+            if pair.1.is_empty() { continue }
+            let key = typeo_core.ascii_lower(pair.1)
+            if key == top_lower { continue }
+            if !seen.contains_str(key) {
+                seen.insert(move key, 1u8)
+                out.push(pair.1.clone())
+            }
+        }
+    }
+
+    for entry in archive.entries_view() {
+        let low = typeo_core.ascii_lower(entry.path)
+        if low.contains("externalreference") || low.contains("referencedata") {
+            if archive.get_bytes(entry.path) is .Some(bs) {
+                let found = scan_external_refs_binary(bs)
+                for p in found {
+                    let key = typeo_core.ascii_lower(p)
+                    if !seen.contains_str(key) {
+                        seen.insert(move key, 1u8)
+                        out.push(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes a Windows or POSIX path to slash-separated relative POSIX form:
+/// replaces `\` with `/`, strips drive letters (`C:/`) and UNC prefixes (`//server/share/`),
+/// and collapses redundant slashes / leading `./`.
+pub fn normalize_windows_path(win_path: str) -> str {
+    let slash = std.bytes.Bytes.with_capacity(win_path.len())
+    let prev_slash = false
+    for i in 0..win_path.len() {
+        let b = win_path.byte(i)
+        let c = if b == '\\' { '/' } else { b }
+        if c == '/' {
+            // Keep leading "//" briefly to detect UNC prefixes
+            if !prev_slash || slash.len() == 1u64 {
+                slash.push_byte('/')
+            }
+            prev_slash = true
+        } else {
+            slash.push_byte(c)
+            prev_slash = false
+        }
+    }
+    let s = slash.to_str() ?? win_path.clone()
+    let start: u64 = 0u64
+
+    // Strip UNC prefix: //server/share/
+    let sb: [u8] = s
+    if s.starts_with("//") {
+        let after_host = sb.find_byte(2u64, sb.len(), '/')
+        if after_host < sb.len() {
+            let after_share = sb.find_byte(after_host + 1u64, sb.len(), '/')
+            start = if after_share < sb.len() { after_share + 1u64 } else { after_host + 1u64 }
+        } else {
+            start = 2u64
+        }
+    } else if s.len() >= 2u64 && s.byte(1u64) == ':' {
+        // Strip Windows drive prefix: C:/ or C:
+        let b0 = s.byte(0u64)
+        if (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') {
+            start = if s.len() >= 3u64 && s.byte(2u64) == '/' { 3u64 } else { 2u64 }
+        }
+    }
+
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1u64
+    }
+    while start + 1u64 < s.len() && s.byte(start) == '.' && s.byte(start + 1u64) == '/' {
+        start += 2u64
+    }
+    let tail: view str = s[start..]
+    tail.to_owned()
+}
+
+/// Returns the filename stem + extension (last component after `/` or `\`).
+pub fn path_basename(path: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    if last_sep is .Some(pos) {
+        let tail: view str = path[pos + 1u64..]
+        tail.to_owned()
+    } else {
+        path.clone()
+    }
+}
+
+/// Returns the filename stem without its final `.ext` suffix.
+pub fn path_stem(path: str) -> str {
+    let base = path_basename(path)
+    let last_dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == '.' { last_dot = .Some(i) }
+    }
+    if last_dot is .Some(pos) && pos > 0u64 {
+        let head: view str = base[0..pos]
+        head.to_owned()
+    } else {
+        base
+    }
+}
+
+/// Joins a base directory and relative POSIX path without duplicating `/`.
+priv fn join_posix(dir: str, rel: str) -> str {
+    if dir.is_empty() || dir == "." { return rel.clone() }
+    if rel.is_empty() { return dir.clone() }
+    let trimmed = if dir.ends_with("/") {
+        let head: view str = dir[0..dir.len() - 1u64]
+        head.to_owned()
+    } else {
+        dir.clone()
+    }
+    "$trimmed/$rel"
+}
+
+/// Generates prioritized POSIX candidate paths under `base_dir` by probing progressively shorter
+/// trailing suffixes of `win_path` (e.g., `base/a/b/Part.SLDPRT`, `base/b/Part.SLDPRT`, `base/Part.SLDPRT`).
+pub fn external_path_candidates(base_dir: str, win_path: str) -> Vec<str> {
+    let norm = normalize_windows_path(win_path)
+    let out: Vec<str> = []
+    if norm.is_empty() { return out }
+    let parts = norm.split("/")
+    for start in 0..parts.len() {
+        let suffix: str = ""
+        for j in start..parts.len() {
+            if j > start { suffix.push("/") }
+            suffix.push(parts[j])
+        }
+        if !suffix.is_empty() {
+            out.push(join_posix(base_dir, suffix))
+        }
+    }
+    out
+}
+
+/// Pure (`caps: []`) Windows->POSIX external reference resolver matching `win_path` relative to
+/// `base_dir` (and optional `search_dirs`) against a caller-supplied list of `available_files`.
+/// Priority: exact candidate match -> ASCII case-insensitive candidate match -> basename CI match.
+pub fn resolve_external_path(
+    base_dir: str,
+    search_dirs: [str],
+    win_path: str,
+    available_files: [str],
+) -> Option<str> {
+    let dirs: Vec<str> = [base_dir.clone()]
+    for sd in search_dirs {
+        dirs.push(sd.clone())
+    }
+
+    let cands: Vec<str> = []
+    for d in dirs {
+        let sub = external_path_candidates(d, win_path)
+        for c in sub {
+            cands.push(c.clone())
+        }
+    }
+
+    // 1. Exact match
+    for c in cands {
+        for avail in available_files {
+            if avail == c { return .Some(avail.clone()) }
+        }
+    }
+    // 2. ASCII case-insensitive full candidate match
+    for c in cands {
+        let cl = typeo_core.ascii_lower(c)
+        for avail in available_files {
+            if typeo_core.ascii_lower(avail) == cl { return .Some(avail.clone()) }
+        }
+    }
+    // 3. Basename case-insensitive fallback
+    let want_base = typeo_core.ascii_lower(path_basename(win_path))
+    if !want_base.is_empty() {
+        for avail in available_files {
+            if typeo_core.ascii_lower(path_basename(avail)) == want_base {
+                return .Some(avail.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Recursively collects BOM entries from an [[AssemblyTree]] with visited cycle protection.
+priv fn accumulate_bom_nodes(
+    tree: AssemblyTree,
+    node_ids: [u32],
+    mut visited: Vec<u32>,
+    mut group_index: std.SecureMap<str, u64>,
+    mut items: Vec<typeo_core.BomItem>,
+    mut total_instances: u32,
+) {
+    for nid in node_ids {
+        if visited.contains(nid) { continue }
+        let .Some(inst) = tree.instances.get_view(nid.to_u64()) else { continue }
+        let saved = visited.len()
+        visited.push(nid)
+
+        let part_name = if !inst.file_path.is_empty() {
+            path_stem(inst.file_path)
+        } else {
+            inst.name.clone()
+        }
+        let cfg = inst.config_name.clone()
+        let key_path = if !inst.file_path.is_empty() {
+            typeo_core.ascii_lower(normalize_windows_path(inst.file_path))
+        } else {
+            typeo_core.ascii_lower(part_name)
+        }
+        let group_key = "${key_path}::${typeo_core.ascii_lower(cfg)}"
+
+        if !inst.exclude_from_bom || inst.suppressed {
+            if group_index.get_cloned_str(group_key) is .Some(idx) {
+                if inst.suppressed {
+                    items[idx].suppressed_count += 1u32
+                } else {
+                    items[idx].quantity += 1u32
+                    total_instances += 1u32
+                }
+            } else {
+                let idx = items.len()
+                let qty: u32 = if inst.suppressed { 0u32 } else { 1u32 }
+                let sup: u32 = if inst.suppressed { 1u32 } else { 0u32 }
+                if !inst.suppressed { total_instances += 1u32 }
+                items.push(typeo_core.BomItem {
+                    item_no: (idx + 1u64).to_u32(),
+                    part_name: move part_name,
+                    config_name: move cfg,
+                    part_path: normalize_windows_path(inst.file_path),
+                    quantity: qty,
+                    suppressed_count: sup,
+                })
+                group_index.insert(move group_key, idx)
+            }
+        }
+
+        if !inst.children.is_empty() && !inst.suppressed {
+            accumulate_bom_nodes(
+                tree,
+                inst.children.view_of(),
+                mut visited,
+                mut group_index,
+                mut items,
+                mut total_instances,
+            )
+        }
+        visited.truncate(saved)
+    }
+}
+
+/// Builds a grouped [[typeo_core.BomReport]] from an optional [[AssemblyTree]], file custom
+/// properties, and external references.
+pub fn build_bom(
+    assembly_name: str,
+    tree_opt: Option<view AssemblyTree>,
+    external_refs: [str],
+    mut diag: typeo_core.DiagnosticLog,
+) -> typeo_core.BomReport {
+    let report = typeo_core.BomReport.new(assembly_name.clone())
+    let .Some(tree) = tree_opt else {
+        for r in external_refs {
+            report.unresolved_references.push(r.clone())
+        }
+        return report
+    }
+
+    if !tree.active_config_name.is_empty() {
+        report.active_configuration = .Some(tree.active_config_name.clone())
+    }
+
+    let group_index: std.SecureMap<str, u64> = sw_secure_map()
+    let items: Vec<typeo_core.BomItem> = []
+    let visited: Vec<u32> = []
+    let total_instances: u32 = 0u32
+
+    accumulate_bom_nodes(
+        tree,
+        tree.root_instances.view_of(),
+        mut visited,
+        mut group_index,
+        mut items,
+        mut total_instances,
+    )
+
+    report.total_instances = total_instances
+    report.unique_parts = items.len().to_u32()
+    report.items = items
+    for r in external_refs {
+        report.unresolved_references.push(normalize_windows_path(r))
+    }
+    for d in diag.entries_view() {
+        report.diagnostics.push(d.clone())
+    }
+    report
+}
