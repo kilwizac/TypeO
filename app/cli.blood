@@ -1,0 +1,98 @@
+/// Command-line schema for TypeO derived via Blood's `std/cli` (`@derive(cli.Command)`).
+namespace typeo
+
+/// Output serialization format for `typeo bom`.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum BomFormat {
+    @cli.Value(case_insensitive: true)
+    Json
+    @cli.Value(case_insensitive: true)
+    Csv
+}
+
+/// Target exchange format for `typeo convert --to <FORMAT>`.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum ExportTarget {
+    @cli.Value(case_insensitive: true)
+    Step
+    @cli.Value(case_insensitive: true)
+    Ap214
+    @cli.Value(case_insensitive: true)
+    Ap242
+    @cli.Value(case_insensitive: true)
+    Glb
+    @cli.Value(case_insensitive: true)
+    Stl
+    @cli.Value(case_insensitive: true)
+    Obj
+    @cli.Value(name: "x_b", alias: "xb", case_insensitive: true)
+    Xb
+    @cli.Value(case_insensitive: true)
+    Json
+}
+
+/// Pure-Blood CAD exchange CLI for native SOLIDWORKS files (`.SLDPRT`, `.SLDASM`, `.SLDDRW`).
+@derive(Eq, Show, cli.Command)
+@cli.Command(
+    name: "typeo",
+    version: "0.1.0",
+    about: "Pure-Blood CAD exchange tool for native SOLIDWORKS files (.SLDPRT, .SLDASM, .SLDDRW)",
+)
+pub enum TypeoCmd {
+    /// Inspect container, SOLIDWORKS version, metadata, properties, meshes, and Parasolid blobs.
+    Inspect {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file (.SLDPRT, .SLDASM, .SLDDRW)")
+        file: cli.RawOperand
+        @cli.Command(long: "json", help: "Print full structured JSON inspection report")
+        json: bool
+    }
+    /// List internal container streams and optionally dump extracted stream bytes to a directory.
+    Streams {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
+        file: cli.RawOperand
+        @cli.Command(long: "json", help: "Print stream listing as JSON")
+        json: bool
+        @cli.Command(long: "dump", value_name: "DIR", help: "Dump all streams into DIR (paths sanitized)")
+        dump: Option<std.path.OsPath>
+    }
+    /// Extract embedded preview thumbnail (`PreviewPNG` or legacy `Preview`) to a file.
+    Thumb {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
+        file: cli.RawOperand
+        @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Output thumbnail file path")
+        out: std.path.OsPath
+    }
+    /// Export assembly Bill of Materials as JSON or CSV.
+    Bom {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file (.SLDASM or .SLDPRT)")
+        file: cli.RawOperand
+        @cli.Command(long: "format", default: "json", help: "BOM output format (json or csv)")
+        format: BomFormat
+        @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write BOM to file instead of stdout")
+        out: Option<std.path.OsPath>
+    }
+    /// Extract embedded Parasolid XT transmit blob(s) (`Config-N-Partition` / `LocalBodies`).
+    ExtractXt {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
+        file: cli.RawOperand
+        @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write first Parasolid transmit blob to OUT")
+        out: Option<std.path.OsPath>
+        @cli.Command(long: "all-dir", value_name: "DIR", help: "Write all extracted Parasolid blobs into DIR")
+        all_dir: Option<std.path.OsPath>
+    }
+    /// Convert a native SOLIDWORKS file to STEP (AP214/AP242), GLB, Binary STL, OBJ+MTL, raw x_b, or JSON.
+    Convert {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
+        file: cli.RawOperand
+        @cli.Command(long: "to", value_name: "FORMAT", help: "Target format: step, ap214, ap242, glb, stl, obj, x_b, json")
+        to: ExportTarget
+        @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Output file path")
+        out: std.path.OsPath
+        @cli.Command(long: "no-yup", help: "Disable Z-up to glTF Y-up conversion for GLB export")
+        no_yup: bool
+        @cli.Command(long: "scale", value_name: "FACTOR", help: "Override output coordinate scale factor")
+        scale: Option<f64>
+        @cli.Command(long: "product-name", value_name: "NAME", help: "Override STEP product name")
+        product_name: Option<str>
+    }
+}

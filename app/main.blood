@@ -1,65 +1,13 @@
 /// TypeO — Pure-Blood CAD exchange CLI for native SOLIDWORKS files (`.SLDPRT`, `.SLDASM`, `.SLDDRW`).
 namespace typeo
 
-/// Inspects a SOLIDWORKS file buffer and returns its JSON metadata summary.
-priv fn inspect_bytes(raw: [u8], path: str) -> str fails { typeo_core.ContainerError } {
-    let archive = typeo_container.open(raw)?
-    let meta = typeo_sw.inspect_meta(archive, path)
-    std.json.encode(meta)
-}
-
+/// Program entry point: parses command-line arguments via Blood's `std/cli` (preserving raw
+/// OS bytes for paths and using zero FFI) and dispatches to the selected TypeO subcommand.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.is_empty() {
-        try {
-            std.sys.Stdio.write_out("typeo 0.1.0 — native SOLIDWORKS CAD exchange tool (pure Blood)\nusage: typeo <file.SLDPRT|SLDASM|SLDDRW>\n")?
-        } catch {
-            std.sys.IoError { .. } => return 1u8,
-        }
-        return 0u8
-    }
-    let path = args[0].clone()
-    let raw = try {
-        std.sys.Fs.read(path)?
+    let cmd = try {
+        cli.try_parse_env_as<TypeoCmd>("typeo", "0.1.0")?
     } catch {
-        std.sys.IoError { kind, path: err_path } => {
-            std.sys.Stdio.eprintln("typeo: io error (${err_path}): ${kind.message()}")
-            return 1u8
-        },
+        u => return cli.report(u),
     }
-    let summary = try {
-        inspect_bytes(raw.view_of(), path)?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("typeo: container error: ${std.text.show(e)}")
-            return 1u8
-        },
-    }
-    try {
-        std.sys.Stdio.write_out("$summary\n")?
-    } catch {
-        std.sys.IoError { .. } => return 1u8,
-    }
-    0u8
-}
-
-test "workspace stub integration wires core, container, sw, parasolid, and export" {
-    let header: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8]
-    let archive = typeo_container.open(header)?
-    assert archive.kind == typeo_core.ContainerKind.ModernSw
-    let meta = typeo_sw.inspect_meta(archive, "demo.SLDPRT")
-    assert meta.file_kind == typeo_core.SwFileKind.Part
-    let model = typeo_parasolid.decode_xt(b"stub")?
-    assert model.units_mm
-    let empty_err = try {
-        let _ = typeo_export.write_step(model)?
-        false
-    } catch {
-        typeo_core.ExportError.EmptyModel => true,
-        typeo_core.ExportError.UnsupportedGeometry { .. }
-        | typeo_core.ExportError.InvalidTopology { .. }
-        | typeo_core.ExportError.InvalidMesh { .. }
-        | typeo_core.ExportError.EncodeFailed { .. } => false,
-    }
-    assert empty_err
+    dispatch_command(move cmd)
 }

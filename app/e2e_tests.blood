@@ -1,0 +1,933 @@
+/// End-to-end integration tests for the TypeO CLI and full pure-Blood SOLIDWORKS exchange pipeline:
+/// - CLI flag/subcommand parsing & dump path sanitization
+/// - Complete synthetic SW 2024 Modern Container `.SLDPRT` (ROL + raw DEFLATE + CRC-32 + XML +
+///   PreviewPNG + FaceTessellations + GUID/zlib/BIG-ENDIAN Parasolid `PS\0\0` 100x50x25mm solid box
+///   with `SDL/TYSA_COLOUR` -> STEP AP242/AP214, GLB, Binary STL, OBJ+MTL, PNG, JSON)
+/// - Complete synthetic OLE2 MS-CFB v3 `.SLDASM` (`[MS-OLEPS]` SummaryInformation + dual-section
+///   DocumentSummaryInformation/UserDefinedProperties + COMPINSTANCETREE + ExternalReferences +
+///   FaceTessellations -> BOM CSV/JSON + GLB hierarchy)
+/// - Full CLI command execution via `provide { std.sys.MemFs, std.sys.Stdio.Null }`
+namespace typeo
+
+// -----------------------------------------------------------------------------
+// Synthetic SW 2024 Modern Container + Parasolid PS\0\0 Box + FaceTess Builder
+// -----------------------------------------------------------------------------
+
+priv const E2E_MODERN_MARKER: [u8; 6] = [0x14u8, 0x00u8, 0x06u8, 0x00u8, 0x08u8, 0x00u8]
+priv const E2E_CFB_MAGIC: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+priv const E2E_FMTID_SUMMARY: [u8; 16] = [
+    0xE0u8, 0x85u8, 0x9Fu8, 0xF2u8, 0xF9u8, 0x4Fu8, 0x68u8, 0x10u8,
+    0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8,
+]
+priv const E2E_FMTID_DOCSUMMARY: [u8; 16] = [
+    0x02u8, 0xD5u8, 0xCDu8, 0xD5u8, 0x9Cu8, 0x2Eu8, 0x1Bu8, 0x10u8,
+    0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8,
+]
+priv const E2E_FMTID_USERDEFINED: [u8; 16] = [
+    0x05u8, 0xD5u8, 0xCDu8, 0xD5u8, 0x9Cu8, 0x2Eu8, 0x1Bu8, 0x10u8,
+    0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8,
+]
+
+priv fn e2e_push_modern_chunk(mut w: std.bytes.Writer, shift: u8, name: str, payload: [u8]) {
+    let comp = std.compress.deflate.deflate(payload)
+    let crc = typeo_core.crc32_ieee(payload)
+    w.push_bytes(E2E_MODERN_MARKER)
+    w.push_u32_le(1u32)
+    w.push_u32_le(crc)
+    w.push_u32_le(comp.len().to_u32())
+    w.push_u32_le(payload.len().to_u32())
+    w.push_u32_le(name.len().to_u32())
+    for i in 0..name.len() {
+        w.push_u8(typeo_core.ror_u8(name.byte(i), shift))
+    }
+    w.push_bytes(comp.view_of())
+}
+
+priv fn e2e_push_f32_le(mut w: std.bytes.Writer, v: f32) {
+    w.push_u32_le(v.to_bits())
+}
+
+/// Synthesizes a valid `uoTempFaceTessData_c` 6-descriptor mesh (7 vertices, 3 triangles).
+priv fn e2e_build_face_tess(part_label: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    let u16s = std.utf16.utf8_to_utf16(part_label)
+    w.push_bytes([0xFFu8, 0xFEu8, 0xFFu8, u16s.len().to_u8()])
+    for u in u16s { w.push_u16_le(u) }
+    w.push_bytes(b"uoTempFaceTessData_c")
+    w.push_u32_le(0u32)
+
+    // Desc 0: strip_lengths = [3, 4] (V=7, E=10)
+    w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(2u32)
+    w.push_u32_le(3u32); w.push_u32_le(4u32)
+
+    // Desc 1: 7 vertices in meters (0.10 x 0.05 x 0.025 m)
+    w.push_u32_le(12u32); w.push_u32_le(100u32); w.push_u32_le(2u32); w.push_u32_le(7u32)
+    e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.0f32)
+    e2e_push_f32_le(mut w, 0.10f32); e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.0f32)
+    e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.05f32); e2e_push_f32_le(mut w, 0.0f32)
+    e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.025f32)
+    e2e_push_f32_le(mut w, 0.10f32); e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.025f32)
+    e2e_push_f32_le(mut w, 0.0f32);  e2e_push_f32_le(mut w, 0.05f32); e2e_push_f32_le(mut w, 0.025f32)
+    e2e_push_f32_le(mut w, 0.10f32); e2e_push_f32_le(mut w, 0.05f32); e2e_push_f32_le(mut w, 0.025f32)
+
+    // Desc 2: 7 normals (+Z)
+    w.push_u32_le(12u32); w.push_u32_le(100u32); w.push_u32_le(2u32); w.push_u32_le(7u32)
+    for _ in 0..7u64 {
+        e2e_push_f32_le(mut w, 0.0f32); e2e_push_f32_le(mut w, 0.0f32); e2e_push_f32_le(mut w, 1.0f32)
+    }
+
+    // Desc 3: 10 endpoint_params
+    w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(10u32)
+    for k in 0..10u64 { e2e_push_f32_le(mut w, k.to_f32() * 0.1f32) }
+
+    // Desc 4: strip_endpoint_counts = [4, 6]
+    w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(2u32)
+    w.push_u32_le(4u32); w.push_u32_le(6u32)
+
+    // Desc 5: 10 endpoint_flags
+    w.push_u32_le(1u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(10u32)
+    for _ in 0..10u64 { w.push_u8(1u8) }
+    w.into_vec()
+}
+
+/// Minimal Neutral Binary (`PS\0\0`, BIG-ENDIAN) builder for a closed solid box + `SDL/TYSA_COLOUR`.
+priv struct E2eXtBuilder {
+    w: std.bytes.Writer
+    seen: Map<u16, bool>
+}
+
+priv fn e2e_xt_new() -> E2eXtBuilder {
+    let w = std.bytes.Writer.new()
+    let modeller = "Parasolid (partition) version 36.0.150"
+    let schema = "SCH_3600000_36000_13006"
+    w.push_bytes(b"PS\x00\x00")
+    w.push_u16_be(modeller.len().to_u16())
+    w.push_bytes(std.bytes.of_str(modeller))
+    w.push_u32_be(schema.len().to_u32())
+    w.push_bytes(std.bytes.of_str(schema))
+    w.push_u16_be(250u16)
+    w.push_u32_be(0u32)
+    E2eXtBuilder { w, seen: Map.new() }
+}
+
+priv fn e2e_xt_ptr(mut b: E2eXtBuilder, idx: u32) {
+    if idx < 32767u32 {
+        b.w.push_u16_be((idx + 1u32).to_u16())
+    } else {
+        let val: u32 = idx + 1u32
+        let q: u32 = val / 32767u32
+        let r: u32 = val % 32767u32
+        let neg_r: i16 = -(r.to_i16())
+        b.w.push_u16_be(neg_r.to_u16())
+        b.w.push_u16_be(q.to_u16())
+    }
+}
+
+priv fn e2e_xt_begin(mut b: E2eXtBuilder, ntype: u16, var_count: Option<u32>, idx: u32) {
+    b.w.push_u16_be(ntype)
+    if !b.seen.contains(ntype) {
+        b.w.push_u8(0xFFu8)
+        b.seen.insert(ntype, true)
+    }
+    if var_count is .Some(vc) { b.w.push_u32_be(vc) }
+    e2e_xt_ptr(mut b, idx)
+}
+
+priv fn e2e_xt_f64(mut b: E2eXtBuilder, x: f64) { b.w.push_u64_be(x.to_bits()) }
+priv fn e2e_xt_vec3(mut b: E2eXtBuilder, x: f64, y: f64, z: f64) {
+    e2e_xt_f64(mut b, x); e2e_xt_f64(mut b, y); e2e_xt_f64(mut b, z)
+}
+
+priv fn e2e_xt_geom_hdr(mut b: E2eXtBuilder, node_id: u32, sense: u8) {
+    b.w.push_u32_be(node_id)
+    for _ in 0..5u64 { e2e_xt_ptr(mut b, 0u32) }
+    b.w.push_u8(sense)
+}
+
+/// Builds a BIG-ENDIAN Parasolid `PS\0\0` closed solid box (`0.10 x 0.05 x 0.025 m` = `100 x 50 x 25 mm`)
+/// with an `SDL/TYSA_COLOUR` attribute `(0.2, 0.5, 0.8)` attached to the body.
+priv fn e2e_build_xt_box_100x50x25() -> Vec<u8> {
+    let b = e2e_xt_new()
+    let lx: f64 = 0.10f64
+    let ly: f64 = 0.05f64
+    let lz: f64 = 0.025f64
+
+    // Body (1) with colour attribute chain (150 -> def 149 -> id 148, real_vals 151)
+    e2e_xt_begin(mut b, typeo_parasolid.NT_BODY, .None, 1u32)
+    b.w.push_u32_be(100u32)
+    e2e_xt_ptr(mut b, 150u32) // attributes_features -> SDL/TYSA_COLOUR attribute
+    for _ in 0..5u64 { e2e_xt_ptr(mut b, 0u32) }
+    e2e_xt_f64(mut b, 1000.0f64)
+    e2e_xt_f64(mut b, 1.0e-8f64)
+    e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32)
+    b.w.push_u8(1u8)
+    e2e_xt_ptr(mut b, 0u32)
+    b.w.push_u8(1u8) // Solid body
+    b.w.push_u8(0u8)
+    e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32)
+    e2e_xt_ptr(mut b, 2u32) // region
+    e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32)
+
+    // SDL/TYSA_COLOUR attribute nodes (148=ATT_DEF_ID, 149=ATTRIB_DEF, 151=REAL_VALUES, 150=ATTRIBUTE)
+    let cname = "SDL/TYSA_COLOUR"
+    e2e_xt_begin(mut b, typeo_parasolid.NT_ATT_DEF_ID, .Some(cname.len().to_u32()), 148u32)
+    b.w.push_bytes(std.bytes.of_str(cname))
+
+    e2e_xt_begin(mut b, typeo_parasolid.NT_ATTRIB_DEF, .Some(1u32), 149u32)
+    e2e_xt_ptr(mut b, 0u32)
+    e2e_xt_ptr(mut b, 148u32)
+    b.w.push_u32_be(8001u32)
+    for _ in 0..8u64 { b.w.push_u8(0u8) }
+    e2e_xt_ptr(mut b, 0u32)
+    for _ in 0..14u64 { b.w.push_u8(1u8) }
+    b.w.push_u8(2u8)
+
+    e2e_xt_begin(mut b, typeo_parasolid.NT_REAL_VALUES, .Some(3u32), 151u32)
+    e2e_xt_f64(mut b, 0.2f64); e2e_xt_f64(mut b, 0.5f64); e2e_xt_f64(mut b, 0.8f64)
+
+    e2e_xt_begin(mut b, typeo_parasolid.NT_ATTRIBUTE, .Some(1u32), 150u32)
+    b.w.push_u32_be(150u32)
+    e2e_xt_ptr(mut b, 149u32)
+    e2e_xt_ptr(mut b, 1u32)
+    e2e_xt_ptr(mut b, 0u32)
+    e2e_xt_ptr(mut b, 0u32)
+    e2e_xt_ptr(mut b, 0u32)
+    e2e_xt_ptr(mut b, 0u32)
+    e2e_xt_ptr(mut b, 151u32)
+
+    // Region (2) & Shell (3)
+    e2e_xt_begin(mut b, typeo_parasolid.NT_REGION, .None, 2u32)
+    b.w.push_u32_be(2u32); e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 1u32)
+    e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 3u32)
+    b.w.push_u8('S')
+
+    e2e_xt_begin(mut b, typeo_parasolid.NT_SHELL, .None, 3u32)
+    b.w.push_u32_be(3u32); e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 1u32)
+    e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 80u32); e2e_xt_ptr(mut b, 0u32)
+    e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 2u32); e2e_xt_ptr(mut b, 0u32)
+
+    // 8 Points (10..17) and 8 Vertices (20..27)
+    let corners: [typeo_core.Vec3; 8] = [
+        typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(lx,     0.0f64, 0.0f64),
+        typeo_core.Vec3.new(lx,     ly,     0.0f64),
+        typeo_core.Vec3.new(0.0f64, ly,     0.0f64),
+        typeo_core.Vec3.new(0.0f64, 0.0f64, lz),
+        typeo_core.Vec3.new(lx,     0.0f64, lz),
+        typeo_core.Vec3.new(lx,     ly,     lz),
+        typeo_core.Vec3.new(0.0f64, ly,     lz),
+    ]
+    for i in 0..8u32 {
+        let p = corners[i.to_u64()]
+        e2e_xt_begin(mut b, typeo_parasolid.NT_POINT, .None, 10u32 + i)
+        b.w.push_u32_be(10u32 + i)
+        for _ in 0..4u64 { e2e_xt_ptr(mut b, 0u32) }
+        e2e_xt_vec3(mut b, p.x, p.y, p.z)
+
+        e2e_xt_begin(mut b, typeo_parasolid.NT_VERTEX, .None, 20u32 + i)
+        b.w.push_u32_be(20u32 + i)
+        for _ in 0..4u64 { e2e_xt_ptr(mut b, 0u32) }
+        e2e_xt_ptr(mut b, 10u32 + i)
+        e2e_xt_f64(mut b, 1.0e-7f64)
+        e2e_xt_ptr(mut b, 0u32)
+    }
+
+    // 12 Lines (30..41) & 12 Edges (50..61)
+    let line_orig: [typeo_core.Vec3; 12] = [
+        corners[0], corners[1], corners[2], corners[3],
+        corners[4], corners[5], corners[6], corners[7],
+        corners[0], corners[1], corners[2], corners[3],
+    ]
+    let line_dir: [typeo_core.Vec3; 12] = [
+        typeo_core.Vec3.new( 1.0f64,  0.0f64, 0.0f64),
+        typeo_core.Vec3.new( 0.0f64,  1.0f64, 0.0f64),
+        typeo_core.Vec3.new(-1.0f64,  0.0f64, 0.0f64),
+        typeo_core.Vec3.new( 0.0f64, -1.0f64, 0.0f64),
+        typeo_core.Vec3.new( 1.0f64,  0.0f64, 0.0f64),
+        typeo_core.Vec3.new( 0.0f64,  1.0f64, 0.0f64),
+        typeo_core.Vec3.new(-1.0f64,  0.0f64, 0.0f64),
+        typeo_core.Vec3.new( 0.0f64, -1.0f64, 0.0f64),
+        typeo_core.Vec3.new( 0.0f64,  0.0f64, 1.0f64),
+        typeo_core.Vec3.new( 0.0f64,  0.0f64, 1.0f64),
+        typeo_core.Vec3.new( 0.0f64,  0.0f64, 1.0f64),
+        typeo_core.Vec3.new( 0.0f64,  0.0f64, 1.0f64),
+    ]
+    let edge_rep_fin: [u32; 12] = [
+        108u32, 112u32, 116u32, 120u32, 104u32, 105u32,
+        106u32, 107u32, 121u32, 109u32, 113u32, 117u32,
+    ]
+    for i in 0..12u32 {
+        let o = line_orig[i.to_u64()]
+        let d = line_dir[i.to_u64()]
+        e2e_xt_begin(mut b, typeo_parasolid.NT_LINE, .None, 30u32 + i)
+        e2e_xt_geom_hdr(mut b, 30u32 + i, '+')
+        e2e_xt_vec3(mut b, o.x, o.y, o.z)
+        e2e_xt_vec3(mut b, d.x, d.y, d.z)
+
+        e2e_xt_begin(mut b, typeo_parasolid.NT_EDGE, .None, 50u32 + i)
+        b.w.push_u32_be(50u32 + i)
+        e2e_xt_ptr(mut b, 0u32)
+        e2e_xt_f64(mut b, 1.0e-7f64)
+        e2e_xt_ptr(mut b, edge_rep_fin[i.to_u64()])
+        e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32)
+        e2e_xt_ptr(mut b, 30u32 + i)
+        e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32); e2e_xt_ptr(mut b, 0u32)
+    }
+
+    // 6 Planes (70..75), 6 Faces (80..85), 6 Loops (90..95)
+    let pl_o: [typeo_core.Vec3; 6] = [
+        corners[0], corners[4], corners[0], corners[1], corners[3], corners[0],
+    ]
+    let pl_n: [typeo_core.Vec3; 6] = [
+        typeo_core.Vec3.new( 0.0f64,  0.0f64,  1.0f64),
+        typeo_core.Vec3.new( 0.0f64,  0.0f64,  1.0f64),
+        typeo_core.Vec3.new( 0.0f64, -1.0f64,  0.0f64),
+        typeo_core.Vec3.new( 1.0f64,  0.0f64,  0.0f64),
+        typeo_core.Vec3.new( 0.0f64,  1.0f64,  0.0f64),
+        typeo_core.Vec3.new(-1.0f64,  0.0f64,  0.0f64),
+    ]
+    let pl_x: [typeo_core.Vec3; 6] = [
+        typeo_core.VEC3_X, typeo_core.VEC3_X, typeo_core.VEC3_X,
+        typeo_core.VEC3_Y, typeo_core.VEC3_X, typeo_core.VEC3_Y,
+    ]
+    let face_sense: [u8; 6] = ['-', '+', '+', '+', '+', '+']
+    for f in 0..6u32 {
+        let o = pl_o[f.to_u64()]
+        let n = pl_n[f.to_u64()]
+        let x = pl_x[f.to_u64()]
+        e2e_xt_begin(mut b, typeo_parasolid.NT_PLANE, .None, 70u32 + f)
+        e2e_xt_geom_hdr(mut b, 70u32 + f, '+')
+        e2e_xt_vec3(mut b, o.x, o.y, o.z)
+        e2e_xt_vec3(mut b, n.x, n.y, n.z)
+        e2e_xt_vec3(mut b, x.x, x.y, x.z)
+
+        e2e_xt_begin(mut b, typeo_parasolid.NT_FACE, .None, 80u32 + f)
+        b.w.push_u32_be(80u32 + f)
+        e2e_xt_ptr(mut b, 0u32)
+        e2e_xt_f64(mut b, 1.0e-7f64)
+        e2e_xt_ptr(mut b, if f < 5u32 { 81u32 + f } else { 0u32 })
+        e2e_xt_ptr(mut b, 0u32)
+        e2e_xt_ptr(mut b, 90u32 + f)
+        e2e_xt_ptr(mut b, 3u32)
+        e2e_xt_ptr(mut b, 70u32 + f)
+        b.w.push_u8(face_sense[f.to_u64()])
+        for _ in 0..5u64 { e2e_xt_ptr(mut b, 0u32) }
+
+        e2e_xt_begin(mut b, typeo_parasolid.NT_LOOP, .None, 90u32 + f)
+        b.w.push_u32_be(90u32 + f)
+        e2e_xt_ptr(mut b, 0u32)
+        e2e_xt_ptr(mut b, 100u32 + f * 4u32)
+        e2e_xt_ptr(mut b, 80u32 + f)
+        e2e_xt_ptr(mut b, 0u32)
+    }
+
+    // 24 Fins (100..123), 4 per face
+    let fin_vtx: [u32; 24] = [
+        23u32, 22u32, 21u32, 20u32,
+        25u32, 26u32, 27u32, 24u32,
+        21u32, 25u32, 24u32, 20u32,
+        22u32, 26u32, 25u32, 21u32,
+        23u32, 27u32, 26u32, 22u32,
+        20u32, 24u32, 27u32, 23u32,
+    ]
+    let fin_other: [u32; 24] = [
+        120u32, 116u32, 112u32, 108u32,
+        110u32, 114u32, 118u32, 122u32,
+        103u32, 115u32, 104u32, 121u32,
+        102u32, 119u32, 105u32, 109u32,
+        101u32, 123u32, 106u32, 113u32,
+        100u32, 111u32, 107u32, 117u32,
+    ]
+    let fin_edge: [u32; 24] = [
+        53u32, 52u32, 51u32, 50u32,
+        54u32, 55u32, 56u32, 57u32,
+        50u32, 59u32, 54u32, 58u32,
+        51u32, 60u32, 55u32, 59u32,
+        52u32, 61u32, 56u32, 60u32,
+        53u32, 58u32, 57u32, 61u32,
+    ]
+    let fin_sense: [u8; 24] = [
+        '-', '-', '-', '-',
+        '+', '+', '+', '+',
+        '+', '+', '-', '-',
+        '+', '+', '-', '-',
+        '+', '+', '-', '-',
+        '+', '+', '-', '-',
+    ]
+    for f in 0..6u32 {
+        let lp_idx = 90u32 + f
+        let base = f * 4u32
+        for k in 0..4u32 {
+            let i = base + k
+            let idx = 100u32 + i
+            let fwd = 100u32 + base + ((k + 1u32) % 4u32)
+            let bwd = 100u32 + base + ((k + 3u32) % 4u32)
+            e2e_xt_begin(mut b, typeo_parasolid.NT_HALFEDGE, .None, idx)
+            e2e_xt_ptr(mut b, 0u32)
+            e2e_xt_ptr(mut b, lp_idx)
+            e2e_xt_ptr(mut b, fwd)
+            e2e_xt_ptr(mut b, bwd)
+            e2e_xt_ptr(mut b, fin_vtx[i.to_u64()])
+            e2e_xt_ptr(mut b, fin_other[i.to_u64()])
+            e2e_xt_ptr(mut b, fin_edge[i.to_u64()])
+            e2e_xt_ptr(mut b, 0u32)
+            e2e_xt_ptr(mut b, 0u32)
+            b.w.push_u8(fin_sense[i.to_u64()])
+        }
+    }
+
+    let E2eXtBuilder { w, seen: _ } = move b
+    w.push_u16_be(typeo_parasolid.NT_TERMINATOR)
+    w.push_u16_be(1u16)
+    w.into_vec()
+}
+
+/// Builds a complete synthetic SW 2024 Modern Container `.SLDPRT` binary buffer.
+priv fn build_synthetic_sw2024_sldprt() -> Vec<u8> {
+    let shift: u8 = 3u8
+    let w = std.bytes.Writer.new()
+    w.push_bytes([0x53u8, 0x57u8, 0x24u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, shift])
+    w.push_bytes([0u8; 8])
+
+    e2e_push_modern_chunk(mut w, shift, "_MO_VERSION_17000/Contents/Config-0-ModelHeader", b"\x00\x01")
+    e2e_push_modern_chunk(
+        mut w, shift, "docProps/core.xml",
+        b"<cp:coreProperties><dc:title>Precision Block</dc:title><dc:creator>TypeO Test</dc:creator></cp:coreProperties>",
+    )
+    e2e_push_modern_chunk(
+        mut w, shift, "docProps/custom.xml",
+        b"<Properties><property name=\"PartNumber\"><vt:lpwstr>BLK-100x50x25</vt:lpwstr></property><property name=\"Revision\"><vt:i4>2</vt:i4></property></Properties>",
+    )
+    e2e_push_modern_chunk(
+        mut w, shift, "docProps/ISolidWorksInformation.xml",
+        b"<Properties><property name=\"SW-Configuration Name\"><vt:lpwstr>Default</vt:lpwstr></property></Properties>",
+    )
+    let mat_raw: Vec<u8> = [0x56u8]
+    mat_raw.append_copy(b"<materials><material name=\"6061-T6 Aluminum\" database=\"solidworks materials.sldmat\"><shaders><pwshader2 rgb=\"0.75 0.78 0.80\" metallic=\"0.85\" roughness=\"0.25\"/></shaders><physicalproperties><DENS value=\"2700\"/></physicalproperties></material></materials>")
+    e2e_push_modern_chunk(mut w, shift, "swXmlContents/MATERIALTREE", mat_raw.view_of())
+
+    // PreviewPNG with 4 leading wrapper bytes before PNG magic
+    let png = std.bytes.Writer.new()
+    png.push_u32_le(16u32)
+    png.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    png.push_bytes([0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8])
+    e2e_push_modern_chunk(mut w, shift, "PreviewPNG", png.into_vec().view_of())
+
+    // FaceTessellations (uoTempFaceTessData_c)
+    let tess = e2e_build_face_tess("Block.SLDPRT")
+    e2e_push_modern_chunk(mut w, shift, "FaceTessellations", tess.view_of())
+
+    // Config-0-Partition holding GUID + zlib + BIG-ENDIAN Parasolid PS\0\0 100x50x25mm solid box
+    let xt = e2e_build_xt_box_100x50x25()
+    let z_xt = std.compress.deflate.deflate_zlib(xt.view_of())
+    let part_w = std.bytes.Writer.new()
+    part_w.push_u32_le((16u64 + 8u64 + z_xt.len()).to_u32())
+    part_w.push_bytes(typeo_sw.PARASOLID_BLOB_GUID)
+    part_w.push_u32_le(xt.len().to_u32())
+    part_w.push_u32_le(z_xt.len().to_u32())
+    part_w.push_bytes(z_xt.view_of())
+    e2e_push_modern_chunk(mut w, shift, "Contents/Config-0-Partition", part_w.into_vec().view_of())
+
+    w.into_vec()
+}
+
+// -----------------------------------------------------------------------------
+// Synthetic OLE2 MS-CFB v3 `.SLDASM` Builder (with [MS-OLEPS] + COMPINSTANCETREE)
+// -----------------------------------------------------------------------------
+
+priv fn e2e_pad4(mut w: std.bytes.Writer) {
+    while (w.len() & 3u64) != 0u64 { w.push_u8(0u8) }
+}
+
+priv fn e2e_oleps_section(pids: Vec<u32>, payloads: Vec<Vec<u8>>) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    let n = pids.len()
+    w.push_u32_le(0u32)
+    w.push_u32_le(n.to_u32())
+    let rel: u64 = 8u64 + n * 8u64
+    for i in 0..n {
+        w.push_u32_le(pids[i])
+        w.push_u32_le(rel.to_u32())
+        let aligned = (payloads[i].len() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+        rel += aligned
+    }
+    for p in payloads {
+        w.push_bytes(p.view_of())
+        e2e_pad4(mut w)
+    }
+    let total = w.len().to_u32()
+    w.put_u32_le(0u64, total)
+    w.into_vec()
+}
+
+priv fn e2e_oleps_stream(fmtids: Vec<[u8; 16]>, sections: Vec<Vec<u8>>) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0xFFFEu16); w.push_u16_le(0u16); w.push_u32_le(0x0002_0005u32)
+    w.push_bytes([0u8; 16]); w.push_u32_le(sections.len().to_u32())
+    let off = 28u64 + sections.len() * 20u64
+    for i in 0..sections.len() {
+        w.push_bytes(fmtids[i])
+        w.push_u32_le(off.to_u32())
+        off += sections[i].len()
+    }
+    for sec in sections { w.push_bytes(sec.view_of()) }
+    w.into_vec()
+}
+
+priv fn e2e_vt_i2(v: i16) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x0002u16); w.push_u16_le(0u16); w.push_u16_le(v.to_u16()); w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+priv fn e2e_vt_lpstr(raw_with_nul: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x001Eu16); w.push_u16_le(0u16)
+    w.push_u32_le(raw_with_nul.len().to_u32())
+    w.push_bytes(raw_with_nul)
+    e2e_pad4(mut w)
+    w.into_vec()
+}
+
+priv fn e2e_write_dir_entry(
+    mut buf: Vec<u8>,
+    off: u64,
+    name: str,
+    obj_type: u8,
+    left_id: u32,
+    right_id: u32,
+    child_id: u32,
+    start_sector: u32,
+    stream_size: u64,
+) {
+    let dst = buf.view_of_mut()
+    let units = std.utf16.utf8_to_utf16(name)
+    let max_u = std.num.min<u64>(units.len(), 31u64)
+    for i in 0..max_u { std.bytes.store_u16_le_slice(mut dst, off + i * 2u64, units[i]) }
+    std.bytes.store_u16_le_slice(mut dst, off + max_u * 2u64, 0u16)
+    std.bytes.store_u16_le_slice(mut dst, off + 0x40u64, ((max_u + 1u64) * 2u64).to_u16())
+    dst[off + 0x42u64] = obj_type
+    dst[off + 0x43u64] = 1u8
+    std.bytes.store_u32_le_slice(mut dst, off + 0x44u64, left_id)
+    std.bytes.store_u32_le_slice(mut dst, off + 0x48u64, right_id)
+    std.bytes.store_u32_le_slice(mut dst, off + 0x4Cu64, child_id)
+    std.bytes.store_u32_le_slice(mut dst, off + 0x74u64, start_sector)
+    std.bytes.store_u64_le_slice(mut dst, off + 0x78u64, stream_size)
+}
+
+/// Builds a complete synthetic MS-CFB v3 `.SLDASM` assembly file containing:
+/// - `\x05SummaryInformation` (`[MS-OLEPS]` Title & Author)
+/// - `\x05DocumentSummaryInformation` (dual-section DocSummary + UserDefinedProperties)
+/// - `swXmlContents/COMPINSTANCETREE` (2 active + 1 suppressed instances with 16-double transforms)
+/// - `ExternalReferences` (UTF-16LE Windows component path)
+/// - `FaceTessellations` (`uoTempFaceTessData_c` mesh for `"Bracket"`)
+priv fn build_synthetic_ole2_sldasm() -> Vec<u8> {
+    // 1. \x05SummaryInformation (stored as regular stream >= 4096B via zero-pad or let's store all
+    //    5 streams >= 4096B? Better: keep MiniStreamCutoffSize=4096 and put small streams in MiniStream
+    //    or pad/place each stream cleanly in regular sectors by setting stream sizes cleanly.
+    //    Using real MiniStream for the small OLEPS streams AND regular sectors for larger streams
+    //    tests BOTH FAT and MiniFAT!)
+    let sum_sec = e2e_oleps_section(
+        [1u32, 2u32, 4u32],
+        [e2e_vt_i2(1252i16), e2e_vt_lpstr(b"Drive Assembly\x00"), e2e_vt_lpstr(b"CAD Team\x00")],
+    )
+    let sum_stream = e2e_oleps_stream([E2E_FMTID_SUMMARY], [move sum_sec])
+
+    // Dual-section \x05DocumentSummaryInformation: DocSummary + UserDefinedProperties (PID 0 dict + PID 2)
+    let doc_sec = e2e_oleps_section([1u32], [e2e_vt_i2(1252i16)])
+    let dict_w = std.bytes.Writer.new()
+    dict_w.push_u32_le(1u32) // 1 entry
+    dict_w.push_u32_le(2u32) // PID 2
+    dict_w.push_u32_le(9u32) // "Project\0" + NUL? len("Project\0") = 8
+    dict_w.put_u32_le(8u64, 8u32)
+    dict_w.push_bytes(b"Project\x00")
+    let user_sec = e2e_oleps_section(
+        [0u32, 1u32, 2u32],
+        [dict_w.into_vec(), e2e_vt_i2(1252i16), e2e_vt_lpstr(b"TypeO-Exo\x00")],
+    )
+    let docsum_stream = e2e_oleps_stream([E2E_FMTID_DOCSUMMARY, E2E_FMTID_USERDEFINED], [move doc_sec, move user_sec])
+
+    // swXmlContents/COMPINSTANCETREE (padded to >= 4096B so it uses regular FAT sectors)
+    let comp: Vec<u8> = [0x56u8]
+    comp.append_copy(b"<swSolidWorks><swHeader>")
+    comp.append_copy(b"<swFile id=\"f0\" swPath=\"C:\\Work\\Drive.SLDASM\" />")
+    comp.append_copy(b"<swFile id=\"f1\" swPath=\"C:\\Work\\Parts\\Bracket.SLDPRT\" />")
+    comp.append_copy(b"<swFile id=\"f2\" swPath=\"C:\\Work\\Parts\\Spacer.SLDPRT\" />")
+    comp.append_copy(b"</swHeader><swModelList>")
+    comp.append_copy(b"<swModel id=\"m0\" swFileRef=\"f0\" swConfigurationId=\"0\" swConfigurationName=\"AsBuilt\" swMostRecentConfiguration=\"YES\">")
+    comp.append_copy(b"<swReference swName=\"Bracket-1\" swModelRef=\"m1\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 1 0 0 0 1 0.25 0 0 1 0 0 0\" />")
+    comp.append_copy(b"<swReference swName=\"Bracket-2\" swModelRef=\"m1\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 1 0 0 0 1 -0.25 0 0 1 0 0 0\" />")
+    comp.append_copy(b"<swReference swName=\"Spacer-1\" swModelRef=\"m2\" swTransform=\"1 0 0 0 1 0 0 0 1 0 0.1 0 1 0 0 0\" />")
+    comp.append_copy(b"</swModel>")
+    comp.append_copy(b"<swModel id=\"m1\" swFileRef=\"f1\" swConfigurationId=\"0\" swConfigurationName=\"Default\" />")
+    comp.append_copy(b"<swModel id=\"m2\" swFileRef=\"f2\" swConfigurationId=\"0\" swConfigurationName=\"Default\" />")
+    comp.append_copy(b"</swModelList></swSolidWorks>")
+
+    // ExternalReferences (UTF-16LE Windows path)
+    let ext_w = std.bytes.Writer.new()
+    for u in std.utf16.utf8_to_utf16("C:\\Work\\Parts\\Bracket.SLDPRT") {
+        ext_w.push_u16_le(u)
+    }
+    ext_w.push_u16_le(0u16)
+    let ext_stream = ext_w.into_vec()
+
+    // FaceTessellations
+    let tess_stream = e2e_build_face_tess("Bracket.SLDPRT")
+
+    // Pack all 5 small streams into the MiniStream (64B mini-sectors):
+    // Compute exact mini-sector counts for each of the 5 streams:
+    let ms_cnt0 = (sum_stream.len() + 63u64) / 64u64
+    let ms_cnt1 = (docsum_stream.len() + 63u64) / 64u64
+    let ms_cnt2 = (comp.len() + 63u64) / 64u64
+    let ms_cnt3 = (ext_stream.len() + 63u64) / 64u64
+    let ms_cnt4 = (tess_stream.len() + 63u64) / 64u64
+    let ms_start0 = 0u64
+    let ms_start1 = ms_start0 + ms_cnt0
+    let ms_start2 = ms_start1 + ms_cnt1
+    let ms_start3 = ms_start2 + ms_cnt2
+    let ms_start4 = ms_start3 + ms_cnt3
+    let total_mini = ms_start4 + ms_cnt4
+    let ministream_bytes = total_mini * 64u64
+    let ministream_secs = (ministream_bytes + 511u64) / 512u64
+
+    // Sectors (512B each):
+    // 0: FAT
+    // 1..=2: Directory (8 entries: 0=Root, 1=\x05SummaryInformation, 2=\x05DocumentSummaryInformation,
+    //                   3=swXmlContents, 4=COMPINSTANCETREE, 5=ExternalReferences, 6=FaceTessellations)
+    // 3: MiniFAT (fits 128 mini-sectors)
+    // 4..(4 + ministream_secs - 1): MiniStream data
+    let sector_size: u64 = 512u64
+    let total_sectors: u64 = 4u64 + ministream_secs
+    let buf: Vec<u8> = Vec.filled((total_sectors + 1u64) * sector_size, 0u8)
+
+    // Write CFB v3 header
+    {
+        let dst = buf.view_of_mut()
+        for i in 0..8u64 { dst[i] = E2E_CFB_MAGIC[i] }
+        std.bytes.store_u16_le_slice(mut dst, 0x18u64, 0x003Eu16)
+        std.bytes.store_u16_le_slice(mut dst, 0x1Au64, 3u16)
+        std.bytes.store_u16_le_slice(mut dst, 0x1Cu64, 0xFFFEu16)
+        std.bytes.store_u16_le_slice(mut dst, 0x1Eu64, 9u16)
+        std.bytes.store_u16_le_slice(mut dst, 0x20u64, 6u16)
+        std.bytes.store_u32_le_slice(mut dst, 0x2Cu64, 1u32) // num_fat_sectors
+        std.bytes.store_u32_le_slice(mut dst, 0x30u64, 1u32) // first_dir_sector
+        std.bytes.store_u32_le_slice(mut dst, 0x38u64, 4096u32) // mini cutoff
+        std.bytes.store_u32_le_slice(mut dst, 0x3Cu64, 3u32) // first_minifat_sector
+        std.bytes.store_u32_le_slice(mut dst, 0x40u64, 1u32) // num_minifat_sectors
+        std.bytes.store_u32_le_slice(mut dst, 0x44u64, 0xFFFF_FFFEu32)
+        std.bytes.store_u32_le_slice(mut dst, 0x48u64, 0u32)
+        for i in 0..109u64 {
+            let sid = if i == 0u64 { 0u32 } else { 0xFFFF_FFFFu32 }
+            std.bytes.store_u32_le_slice(mut dst, 0x4Cu64 + i * 4u64, sid)
+        }
+    }
+
+    // Write FAT at sector 0 (offset 512)
+    {
+        let dst = buf.view_of_mut()
+        let fat_off = 1u64 * sector_size
+        for i in 0..128u64 { std.bytes.store_u32_le_slice(mut dst, fat_off + i * 4u64, 0xFFFF_FFFFu32) }
+        std.bytes.store_u32_le_slice(mut dst, fat_off + 0u64, 0xFFFF_FFFDu32) // 0: FAT
+        std.bytes.store_u32_le_slice(mut dst, fat_off + 4u64, 2u32)           // 1 -> 2: Dir
+        std.bytes.store_u32_le_slice(mut dst, fat_off + 8u64, 0xFFFF_FFFEu32) // 2: Dir end
+        std.bytes.store_u32_le_slice(mut dst, fat_off + 12u64, 0xFFFF_FFFEu32) // 3: MiniFAT end
+        for s in 0..ministream_secs {
+            let next_s = if s + 1u64 < ministream_secs { (4u64 + s + 1u64).to_u32() } else { 0xFFFF_FFFEu32 }
+            std.bytes.store_u32_le_slice(mut dst, fat_off + (4u64 + s) * 4u64, next_s)
+        }
+    }
+
+    // Write Directory at sectors 1..=2 (offset 1024)
+    let dir0 = 2u64 * sector_size
+    let no_sid: u32 = 0xFFFF_FFFFu32
+    // Tree under Root (0): child = 3 (swXmlContents), left=1 (SummaryInfo), right=5 (ExternalReferences)
+    // Under 1: right=2 (DocSummaryInfo); Under 5: right=6 (FaceTessellations); Under 3: child=4 (COMPINSTANCETREE)
+    e2e_write_dir_entry(mut buf, dir0 + 0u64,   "Root Entry",                   5u8, no_sid, no_sid, 3u32,   4u32,             ministream_bytes)
+    e2e_write_dir_entry(mut buf, dir0 + 128u64, "\x05SummaryInformation",       2u8, no_sid, 2u32,   no_sid, ms_start0.to_u32(), sum_stream.len())
+    e2e_write_dir_entry(mut buf, dir0 + 256u64, "\x05DocumentSummaryInformation", 2u8, no_sid, no_sid, no_sid, ms_start1.to_u32(), docsum_stream.len())
+    e2e_write_dir_entry(mut buf, dir0 + 384u64, "swXmlContents",                1u8, 1u32,   5u32,   4u32,   0u32,             0u64)
+    e2e_write_dir_entry(mut buf, dir0 + 512u64, "COMPINSTANCETREE",             2u8, no_sid, no_sid, no_sid, ms_start2.to_u32(), comp.len())
+    e2e_write_dir_entry(mut buf, dir0 + 640u64, "ExternalReferences",           2u8, no_sid, 6u32,   no_sid, ms_start3.to_u32(), ext_stream.len())
+    e2e_write_dir_entry(mut buf, dir0 + 768u64, "FaceTessellations",            2u8, no_sid, no_sid, no_sid, ms_start4.to_u32(), tess_stream.len())
+
+    // Write MiniFAT at sector 3 (offset 2048)
+    {
+        let dst = buf.view_of_mut()
+        let mf_off = 4u64 * sector_size
+        for i in 0..128u64 { std.bytes.store_u32_le_slice(mut dst, mf_off + i * 4u64, 0xFFFF_FFFFu32) }
+        let starts: [u64; 5] = [ms_start0, ms_start1, ms_start2, ms_start3, ms_start4]
+        let counts: [u64; 5] = [ms_cnt0, ms_cnt1, ms_cnt2, ms_cnt3, ms_cnt4]
+        for s in 0..5u64 {
+            let st = starts[s]
+            let cn = counts[s]
+            for k in 0..cn {
+                let nxt = if k + 1u64 < cn { (st + k + 1u64).to_u32() } else { 0xFFFF_FFFEu32 }
+                std.bytes.store_u32_le_slice(mut dst, mf_off + (st + k) * 4u64, nxt)
+            }
+        }
+    }
+
+    // Write MiniStream payloads starting at sector 4 (offset 2560)
+    let ms_base = 5u64 * sector_size
+    {
+        let dst = buf.view_of_mut()
+        let _ = std.slice.copy_bytes(mut dst[ms_base + ms_start0 * 64u64..ms_base + ms_start0 * 64u64 + sum_stream.len()], sum_stream.view_of())
+        let _ = std.slice.copy_bytes(mut dst[ms_base + ms_start1 * 64u64..ms_base + ms_start1 * 64u64 + docsum_stream.len()], docsum_stream.view_of())
+        let _ = std.slice.copy_bytes(mut dst[ms_base + ms_start2 * 64u64..ms_base + ms_start2 * 64u64 + comp.len()], comp.view_of())
+        let _ = std.slice.copy_bytes(mut dst[ms_base + ms_start3 * 64u64..ms_base + ms_start3 * 64u64 + ext_stream.len()], ext_stream.view_of())
+        let _ = std.slice.copy_bytes(mut dst[ms_base + ms_start4 * 64u64..ms_base + ms_start4 * 64u64 + tess_stream.len()], tess_stream.view_of())
+    }
+    buf
+}
+
+// -----------------------------------------------------------------------------
+// Unit & End-to-End Tests
+// -----------------------------------------------------------------------------
+
+test "CLI parser handles all 6 subcommands and flags cleanly" {
+    let c1 = cli.parse<TypeoCmd>(["inspect", "part.SLDPRT", "--json"])?
+    assert c1 is .Inspect { json: true, .. }
+
+    let c2 = cli.parse<TypeoCmd>(["streams", "part.SLDPRT", "--json", "--dump", "out_streams"])?
+    assert c2 is .Streams { json: true, dump: .Some(_), .. }
+
+    let c3 = cli.parse<TypeoCmd>(["thumb", "part.SLDPRT", "-o", "preview.png"])?
+    assert c3 is .Thumb { .. }
+
+    let c4 = cli.parse<TypeoCmd>(["bom", "asm.SLDASM", "--format", "csv", "-o", "bom.csv"])?
+    assert c4 is .Bom { format: BomFormat.Csv, out: .Some(_), .. }
+
+    let c5 = cli.parse<TypeoCmd>(["extract-xt", "part.SLDPRT", "-o", "part.x_b", "--all-dir", "xt_dir"])?
+    assert c5 is .ExtractXt { out: .Some(_), all_dir: .Some(_), .. }
+
+    let c6 = cli.parse<TypeoCmd>([
+        "convert", "part.SLDPRT", "--to", "ap242", "-o", "part.step",
+        "--no-yup", "--scale", "1.0", "--product-name", "Bracket",
+    ])?
+    assert c6 is .Convert { to: ExportTarget.Ap242, no_yup: true, scale: .Some(_), product_name: .Some(_), .. }
+
+    let c7 = cli.parse<TypeoCmd>(["convert", "part.SLDPRT", "--to", "x_b", "-o", "out.x_b"])?
+    assert c7 is .Convert { to: ExportTarget.Xb, .. }
+}
+
+test "sanitize_relative_segments blocks path traversal and control bytes" {
+    let s1 = sanitize_relative_segments("../../etc/passwd")
+    assert s1.len() == 2u64 && s1[0] == "etc" && s1[1] == "passwd"
+
+    let s2 = sanitize_relative_segments("\\x05SummaryInformation")
+    assert s2.len() == 1u64 && s2[0] == "x05SummaryInformation"
+
+    let s3 = sanitize_relative_segments("\x05SummaryInformation")
+    assert s3.len() == 1u64 && s3[0] == "_x05_SummaryInformation"
+
+    let s4 = sanitize_relative_segments("C:\\..\\Contents\\Config-0-Partition")
+    assert s4.len() == 3u64 && s4[0] == "C_" && s4[1] == "Contents" && s4[2] == "Config-0-Partition"
+}
+
+test "retired Stage-1 stubs reject fake probes and delegate directly to real decoders" {
+    let fake_hdr: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8]
+    let open_rejected = try {
+        let _ = typeo_container.open(fake_hdr)?
+        false
+    } catch {
+        typeo_core.ContainerError.TooShort { .. }
+        | typeo_core.ContainerError.BadMagic => true,
+        typeo_core.ContainerError.UnsupportedVersion { .. }
+        | typeo_core.ContainerError.CorruptHeader { .. }
+        | typeo_core.ContainerError.CorruptFat { .. }
+        | typeo_core.ContainerError.CycleDetected { .. }
+        | typeo_core.ContainerError.OutOfBounds { .. }
+        | typeo_core.ContainerError.DecompressFailed { .. }
+        | typeo_core.ContainerError.ChecksumMismatch { .. }
+        | typeo_core.ContainerError.StreamNotFound { .. }
+        | typeo_core.ContainerError.LimitExceeded { .. } => false,
+    }
+    assert open_rejected
+
+    let xt_rejected = try {
+        let _ = typeo_parasolid.decode_xt(b"stub")?
+        false
+    } catch {
+        typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. } => true,
+        typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.InvalidXml { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert xt_rejected
+}
+
+test "E2E SW 2024 Modern .SLDPRT runs full pure-Blood pipeline to STEP AP242, GLB, STL, OBJ+MTL, PNG, JSON" {
+    let raw = build_synthetic_sw2024_sldprt()
+    let loaded = load_sw_from_bytes(raw.view_of(), "parts/PrecisionBlock.SLDPRT")?
+
+    assert loaded.archive.kind == typeo_core.ContainerKind.ModernSw
+    assert loaded.doc.meta.file_kind == typeo_core.SwFileKind.Part
+    assert loaded.doc.meta.version.major_year == 2024u32
+    assert loaded.doc.meta.title == .Some("Precision Block")
+    assert loaded.doc.meta.author == .Some("TypeO Test")
+    assert loaded.doc.meta.active_configuration == .Some("Default")
+    assert loaded.doc.meta.materials.len() == 1u64
+    assert loaded.doc.meta.materials[0].name == "6061-T6 Aluminum"
+    assert loaded.doc.meta.custom_properties.len() >= 2u64
+
+    // Thumbnail extracted with PNG magic stripped of 4-byte wrapper
+    let .Some(thumb) = loaded.doc.thumbnail else { assert false; return }
+    assert thumb.format == typeo_core.ThumbnailFormat.Png
+    assert thumb.bytes.len() == 16u64
+    assert thumb.bytes[0] == 0x89u8 && thumb.bytes[1] == 'P' && thumb.bytes[2] == 'N' && thumb.bytes[3] == 'G'
+
+    // Tessellation mesh decoded
+    assert loaded.doc.scene.meshes.len() == 1u64
+    assert loaded.doc.scene.total_vertices() == 7u64
+    assert loaded.doc.scene.total_triangles() == 3u64
+
+    // Parasolid XT extracted & decoded into exact 100 x 50 x 25 mm 6-face closed solid box
+    assert loaded.doc.parasolid_blobs.len() == 1u64
+    let brep = typeo_parasolid.decode_xt_to_brep(loaded.doc.parasolid_blobs[0].bytes.view_of())?
+    let val_diag = brep.validate()
+    assert !val_diag.has_errors()
+    assert brep.bodies.len() == 1u64
+    assert brep.bodies[0].kind == typeo_core.BodyKind.Solid
+    assert brep.bodies[0].color is .Some(_)
+    assert brep.faces.len() == 6u64
+    assert brep.edges.len() == 12u64
+    assert brep.vertices.len() == 8u64
+
+    // STEP AP242 & AP214 export
+    let step_ap242 = typeo_export.export_step(brep, typeo_export.StepOptions {
+        schema: typeo_export.StepSchema.Ap242,
+        product_name: "PrecisionBlock",
+    })?
+    assert step_ap242.starts_with("ISO-10303-21;")
+    assert step_ap242.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING")
+    assert step_ap242.contains("MANIFOLD_SOLID_BREP")
+    assert step_ap242.contains("STYLED_ITEM")
+    assert step_ap242.contains("END-ISO-10303-21;")
+
+    let step_ap214 = typeo_export.export_step(brep, typeo_export.StepOptions {
+        schema: typeo_export.StepSchema.Ap214,
+        product_name: "PrecisionBlock",
+    })?
+    assert step_ap214.contains("AUTOMOTIVE_DESIGN")
+
+    // GLB export (12B header + JSON chunk + BIN chunk)
+    let glb = typeo_export.export_glb(loaded.doc.scene, typeo_export.GlbOptions.default())?
+    assert glb.len() >= 28u64
+    assert std.bytes.load_u32_le(glb.view_of(), 0u64) == 0x4654_6C67u32
+    assert std.bytes.load_u32_le(glb.view_of(), 4u64) == 2u32
+    assert std.bytes.load_u32_le(glb.view_of(), 8u64).to_u64() == glb.len()
+    assert std.bytes.load_u32_le(glb.view_of(), 16u64) == 0x4E4F_534Au32
+
+    // Binary STL export (80B non-"solid " header + 4B count + 3*50B = 234B)
+    let stl = typeo_export.export_stl_binary(loaded.doc.scene, 1000.0f64)?
+    assert stl.len() == 84u64 + 3u64 * 50u64
+    assert std.bytes.load_u32_le(stl.view_of(), 80u64) == 3u32
+
+    // OBJ + MTL export
+    let obj_out = typeo_export.export_obj(loaded.doc.scene, "PrecisionBlock.mtl", 1000.0f64)?
+    assert obj_out.obj.contains("mtllib PrecisionBlock.mtl")
+    assert obj_out.mtl.contains("newmtl ")
+
+    // InspectReport JSON round-trip
+    let rep = build_inspect_report("parts/PrecisionBlock.SLDPRT", loaded.doc)
+    assert rep.parasolid_blob_count == 1u64
+    assert rep.mesh_triangle_count == 3u64
+    let rep_json = std.json.encode(rep)
+    let rep_back = std.json.decode<InspectReport>(rep_json)?
+    assert rep_back == rep
+}
+
+test "E2E OLE2 MS-CFB v3 .SLDASM extracts OLEPS properties, COMPINSTANCETREE, BOM CSV/JSON, and GLB" {
+    let raw = build_synthetic_ole2_sldasm()
+    let loaded = load_sw_from_bytes(raw.view_of(), "asm/Drive.SLDASM")?
+
+    assert loaded.archive.kind == typeo_core.ContainerKind.Ole2V3
+    assert loaded.doc.meta.file_kind == typeo_core.SwFileKind.Assembly
+    assert loaded.doc.meta.title == .Some("Drive Assembly")
+    assert loaded.doc.meta.author == .Some("CAD Team")
+
+    // Custom property from dual-section \x05DocumentSummaryInformation UserDefinedProperties
+    let found_project = false
+    for cp in loaded.doc.meta.custom_properties {
+        if cp.name == "Project" && cp.value.display_text() == "TypeO-Exo" {
+            found_project = true
+        }
+    }
+    assert found_project
+
+    // External references & BOM (2 active Bracket + 1 suppressed Spacer)
+    assert loaded.doc.external_refs.len() >= 1u64
+    assert loaded.doc.bom.total_instances == 2u32
+    assert loaded.doc.bom.unique_parts >= 1u32
+
+    let bom_csv = typeo_export.export_bom_csv(loaded.doc.bom)
+    assert bom_csv.contains("Item,Part Name,Configuration,Quantity")
+    assert bom_csv.contains("Bracket")
+
+    let bom_json = typeo_export.export_bom_json(loaded.doc.bom)
+    assert bom_json.contains("\"Bracket\"")
+
+    // GLB preserves assembly hierarchy (root + 2 active Bracket children)
+    let glb = typeo_export.export_glb(loaded.doc.scene, typeo_export.GlbOptions.default())?
+    assert glb.len() >= 28u64
+    assert std.bytes.load_u32_le(glb.view_of(), 0u64) == 0x4654_6C67u32
+    let json_len = std.bytes.load_u32_le(glb.view_of(), 12u64).to_u64()
+    let glb_json = std.text.from_utf8_slice(glb.view_of()[20u64..20u64 + json_len])?
+    assert glb_json.contains("Bracket-1")
+    assert glb_json.contains("Bracket-2")
+}
+
+test "CLI handlers execute end-to-end on MemFs for inspect, streams, thumb, bom, extract-xt, and convert" {
+    let sldprt = build_synthetic_sw2024_sldprt()
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("box.SLDPRT", sldprt)?
+        let in_path = std.path.OsPath.from_str("box.SLDPRT")
+
+        assert run_inspect(in_path, false) == 0u8
+        assert run_inspect(in_path, true) == 0u8
+        assert run_streams(in_path, true, .Some(std.path.OsPath.from_str("dumped"))) == 0u8
+        assert std.sys.Fs.exists("dumped/PreviewPNG")?
+        assert std.sys.Fs.exists("dumped/Contents/Config-0-Partition")?
+
+        assert run_thumb(in_path, std.path.OsPath.from_str("out/preview.png")) == 0u8
+        let thumb_bytes = std.sys.Fs.read("out/preview.png")?
+        assert thumb_bytes.len() == 16u64 && thumb_bytes[0] == 0x89u8
+
+        assert run_bom(in_path, BomFormat.Csv, .Some(std.path.OsPath.from_str("out/bom.csv"))) == 0u8
+        assert std.sys.Fs.exists("out/bom.csv")?
+
+        assert run_extract_xt(
+            in_path,
+            .Some(std.path.OsPath.from_str("out/box.x_b")),
+            .Some(std.path.OsPath.from_str("out/all_xt")),
+        ) == 0u8
+        let xt_bytes = std.sys.Fs.read("out/box.x_b")?
+        assert xt_bytes.len() > 20u64 && xt_bytes[0] == 'P' && xt_bytes[1] == 'S'
+
+        // Convert to every target format
+        assert run_convert(in_path, ExportTarget.Step, std.path.OsPath.from_str("out/box.step"), false, .None, .Some("SyntheticBox")) == 0u8
+        let step_txt = std.sys.Fs.read_text("out/box.step")?
+        assert step_txt.contains("SyntheticBox") && step_txt.contains("MANIFOLD_SOLID_BREP")
+
+        assert run_convert(in_path, ExportTarget.Glb, std.path.OsPath.from_str("out/box.glb"), false, .None, .None) == 0u8
+        let glb_bytes = std.sys.Fs.read("out/box.glb")?
+        assert std.bytes.load_u32_le(glb_bytes.view_of(), 0u64) == 0x4654_6C67u32
+
+        assert run_convert(in_path, ExportTarget.Stl, std.path.OsPath.from_str("out/box.stl"), false, .None, .None) == 0u8
+        assert std.sys.Fs.read("out/box.stl")?.len() == 234u64
+
+        assert run_convert(in_path, ExportTarget.Obj, std.path.OsPath.from_str("out/box.obj"), false, .None, .None) == 0u8
+        assert std.sys.Fs.read_text("out/box.obj")?.contains("mtllib box.mtl")
+        assert std.sys.Fs.read_text("out/box.mtl")?.contains("newmtl ")
+
+        assert run_convert(in_path, ExportTarget.Xb, std.path.OsPath.from_str("out/box2.x_b"), false, .None, .None) == 0u8
+        assert std.sys.Fs.read("out/box2.x_b")?.view_of().eq(xt_bytes.view_of())
+
+        assert run_convert(in_path, ExportTarget.Json, std.path.OsPath.from_str("out/box.json"), false, .None, .None) == 0u8
+        assert std.sys.Fs.read_text("out/box.json")?.contains("Precision Block")
+    }
+}

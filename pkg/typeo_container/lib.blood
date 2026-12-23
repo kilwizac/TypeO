@@ -101,13 +101,7 @@ pub fn open_container(bytes: [u8]) -> typeo_core.ContainerArchive fails { typeo_
     open_container_with_limit(bytes, DEFAULT_MAX_STREAM_BYTES)?
 }
 
-/// Backward-compatible alias for [[open_container]] (retains support for the Stage 1 CLI probe).
+/// Alias for [[open_container]].
 pub fn open(bytes: [u8]) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
-    if bytes.len() == 8u64 && bytes[4] == 0x00u8 && bytes[5] == 0x00u8
-        && bytes[6] == 0x00u8 && bytes[7] == 0x04u8 {
-        let archive = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
-        archive.diagnostics.info("container.header_probe", "minimal 8-byte modern header probe")
-        return archive
-    }
     open_container(bytes)?
 }

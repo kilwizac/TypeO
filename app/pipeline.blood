@@ -1,0 +1,969 @@
+/// End-to-end TypeO CLI pipeline handlers, zero-copy file mapping, path sanitization,
+/// multi-blob B-Rep merging, and human/JSON output formatting.
+namespace typeo
+
+/// Full structured JSON report emitted by `typeo inspect --json` and `typeo convert --to json`.
+@derive(Eq, Show, std.Json)
+pub struct InspectReport {
+    pub file_path: str
+    pub meta: typeo_core.DocumentMeta
+    pub bom_item_count: u64
+    pub bom_total_instances: u32
+    pub mesh_count: u64
+    pub mesh_vertex_count: u64
+    pub mesh_triangle_count: u64
+    pub parasolid_blob_count: u64
+    pub parasolid_sources: Vec<str>
+}
+
+/// JSON report emitted by `typeo streams --json`.
+@derive(Eq, Show, std.Json)
+pub struct StreamListReport {
+    pub file_path: str
+    pub container_kind: typeo_core.ContainerKind
+    pub stream_count: u64
+    pub storage_count: u64
+    pub entries: Vec<typeo_core.StreamEntry>
+    pub diagnostics: Vec<typeo_core.Diagnostic>
+}
+
+/// Pure-Blood bundle of parsed container + document produced from a raw file slice.
+pub struct LoadedSw {
+    pub archive: typeo_core.ContainerArchive
+    pub doc: typeo_sw.SwDocument
+}
+
+/// Parses raw SOLIDWORKS file bytes through the full container + `[MS-OLEPS]` + SW document pipeline.
+pub fn load_sw_from_bytes(
+    bytes: [u8],
+    path_hint: str,
+) -> LoadedSw fails { typeo_core.ContainerError } {
+    let archive = typeo_container.open_container(bytes)?
+    let ole_diag = typeo_core.DiagnosticLog.new()
+    let ole_props = typeo_container.extract_ole_property_sets_with_diag(archive, mut ole_diag)
+    for d in ole_diag.entries_view() {
+        archive.diagnostics.push(d.clone())
+    }
+    let doc = typeo_sw.parse_document(archive, ole_props.view_of(), path_hint)
+    LoadedSw { archive: move archive, doc: move doc }
+}
+
+/// Closes a linear [[std.ReadMap]] on scope exit, swallowing expected unmap errors.
+priv fn close_read_map_quiet(move mm: std.ReadMap) {
+    let closed_ok = try {
+        std.ReadMap.close(move mm)?
+        true
+    } catch {
+        std.os.Errno { code } => code == 0i32,
+    }
+    let _ = closed_ok
+}
+
+/// Loads a SOLIDWORKS file from `path`, reporting any I/O or container error with full details
+/// to stderr and returning `.None` on failure.
+priv fn load_sw_or_report(
+    cmd_name: str,
+    file: std.path.OsPath,
+) -> Option<LoadedSw> needs { std.sys.Fs, std.sys.Stdio } {
+    let display_path = file.display_safe()
+    let mapped_opt: Option<std.ReadMap> = try {
+        .Some(std.sys.Fs.mmap_ro_os(file)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound | .Denied | .IsDir | .NotDir {
+                std.sys.Stdio.eprintln("typeo ${cmd_name}: io error (${err_path}): ${kind.message()}")
+                return .None
+            }
+            .None
+        },
+    }
+    if move mapped_opt is .Some(mm) {
+        defer close_read_map_quiet(move mm)
+        return try {
+            .Some(load_sw_from_bytes(mm.view_of(), display_path)?)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
+                .None
+            },
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_os(file)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            std.sys.Stdio.eprintln("typeo ${cmd_name}: io error (${err_path}): ${kind.message()}")
+            return .None
+        },
+    }
+    try {
+        .Some(load_sw_from_bytes(raw.view_of(), display_path)?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
+            .None
+        },
+    }
+}
+
+/// Opens a file via zero-copy `std.sys.Fs.mmap_ro_os` when supported (falling back to
+/// `std.sys.Fs.read_os` on non-mappable files), parses the SOLIDWORKS archive & document,
+/// and releases the mapping before returning.
+pub fn load_sw_from_path(
+    path: std.path.OsPath,
+) -> LoadedSw needs { std.sys.Fs } fails { std.sys.IoError, typeo_core.ContainerError } {
+    let display_path = path.display_safe()
+    let mapped_opt: Option<std.ReadMap> = try {
+        .Some(std.sys.Fs.mmap_ro_os(path)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound | .Denied | .IsDir | .NotDir {
+                fail std.sys.IoError { kind, path: err_path }
+            }
+            .None
+        },
+    }
+    if move mapped_opt is .Some(mm) {
+        defer close_read_map_quiet(move mm)
+        return load_sw_from_bytes(mm.view_of(), display_path)?
+    }
+    let raw = std.sys.Fs.read_os(path)?
+    load_sw_from_bytes(raw.view_of(), display_path)?
+}
+
+/// Builds an [[InspectReport]] from a parsed [[typeo_sw.SwDocument]].
+pub fn build_inspect_report(file_path: str, doc: typeo_sw.SwDocument) -> InspectReport {
+    let sources: Vec<str> = Vec.with_capacity(doc.parasolid_blobs.len())
+    for blob in doc.parasolid_blobs {
+        sources.push(blob.source_stream.clone())
+    }
+    InspectReport {
+        file_path: file_path.clone(),
+        meta: doc.meta.clone(),
+        bom_item_count: doc.bom.items.len(),
+        bom_total_instances: doc.bom.total_instances,
+        mesh_count: doc.scene.meshes.len(),
+        mesh_vertex_count: doc.scene.total_vertices(),
+        mesh_triangle_count: doc.scene.total_triangles(),
+        parasolid_blob_count: doc.parasolid_blobs.len(),
+        parasolid_sources: move sources,
+    }
+}
+
+/// Sanitizes an untrusted archive stream path into safe relative path segments free of
+/// `..` traversal, root prefixes, drive letters, NULs, and control characters (`< 0x20`).
+pub fn sanitize_relative_segments(raw_path: str) -> Vec<str> {
+    let norm = typeo_core.normalize_stream_path(raw_path)
+    let out: Vec<str> = []
+    for raw_seg in norm.split("/") {
+        if raw_seg.is_empty() || raw_seg == "." || raw_seg == ".." {
+            continue
+        }
+        let clean = std.bytes.Bytes.with_capacity(raw_seg.len() + 4u64)
+        for i in 0..raw_seg.len() {
+            let b = raw_seg.byte(i)
+            if b < 32u8 || b == 127u8 {
+                clean.push_str("_x")
+                clean.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+                clean.push_byte('_')
+            } else if b == ':' || b == '\\' || b == '/' || b == '*' || b == '?'
+                || b == '"' || b == '<' || b == '>' || b == '|' {
+                clean.push_byte('_')
+            } else {
+                clean.push_byte(b)
+            }
+        }
+        let seg_str = clean.to_str() ?? "unnamed"
+        if seg_str.is_empty() || seg_str == "." || seg_str == ".." {
+            continue
+        }
+        out.push(move seg_str)
+    }
+    out
+}
+
+/// Joins sanitized stream segments beneath `root_dir`, returning `(parent_dirs, full_path)`.
+priv fn build_safe_dump_path(
+    root_dir: std.path.OsPath,
+    raw_path: str,
+    fallback_idx: u64,
+) -> (Option<str>, std.path.OsPath) {
+    let segs = sanitize_relative_segments(raw_path)
+    if segs.is_empty() {
+        let fname = "stream_${fallback_idx}.bin"
+        return (.None, root_dir.join_str(fname))
+    }
+    let full = root_dir.clone()
+    let parent_rel = std.bytes.Bytes.new()
+    let n = segs.len()
+    for i in 0..n {
+        full.push_str(segs[i])
+        if i + 1u64 < n {
+            if !parent_rel.is_empty() { parent_rel.push_byte('/') }
+            parent_rel.push_str(segs[i])
+        }
+    }
+    if parent_rel.is_empty() {
+        (.None, full)
+    } else {
+        let rel = parent_rel.to_str() ?? ""
+        let parent_dir = root_dir.join_str(rel).to_str_lossy()
+        (.Some(parent_dir), full)
+    }
+}
+
+/// Returns the filename stem of `path` (or `fallback` if absent/empty).
+priv fn path_stem_or(path: std.path.OsPath, fallback: str) -> str {
+    if path.file_stem() is .Some(stem_bytes) {
+        let s = std.text.from_utf8_lossy(stem_bytes)
+        if !s.is_empty() { return s }
+    }
+    fallback.clone()
+}
+
+/// Emits warning and error diagnostics concisely to stderr without polluting stdout.
+priv fn emit_diagnostics_stderr(diag: typeo_core.DiagnosticLog) needs { std.sys.Stdio } {
+    for d in diag.entries_view() {
+        if d.severity is .Info { continue }
+        let tag = if d.severity is .Error { "error" } else { "warn" }
+        let loc = if d.stream_path is .Some(sp) { " ($sp)" } else { "" }
+        std.sys.Stdio.eprintln("typeo [${tag}] ${d.code}${loc}: ${d.message}")
+    }
+}
+
+/// Formats `container_kind` into a concise human label.
+priv fn container_kind_label(k: typeo_core.ContainerKind) -> str {
+    match k {
+        .Ole2V3 => "MS-CFB v3 (OLE2 512B)",
+        .Ole2V4 => "MS-CFB v4 (OLE2 4096B)",
+        .ModernSw => "Modern SOLIDWORKS (2015+)",
+        .HybridOle2Modern => "Hybrid OLE2 + Modern SOLIDWORKS",
+    }
+}
+
+/// Formats `SwFileKind` into a concise human label.
+priv fn file_kind_label(k: typeo_core.SwFileKind) -> str {
+    match k {
+        .Part => "Part (.SLDPRT)",
+        .Assembly => "Assembly (.SLDASM)",
+        .Drawing => "Drawing (.SLDDRW)",
+        .Unknown => "Unknown",
+    }
+}
+
+/// Formats an [[InspectReport]] as a readable multi-line summary for terminal output.
+pub fn format_inspect_human(r: InspectReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("File:           ${r.file_path}\n")
+    out.push_str("Container:      ${container_kind_label(r.meta.container_kind)}\n")
+    out.push_str("Document Kind:  ${file_kind_label(r.meta.file_kind)}\n")
+    if r.meta.version.major_year > 0u32 {
+        out.push_str("SOLIDWORKS:     ${r.meta.version.major_year} (build ${r.meta.version.build_code})\n")
+    } else if !r.meta.version.raw_string.is_empty() {
+        out.push_str("SOLIDWORKS:     ${r.meta.version.raw_string}\n")
+    } else {
+        out.push_str("SOLIDWORKS:     unknown\n")
+    }
+    if r.meta.title is .Some(t) { out.push_str("Title:          $t\n") }
+    if r.meta.author is .Some(a) { out.push_str("Author:         $a\n") }
+    if r.meta.active_configuration is .Some(cfg) {
+        out.push_str("Active Config:  $cfg\n")
+    }
+    if !r.meta.configurations.is_empty() {
+        let cfgs = std.text.join(r.meta.configurations, ", ")
+        out.push_str("Configurations: $cfgs\n")
+    }
+    out.push_str("Streams:        ${r.meta.stream_count}\n")
+    if r.meta.has_thumbnail {
+        let fmt = match r.meta.thumbnail_format {
+            .Some(.Png) => "PNG",
+            .Some(.Bmp) => "BMP",
+            .Some(.Wmf) => "WMF",
+            _ => "unknown",
+        }
+        out.push_str("Thumbnail:      yes ($fmt, ${r.meta.thumbnail_bytes_len} bytes)\n")
+    } else {
+        out.push_str("Thumbnail:      no\n")
+    }
+    out.push_str("Materials:      ${r.meta.materials.len()}\n")
+    for m in r.meta.materials {
+        out.push_str("  - ${m.name}")
+        if m.density_kg_m3 is .Some(dens) {
+            let ds: str = ""
+            std.text.push_f64_shortest(mut ds, dens)
+            out.push_str(" (density=${ds} kg/m^3)")
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("Custom Props:   ${r.meta.custom_properties.len()}\n")
+    for cp in r.meta.custom_properties {
+        let val = cp.value.display_text()
+        if cp.configuration is .Some(c) {
+            out.push_str("  - [${c}] ${cp.name} = ${val}\n")
+        } else {
+            out.push_str("  - ${cp.name} = ${val}\n")
+        }
+    }
+    out.push_str("External Refs:  ${r.meta.external_references.len()}\n")
+    for er in r.meta.external_references {
+        out.push_str("  - $er\n")
+    }
+    out.push_str("BOM:            ${r.bom_item_count} unique part(s), ${r.bom_total_instances} instance(s)\n")
+    out.push_str("Meshes:         ${r.mesh_count} mesh(es), ${r.mesh_vertex_count} vertices, ${r.mesh_triangle_count} triangles\n")
+    out.push_str("Parasolid XT:   ${r.parasolid_blob_count} blob(s)\n")
+    for src in r.parasolid_sources {
+        out.push_str("  - $src\n")
+    }
+    let warns: u64 = 0u64
+    let errs: u64 = 0u64
+    for d in r.meta.diagnostics {
+        if d.severity is .Warning { warns += 1u64 }
+        if d.severity is .Error { errs += 1u64 }
+    }
+    out.push_str("Diagnostics:    ${r.meta.diagnostics.len()} (${warns} warning(s), ${errs} error(s))\n")
+    out.to_str() ?? ""
+}
+
+/// Writes `bytes` to `out_path`, ensuring parent directories exist when needed.
+priv fn write_output_bytes(out_path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if out_path.parent() is .Some(parent_bytes) {
+        if parent_bytes.len() > 0u64 {
+            let parent_str = std.text.from_utf8_lossy(parent_bytes)
+            if !parent_str.is_empty() && parent_str != "." {
+                std.sys.Fs.make_dir_all(parent_str)?
+            }
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write_os(out_path, b.into_vec())?
+}
+
+/// Scales all coordinates, origins, radii, control points, and tolerances in `model` by `factor`.
+pub fn scale_brep_model(mut model: typeo_core.BRepModel, factor: f64) {
+    if factor == 1.0f64 || !factor.is_finite() || factor <= 0.0f64 { return }
+    for v in mut model.vertices {
+        v.point = v.point.scale(factor)
+        v.tolerance = v.tolerance * factor
+    }
+    for e in mut model.edges {
+        e.tolerance = e.tolerance * factor
+    }
+    for s_slot in mut model.surfaces {
+        let s = s_slot.clone()
+        let scaled = match move s {
+            .Plane { frame } => typeo_core.Surface.Plane {
+                frame: typeo_core.Axis2Placement3D.new(frame.origin.scale(factor), frame.axis, frame.ref_direction),
+            },
+            .Cylinder { frame, radius } => typeo_core.Surface.Cylinder {
+                frame: typeo_core.Axis2Placement3D.new(frame.origin.scale(factor), frame.axis, frame.ref_direction),
+                radius: radius * factor,
+            },
+            .Cone { frame, radius, semi_angle_rad } => typeo_core.Surface.Cone {
+                frame: typeo_core.Axis2Placement3D.new(frame.origin.scale(factor), frame.axis, frame.ref_direction),
+                radius: radius * factor,
+                semi_angle_rad,
+            },
+            .Sphere { frame, radius } => typeo_core.Surface.Sphere {
+                frame: typeo_core.Axis2Placement3D.new(frame.origin.scale(factor), frame.axis, frame.ref_direction),
+                radius: radius * factor,
+            },
+            .Torus { frame, major_radius, minor_radius } => typeo_core.Surface.Torus {
+                frame: typeo_core.Axis2Placement3D.new(frame.origin.scale(factor), frame.axis, frame.ref_direction),
+                major_radius: major_radius * factor,
+                minor_radius: minor_radius * factor,
+            },
+            .BSplineSurface { u_degree, v_degree, u_count, v_count, control_points, weights, u_knots, v_knots, u_mults, v_mults, u_closed, v_closed, rational } => {
+                let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(control_points.len())
+                for p in control_points { pts.push(p.scale(factor)) }
+                typeo_core.Surface.BSplineSurface {
+                    u_degree, v_degree, u_count, v_count,
+                    control_points: move pts, weights, u_knots, v_knots, u_mults, v_mults,
+                    u_closed, v_closed, rational,
+                }
+            },
+            .ProceduralApprox { kind, fallback } => typeo_core.Surface.ProceduralApprox { kind, fallback },
+        }
+        let _ = std.mem.replace(mut s_slot, move scaled)
+    }
+    for c_slot in mut model.curves_3d {
+        let c = c_slot.clone()
+        let scaled = match move c {
+            .Line { origin, direction } => typeo_core.Curve3D.Line { origin: origin.scale(factor), direction },
+            .Circle { frame, radius } => typeo_core.Curve3D.Circle {
+                frame: typeo_core.Axis2Placement3D.new(frame.origin.scale(factor), frame.axis, frame.ref_direction),
+                radius: radius * factor,
+            },
+            .Ellipse { frame, semi_major, semi_minor } => typeo_core.Curve3D.Ellipse {
+                frame: typeo_core.Axis2Placement3D.new(frame.origin.scale(factor), frame.axis, frame.ref_direction),
+                semi_major: semi_major * factor,
+                semi_minor: semi_minor * factor,
+            },
+            .BSplineCurve { degree, control_points, weights, knots, mults, closed, rational } => {
+                let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(control_points.len())
+                for p in control_points { pts.push(p.scale(factor)) }
+                typeo_core.Curve3D.BSplineCurve {
+                    degree, control_points: move pts, weights, knots, mults, closed, rational,
+                }
+            },
+            .Polyline { points } => {
+                let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(points.len())
+                for p in points { pts.push(p.scale(factor)) }
+                typeo_core.Curve3D.Polyline { points: move pts }
+            },
+            .ProceduralApprox { kind, fallback } => typeo_core.Curve3D.ProceduralApprox { kind, fallback },
+        }
+        let _ = std.mem.replace(mut c_slot, move scaled)
+    }
+    for b in mut model.bodies {
+        let m = b.transform.m
+        let updated: [f64; 16] = [
+            m[0], m[1], m[2], m[3] * factor,
+            m[4], m[5], m[6], m[7] * factor,
+            m[8], m[9], m[10], m[11] * factor,
+            m[12], m[13], m[14], m[15],
+        ]
+        b.transform = typeo_core.Mat4.from_array(updated)
+    }
+}
+
+/// Appends all entities, topology, bodies, and diagnostics from `src` into `dst`, offsetting all
+/// typed arena handles cleanly.
+pub fn merge_brep_models(mut dst: typeo_core.BRepModel, move src: typeo_core.BRepModel) {
+    let sh_off: u32 = dst.shells.len().to_u32()
+    let fa_off: u32 = dst.faces.len().to_u32()
+    let lp_off: u32 = dst.loops.len().to_u32()
+    let ed_off: u32 = dst.edges.len().to_u32()
+    let vx_off: u32 = dst.vertices.len().to_u32()
+    let su_off: u32 = dst.surfaces.len().to_u32()
+    let c3_off: u32 = dst.curves_3d.len().to_u32()
+    let c2_off: u32 = dst.curves_2d.len().to_u32()
+
+    let typeo_core.BRepModel {
+        bodies, shells, faces, loops, edges, vertices, surfaces, curves_3d, curves_2d,
+        units_mm: _, diagnostics,
+    } = move src
+
+    for v in move vertices { dst.vertices.push(v) }
+    for c2 in move curves_2d { dst.curves_2d.push(move c2) }
+    for c3 in move curves_3d {
+        let adj = match move c3 {
+            .ProceduralApprox { kind, fallback } => typeo_core.Curve3D.ProceduralApprox {
+                kind,
+                fallback: match fallback {
+                    .Some(id) => .Some(typeo_core.Curve3DId { index: id.index + c3_off }),
+                    .None => .None,
+                },
+            },
+            other => other,
+        }
+        dst.curves_3d.push(move adj)
+    }
+    for s in move surfaces {
+        let adj = match move s {
+            .ProceduralApprox { kind, fallback } => typeo_core.Surface.ProceduralApprox {
+                kind,
+                fallback: match fallback {
+                    .Some(id) => .Some(typeo_core.SurfaceId { index: id.index + su_off }),
+                    .None => .None,
+                },
+            },
+            other => other,
+        }
+        dst.surfaces.push(move adj)
+    }
+    for e in move edges {
+        dst.edges.push(typeo_core.Edge {
+            curve: match e.curve {
+                .Some(id) => .Some(typeo_core.Curve3DId { index: id.index + c3_off }),
+                .None => .None,
+            },
+            start_vertex: typeo_core.VertexId { index: e.start_vertex.index + vx_off },
+            end_vertex: typeo_core.VertexId { index: e.end_vertex.index + vx_off },
+            tolerance: e.tolerance,
+            same_sense: e.same_sense,
+        })
+    }
+    for lp in move loops {
+        let new_ces: Vec<typeo_core.CoEdge> = Vec.with_capacity(lp.coedges.len())
+        for ce in lp.coedges {
+            new_ces.push(typeo_core.CoEdge {
+                edge: typeo_core.EdgeId { index: ce.edge.index + ed_off },
+                forward: ce.forward,
+                pcurve: match ce.pcurve {
+                    .Some(id) => .Some(typeo_core.Curve2DId { index: id.index + c2_off }),
+                    .None => .None,
+                },
+            })
+        }
+        dst.loops.push(typeo_core.Loop { outer: lp.outer, coedges: move new_ces })
+    }
+    for f in move faces {
+        let new_lps: Vec<typeo_core.LoopId> = Vec.with_capacity(f.loops.len())
+        for lid in f.loops {
+            new_lps.push(typeo_core.LoopId { index: lid.index + lp_off })
+        }
+        dst.faces.push(typeo_core.Face {
+            surface: typeo_core.SurfaceId { index: f.surface.index + su_off },
+            same_sense: f.same_sense,
+            loops: move new_lps,
+            color: f.color,
+            name: f.name,
+        })
+    }
+    for sh in move shells {
+        let new_faces: Vec<typeo_core.FaceId> = Vec.with_capacity(sh.faces.len())
+        for fid in sh.faces {
+            new_faces.push(typeo_core.FaceId { index: fid.index + fa_off })
+        }
+        dst.shells.push(typeo_core.Shell { closed: sh.closed, faces: move new_faces })
+    }
+    for b in move bodies {
+        let new_shells: Vec<typeo_core.ShellId> = Vec.with_capacity(b.shells.len())
+        for sid in b.shells {
+            new_shells.push(typeo_core.ShellId { index: sid.index + sh_off })
+        }
+        dst.bodies.push(typeo_core.BRepBody {
+            name: b.name,
+            kind: b.kind,
+            shells: move new_shells,
+            color: b.color,
+            transform: b.transform,
+        })
+    }
+    dst.diagnostics.merge(move diagnostics)
+}
+
+/// Decodes all embedded Parasolid blobs in `doc` into one combined [[typeo_core.BRepModel]].
+pub fn decode_all_parasolid_blobs(
+    doc: typeo_sw.SwDocument,
+    mut diag: typeo_core.DiagnosticLog,
+) -> typeo_core.BRepModel {
+    let combined = typeo_core.BRepModel.new(true)
+    for i in 0..doc.parasolid_blobs.len() {
+        let blob_view = doc.parasolid_blobs[i].bytes.view_of()
+        let src_name = doc.parasolid_blobs[i].source_stream.clone()
+        let decoded_opt: Option<typeo_core.BRepModel> = try {
+            .Some(typeo_parasolid.decode_xt_to_brep(blob_view)?)
+        } catch {
+            e => {
+                diag.push(
+                    typeo_core.Diagnostic.warn(
+                        "parasolid.decode_failed",
+                        "failed to decode Parasolid blob: ${std.text.show(e)}",
+                    ).with_stream(src_name),
+                )
+                .None
+            },
+        }
+        if move decoded_opt is .Some(part_model) {
+            merge_brep_models(mut combined, move part_model)
+        }
+    }
+    for d in combined.diagnostics.entries_view() {
+        diag.push(d.clone())
+    }
+    combined
+}
+
+/// Executes `typeo inspect`.
+pub fn run_inspect(file: std.path.OsPath, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(loaded) = load_sw_or_report("inspect", file) else { return 1u8 }
+    let report = build_inspect_report(file.display_safe(), loaded.doc)
+    let text = if json {
+        let raw = std.json.encode(report)
+        std.json.format_pretty(raw) ?? raw
+    } else {
+        format_inspect_human(report)
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        if json { std.sys.Stdio.write_out("\n")? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("typeo inspect: stdout write failed: ${kind.message()}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+/// Executes `typeo streams`.
+pub fn run_streams(
+    file: std.path.OsPath,
+    json: bool,
+    dump: Option<std.path.OsPath>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(loaded) = load_sw_or_report("streams", file) else { return 1u8 }
+
+    if dump is .Some(dump_dir) {
+        let root_str = dump_dir.to_str_lossy()
+        let dumped: u64 = 0u64
+        try {
+            std.sys.Fs.make_dir_all(root_str)?
+            let entries = loaded.archive.entries_view()
+            for i in 0..entries.len() {
+                if !(entries[i].kind is .Stream) { continue }
+                let (parent_opt, dest) = build_safe_dump_path(dump_dir, entries[i].path, i)
+                if parent_opt is .Some(pdir) {
+                    std.sys.Fs.make_dir_all(pdir)?
+                }
+                if loaded.archive.payload_at(i) is .Some(data) {
+                    write_output_bytes(dest, data)?
+                    dumped += 1u64
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("typeo streams: dump failed (${path}): ${kind.message()}")
+                return 1u8
+            },
+        }
+        std.sys.Stdio.eprintln("typeo streams: dumped ${dumped} stream(s) into ${dump_dir.display_safe()}")
+    }
+
+    if json {
+        let entries_copy: Vec<typeo_core.StreamEntry> = []
+        for e in loaded.archive.entries_view() {
+            entries_copy.push(e.clone())
+        }
+        let diag_copy: Vec<typeo_core.Diagnostic> = []
+        for d in loaded.archive.diagnostics.entries_view() {
+            diag_copy.push(d.clone())
+        }
+        let rep = StreamListReport {
+            file_path: file.display_safe(),
+            container_kind: loaded.archive.kind,
+            stream_count: loaded.archive.stream_count(),
+            storage_count: loaded.archive.storage_count(),
+            entries: move entries_copy,
+            diagnostics: move diag_copy,
+        }
+        let raw = std.json.encode(rep)
+        let pretty = std.json.format_pretty(raw) ?? raw
+        try {
+            std.sys.Stdio.write_out("$pretty\n")?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("typeo streams: stdout write failed: ${kind.message()}")
+                return 1u8
+            },
+        }
+    } else {
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        out.push_str("Container: ${container_kind_label(loaded.archive.kind)} (${loaded.archive.stream_count()} streams, ${loaded.archive.storage_count()} storages)\n")
+        for e in loaded.archive.entries_view() {
+            let kind_str = match e.kind {
+                .Stream => if e.compressed { "stream[z]" } else { "stream   " },
+                .Storage => "storage  ",
+                .Root => "root     ",
+            }
+            out.push_str("${kind_str}  ${e.size}  ${e.path}\n")
+        }
+        let text = out.to_str() ?? ""
+        try {
+            std.sys.Stdio.write_out(text)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("typeo streams: stdout write failed: ${kind.message()}")
+                return 1u8
+            },
+        }
+    }
+    0u8
+}
+
+/// Executes `typeo thumb`.
+pub fn run_thumb(file: std.path.OsPath, out_path: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(loaded) = load_sw_or_report("thumb", file) else { return 1u8 }
+    let .Some(thumb) = loaded.doc.thumbnail else {
+        std.sys.Stdio.eprintln("typeo thumb: no embedded PreviewPNG or Preview thumbnail found in ${file.display_safe()}")
+        return 1u8
+    }
+    try {
+        write_output_bytes(out_path, thumb.bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("typeo thumb: write failed (${path}): ${kind.message()}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("typeo thumb: wrote ${thumb.bytes.len()} bytes to ${out_path.display_safe()}")
+    0u8
+}
+
+/// Executes `typeo bom`.
+pub fn run_bom(
+    file: std.path.OsPath,
+    format: BomFormat,
+    out_opt: Option<std.path.OsPath>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(loaded) = load_sw_or_report("bom", file) else { return 1u8 }
+    let text = match format {
+        .Json => {
+            let j = typeo_export.export_bom_json(loaded.doc.bom)
+            "$j\n"
+        },
+        .Csv => typeo_export.export_bom_csv(loaded.doc.bom),
+    }
+    if out_opt is .Some(out_path) {
+        try {
+            write_output_bytes(out_path, std.bytes.of_str(text).view_of())?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("typeo bom: write failed (${path}): ${kind.message()}")
+                return 1u8
+            },
+        }
+    } else {
+        try {
+            std.sys.Stdio.write_out(text)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("typeo bom: stdout write failed: ${kind.message()}")
+                return 1u8
+            },
+        }
+    }
+    0u8
+}
+
+/// Executes `typeo extract-xt`.
+pub fn run_extract_xt(
+    file: std.path.OsPath,
+    out_opt: Option<std.path.OsPath>,
+    all_dir_opt: Option<std.path.OsPath>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if out_opt is .None && all_dir_opt is .None {
+        std.sys.Stdio.eprintln("typeo extract-xt: specify -o <OUT> and/or --all-dir <DIR>")
+        return 2u8
+    }
+    let .Some(loaded) = load_sw_or_report("extract-xt", file) else { return 1u8 }
+    if loaded.doc.parasolid_blobs.is_empty() {
+        std.sys.Stdio.eprintln("typeo extract-xt: no embedded Parasolid XT blobs found in ${file.display_safe()}")
+        return 1u8
+    }
+    if out_opt is .Some(out_path) {
+        let first_bytes = loaded.doc.parasolid_blobs[0].bytes.view_of()
+        try {
+            write_output_bytes(out_path, first_bytes)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
+                return 1u8
+            },
+        }
+        std.sys.Stdio.eprintln("typeo extract-xt: wrote ${first_bytes.len()} bytes to ${out_path.display_safe()}")
+    }
+    if all_dir_opt is .Some(dir_path) {
+        try {
+            std.sys.Fs.make_dir_all(dir_path.to_str_lossy())?
+            for i in 0..loaded.doc.parasolid_blobs.len() {
+                let ext = if loaded.doc.parasolid_blobs[i].is_text { "x_t" } else { "x_b" }
+                let cfg_segs = sanitize_relative_segments(loaded.doc.parasolid_blobs[i].config_name)
+                let cfg_tag = if cfg_segs.is_empty() { "config" } else { cfg_segs[0].clone() }
+                let fname = "${i}_${cfg_tag}.${ext}"
+                let dest = dir_path.join_str(fname)
+                write_output_bytes(dest, loaded.doc.parasolid_blobs[i].bytes.view_of())?
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
+                return 1u8
+            },
+        }
+        std.sys.Stdio.eprintln("typeo extract-xt: extracted ${loaded.doc.parasolid_blobs.len()} blob(s) into ${dir_path.display_safe()}")
+    }
+    0u8
+}
+
+/// Executes `typeo convert`.
+pub fn run_convert(
+    file: std.path.OsPath,
+    target: ExportTarget,
+    out_path: std.path.OsPath,
+    no_yup: bool,
+    scale_opt: Option<f64>,
+    product_name_opt: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if scale_opt is .Some(s) {
+        if !s.is_finite() || s <= 0.0f64 {
+            std.sys.Stdio.eprintln("typeo convert: --scale must be a positive finite number")
+            return 2u8
+        }
+    }
+    let .Some(loaded) = load_sw_or_report("convert", file) else { return 1u8 }
+
+    let diag = typeo_core.DiagnosticLog.new()
+    for d in loaded.doc.diagnostics.entries_view() {
+        diag.push(d.clone())
+    }
+
+    match target {
+        .Step | .Ap242 | .Ap214 => {
+            if loaded.doc.parasolid_blobs.is_empty() {
+                emit_diagnostics_stderr(diag)
+                std.sys.Stdio.eprintln("typeo convert: no embedded Parasolid B-Rep data found in ${file.display_safe()}")
+                return 1u8
+            }
+            let model = decode_all_parasolid_blobs(loaded.doc, mut diag)
+            if model.bodies.is_empty() {
+                emit_diagnostics_stderr(diag)
+                std.sys.Stdio.eprintln("typeo convert: decoded Parasolid stream(s) contained no exportable B-Rep bodies")
+                return 1u8
+            }
+            if scale_opt is .Some(sf) {
+                scale_brep_model(mut model, sf)
+            }
+            let schema = if target is .Ap214 { typeo_export.StepSchema.Ap214 } else { typeo_export.StepSchema.Ap242 }
+            let pname = match product_name_opt {
+                .Some(n) => n.clone(),
+                .None => path_stem_or(file, "TypeO_Model"),
+            }
+            let opts = typeo_export.StepOptions { schema, product_name: pname }
+            let step_text = try {
+                typeo_export.export_step(model, opts)?
+            } catch {
+                e => {
+                    emit_diagnostics_stderr(diag)
+                    std.sys.Stdio.eprintln("typeo convert: STEP export failed: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
+            emit_diagnostics_stderr(diag)
+            try {
+                write_output_bytes(out_path, std.bytes.of_str(step_text).view_of())?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
+                    return 1u8
+                },
+            }
+            0u8
+        },
+        .Glb => {
+            let unit_scale = scale_opt ?? loaded.doc.scene.units.to_meters_scale()
+            let opts = typeo_export.GlbOptions {
+                convert_sw_zup_to_yup: !no_yup,
+                unit_scale,
+            }
+            let glb = try {
+                typeo_export.export_glb(loaded.doc.scene, opts)?
+            } catch {
+                e => {
+                    emit_diagnostics_stderr(diag)
+                    std.sys.Stdio.eprintln("typeo convert: GLB export failed: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
+            emit_diagnostics_stderr(diag)
+            try {
+                write_output_bytes(out_path, glb.view_of())?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
+                    return 1u8
+                },
+            }
+            0u8
+        },
+        .Stl => {
+            let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
+            let stl = try {
+                typeo_export.export_stl_binary(loaded.doc.scene, unit_scale)?
+            } catch {
+                e => {
+                    emit_diagnostics_stderr(diag)
+                    std.sys.Stdio.eprintln("typeo convert: STL export failed: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
+            emit_diagnostics_stderr(diag)
+            try {
+                write_output_bytes(out_path, stl.view_of())?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
+                    return 1u8
+                },
+            }
+            0u8
+        },
+        .Obj => {
+            let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
+            let mtl_path = out_path.with_extension_str("mtl") ?? std.path.OsPath.from_str("${out_path.to_str_lossy()}.mtl")
+            let mtl_basename = if mtl_path.file_name() is .Some(fn_bytes) {
+                let s = std.text.from_utf8_lossy(fn_bytes)
+                if s.is_empty() { "materials.mtl" } else { s }
+            } else {
+                "materials.mtl"
+            }
+            let obj_out = try {
+                typeo_export.export_obj(loaded.doc.scene, mtl_basename, unit_scale)?
+            } catch {
+                e => {
+                    emit_diagnostics_stderr(diag)
+                    std.sys.Stdio.eprintln("typeo convert: OBJ export failed: ${std.text.show(e)}")
+                    return 1u8
+                },
+            }
+            emit_diagnostics_stderr(diag)
+            try {
+                write_output_bytes(out_path, std.bytes.of_str(obj_out.obj).view_of())?
+                write_output_bytes(mtl_path, std.bytes.of_str(obj_out.mtl).view_of())?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
+                    return 1u8
+                },
+            }
+            0u8
+        },
+        .Xb => {
+            if loaded.doc.parasolid_blobs.is_empty() {
+                emit_diagnostics_stderr(diag)
+                std.sys.Stdio.eprintln("typeo convert: no embedded Parasolid XT blob found in ${file.display_safe()}")
+                return 1u8
+            }
+            emit_diagnostics_stderr(diag)
+            try {
+                write_output_bytes(out_path, loaded.doc.parasolid_blobs[0].bytes.view_of())?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
+                    return 1u8
+                },
+            }
+            0u8
+        },
+        .Json => {
+            let report = build_inspect_report(file.display_safe(), loaded.doc)
+            let raw = std.json.encode(report)
+            let pretty = std.json.format_pretty(raw) ?? raw
+            emit_diagnostics_stderr(diag)
+            try {
+                write_output_bytes(out_path, std.bytes.of_str("$pretty\n").view_of())?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
+                    return 1u8
+                },
+            }
+            0u8
+        },
+    }
+}
+
+/// Dispatches a parsed [[TypeoCmd]] to its subcommand handler.
+pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match move cmd {
+        .Inspect { file, json } => run_inspect(file.path, json),
+        .Streams { file, json, dump } => run_streams(file.path, json, dump),
+        .Thumb { file, out } => run_thumb(file.path, out),
+        .Bom { file, format, out } => run_bom(file.path, format, out),
+        .ExtractXt { file, out, all_dir } => run_extract_xt(file.path, out, all_dir),
+        .Convert { file, to, out, no_yup, scale, product_name } => {
+            run_convert(file.path, to, out, no_yup, scale, product_name)
+        },
+    }
+}
