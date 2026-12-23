@@ -1,0 +1,255 @@
+/// SOLIDWORKS document metadata, version decoding, OLE property sets, materials, and thumbnails.
+namespace typeo_core
+
+/// High-level SOLIDWORKS file kind.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum SwFileKind {
+    Part
+    Assembly
+    Drawing
+    Unknown
+}
+
+/// Infers [[SwFileKind]] from a filename or path extension (ASCII case-insensitive).
+pub fn SwFileKind.from_path(path: str) -> SwFileKind {
+    let low = ascii_lower(path)
+    if low.ends_with(".sldprt") {
+        SwFileKind.Part
+    } else if low.ends_with(".sldasm") {
+        SwFileKind.Assembly
+    } else if low.ends_with(".slddrw") {
+        SwFileKind.Drawing
+    } else {
+        SwFileKind.Unknown
+    }
+}
+
+/// SOLIDWORKS version metadata extracted from `ISolidWorksInformation` / `Header2` / `_MO_VERSION_*`.
+@derive(Eq, Show, std.Json)
+pub struct SwVersion {
+    pub major_year: u32 = 0u32
+    pub build_code: u32 = 0u32
+    pub raw_string: str = ""
+}
+
+/// Maps a SOLIDWORKS internal build/schema code (e.g. `8000` -> 2015, `17000` -> 2024, `18000` -> 2025)
+/// to its release year. Returns `0` for unrecognized codes below 1500.
+pub fn sw_year_from_build_code(build_code: u32) -> u32 {
+    if build_code >= 5000u32 {
+        // 5000=2012, 6000=2013, ..., 8000=2015, ..., 18000=2025, 19000=2026
+        2007u32 + (build_code / 1000u32)
+    } else if build_code >= 4700u32 {
+        2011u32
+    } else if build_code >= 4400u32 {
+        2010u32
+    } else if build_code >= 4100u32 {
+        2009u32
+    } else if build_code >= 3800u32 {
+        2008u32
+    } else if build_code >= 3400u32 {
+        2007u32
+    } else if build_code >= 3100u32 {
+        2006u32
+    } else if build_code >= 2800u32 {
+        2005u32
+    } else if build_code >= 2500u32 {
+        2004u32
+    } else if build_code >= 2200u32 {
+        2003u32
+    } else if build_code >= 1950u32 {
+        2002u32
+    } else if build_code >= 1750u32 {
+        2001u32
+    } else if build_code >= 1500u32 {
+        2000u32
+    } else {
+        0u32
+    }
+}
+
+pub fn SwVersion.from_build_code(build_code: u32, move raw_string: str) -> SwVersion {
+    SwVersion {
+        major_year: sw_year_from_build_code(build_code),
+        build_code,
+        raw_string,
+    }
+}
+
+/// Linear RGBA color in `[0.0, 1.0]` range (convertible to/from `[f32; 4]`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct ColorRgba {
+    pub r: f32 = 0.8f32
+    pub g: f32 = 0.8f32
+    pub b: f32 = 0.8f32
+    pub a: f32 = 1.0f32
+}
+
+impl std.Default for ColorRgba {
+    fn default() -> Self {
+        ColorRgba {}
+    }
+}
+
+@inline
+pub fn ColorRgba.new(r: f32, g: f32, b: f32, a: f32) -> ColorRgba {
+    ColorRgba { r, g, b, a }
+}
+
+@inline
+pub fn ColorRgba.from_array(rgba: [f32; 4]) -> ColorRgba {
+    ColorRgba { r: rgba[0], g: rgba[1], b: rgba[2], a: rgba[3] }
+}
+
+@inline
+pub fn ColorRgba.to_array(c: ColorRgba) -> [f32; 4] {
+    [c.r, c.g, c.b, c.a]
+}
+
+/// Typed value inside an `[MS-OLEPS]` property set or SOLIDWORKS custom property.
+@derive(Eq, Show, std.Json)
+pub enum PropertyValue {
+    Text { value: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Bool { value: bool }
+    Filetime { value: u64 }
+    Bytes { value: Vec<u8> }
+}
+
+/// Formats `v` into a concise human-readable string (useful for BOM tables and CLI inspection).
+pub fn PropertyValue.display_text(v: PropertyValue) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Int(n) => {
+            let out: str = ""
+            std.text.push_i64(mut out, n)
+            out
+        },
+        .Float(x) => {
+            let out: str = ""
+            std.text.push_f64_shortest(mut out, x)
+            out
+        },
+        .Bool(b) => if b { "true" } else { "false" },
+        .Filetime(ft) => {
+            let out: str = ""
+            std.text.push_u64(mut out, ft)
+            out
+        },
+        .Bytes(bs) => "<${bs.len()} bytes>",
+    }
+}
+
+/// Single entry inside an `[MS-OLEPS]` property set section.
+@derive(Eq, Show, std.Json)
+pub struct PropertyEntry {
+    pub id: u32
+    pub name: Option<str> = .None
+    pub value: PropertyValue
+}
+
+/// One `[MS-OLEPS]` section identified by its FMTID GUID string and Windows codepage.
+@derive(Eq, Show, std.Json)
+pub struct PropertySet {
+    pub fmtid: str
+    pub codepage: u32 = 1252u32
+    pub entries: Vec<PropertyEntry> = []
+}
+
+pub fn PropertySet.new(move fmtid: str, codepage: u32) -> PropertySet {
+    PropertySet { fmtid, codepage, entries: [] }
+}
+
+pub fn PropertySet.push(mut ps: PropertySet, move entry: PropertyEntry) {
+    ps.entries.push(move entry)
+}
+
+/// Zero-copy lookup of a property entry by numeric OLE PID.
+pub fn PropertySet.get_by_id(ps: PropertySet, id: u32) -> Option<view PropertyEntry> {
+    for i in 0..ps.entries.len() {
+        if ps.entries[i].id == id {
+            return ps.entries.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Zero-copy lookup of a property entry by case-insensitive name.
+pub fn PropertySet.get_by_name(ps: PropertySet, name: str) -> Option<view PropertyEntry> {
+    let want = ascii_lower(name)
+    for i in 0..ps.entries.len() {
+        if ps.entries[i].name is .Some(n) {
+            if ascii_lower(n) == want {
+                return ps.entries.get_view(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Named SOLIDWORKS file-level or configuration-specific custom property.
+@derive(Eq, Show, std.Json)
+pub struct CustomProperty {
+    pub name: str
+    pub value: PropertyValue
+    pub configuration: Option<str> = .None
+}
+
+/// Appearance and physical material metadata extracted from `SwXmlContents/MATERIALTREE` or
+/// display/color streams.
+@derive(Eq, Show, std.Json)
+pub struct MaterialInfo {
+    pub name: str
+    pub database: str = ""
+    pub color_rgba: ColorRgba = ColorRgba {}
+    pub metallic: f32 = 0.0f32
+    pub roughness: f32 = 0.5f32
+    pub density_kg_m3: Option<f64> = .None
+}
+
+/// Image format of an embedded SOLIDWORKS preview stream.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ThumbnailFormat {
+    Png
+    Bmp
+    Wmf
+    Unknown
+}
+
+/// Raw embedded preview thumbnail extracted from `PreviewPNG` or `Preview`.
+@derive(Eq, Show)
+pub struct Thumbnail {
+    pub format: ThumbnailFormat
+    pub bytes: Vec<u8>
+}
+
+/// Complete JSON-serializable summary of a parsed SOLIDWORKS document's metadata.
+@derive(Eq, Show, std.Json)
+pub struct DocumentMeta {
+    pub file_kind: SwFileKind = SwFileKind.Unknown
+    pub container_kind: ContainerKind = ContainerKind.Ole2V3
+    pub version: SwVersion = SwVersion {}
+    pub title: Option<str> = .None
+    pub author: Option<str> = .None
+    pub last_author: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub comments: Option<str> = .None
+    pub keywords: Option<str> = .None
+    pub created_filetime: Option<u64> = .None
+    pub modified_filetime: Option<u64> = .None
+    pub configurations: Vec<str> = []
+    pub active_configuration: Option<str> = .None
+    pub materials: Vec<MaterialInfo> = []
+    pub custom_properties: Vec<CustomProperty> = []
+    pub property_sets: Vec<PropertySet> = []
+    pub external_references: Vec<str> = []
+    pub has_thumbnail: bool = false
+    pub thumbnail_format: Option<ThumbnailFormat> = .None
+    pub thumbnail_bytes_len: u64 = 0u64
+    pub stream_count: u64 = 0u64
+    pub diagnostics: Vec<Diagnostic> = []
+}
+
+pub fn DocumentMeta.new(file_kind: SwFileKind, container_kind: ContainerKind) -> DocumentMeta {
+    DocumentMeta { file_kind, container_kind }
+}

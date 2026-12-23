@@ -1,0 +1,9 @@
+Package {
+    name: "typeo_sw"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "typeo_core" }
+        Dep { name: "typeo_container" }
+    ]
+}

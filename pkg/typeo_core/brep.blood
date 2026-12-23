@@ -1,0 +1,402 @@
+/// Exact B-Rep intermediate representation (`BRepIR`) using flat arena IDs (zero cyclic pointers),
+/// decoupled from Parasolid transmit quirks so `typeo_parasolid` produces it and `typeo_export`
+/// emits ISO 10303-21 STEP AP214/AP242 cleanly.
+namespace typeo_core
+
+/// Typed arena handle for a [[Vertex]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct VertexId { pub index: u32 }
+
+/// Typed arena handle for an [[Edge]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct EdgeId { pub index: u32 }
+
+/// Typed arena handle for a [[Loop]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct LoopId { pub index: u32 }
+
+/// Typed arena handle for a [[Face]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FaceId { pub index: u32 }
+
+/// Typed arena handle for a [[Shell]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ShellId { pub index: u32 }
+
+/// Typed arena handle for a [[Surface]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SurfaceId { pub index: u32 }
+
+/// Typed arena handle for a [[Curve3D]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Curve3DId { pub index: u32 }
+
+/// Typed arena handle for a [[Curve2D]] (surface parameter-space pcurve).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Curve2DId { pub index: u32 }
+
+/// Typed arena handle for a [[BRepBody]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct BodyId { pub index: u32 }
+
+@inline pub fn VertexId.to_u64(id: VertexId) -> u64 { id.index.to_u64() }
+@inline pub fn EdgeId.to_u64(id: EdgeId) -> u64 { id.index.to_u64() }
+@inline pub fn LoopId.to_u64(id: LoopId) -> u64 { id.index.to_u64() }
+@inline pub fn FaceId.to_u64(id: FaceId) -> u64 { id.index.to_u64() }
+@inline pub fn ShellId.to_u64(id: ShellId) -> u64 { id.index.to_u64() }
+@inline pub fn SurfaceId.to_u64(id: SurfaceId) -> u64 { id.index.to_u64() }
+@inline pub fn Curve3DId.to_u64(id: Curve3DId) -> u64 { id.index.to_u64() }
+@inline pub fn Curve2DId.to_u64(id: Curve2DId) -> u64 { id.index.to_u64() }
+@inline pub fn BodyId.to_u64(id: BodyId) -> u64 { id.index.to_u64() }
+
+/// Right-handed local 3D coordinate frame matching STEP `AXIS2_PLACEMENT_3D` and Parasolid axes:
+/// `origin` is the placement location, `axis` is local `+Z` (normal/revolution axis), and
+/// `ref_direction` is local `+X`.
+/// Affine (non-`Copy`, 72B): read parameters borrow at zero cost; call `.clone()` to duplicate.
+@derive(Eq, Show, std.Json)
+pub struct Axis2Placement3D {
+    pub origin: Vec3 = VEC3_ZERO
+    pub axis: Vec3 = VEC3_Z
+    pub ref_direction: Vec3 = VEC3_X
+}
+
+pub fn Axis2Placement3D.standard() -> Axis2Placement3D {
+    Axis2Placement3D {}
+}
+
+pub fn Axis2Placement3D.new(origin: Vec3, axis: Vec3, ref_direction: Vec3) -> Axis2Placement3D {
+    Axis2Placement3D { origin, axis, ref_direction }
+}
+
+/// Computes local `+Y = axis x ref_direction` normalized, or `.None` if degenerate.
+pub fn Axis2Placement3D.y_axis(frame: Axis2Placement3D) -> Option<Vec3> {
+    frame.axis.cross(frame.ref_direction).normalize()
+}
+
+/// Exact analytic, NURBS, or approximated 3D surface geometry.
+@derive(Eq, Show)
+pub enum Surface {
+    Plane { frame: Axis2Placement3D }
+    Cylinder { frame: Axis2Placement3D, radius: f64 }
+    Cone { frame: Axis2Placement3D, radius: f64, semi_angle_rad: f64 }
+    Sphere { frame: Axis2Placement3D, radius: f64 }
+    Torus { frame: Axis2Placement3D, major_radius: f64, minor_radius: f64 }
+    BSplineSurface {
+        u_degree: u32
+        v_degree: u32
+        u_count: u32
+        v_count: u32
+        /// Row-major `u_count * v_count` control points (`u * v_count + v`).
+        control_points: Vec<Vec3>
+        /// Empty when non-rational, or `u_count * v_count` positive weights.
+        weights: Vec<f64>
+        u_knots: Vec<f64>
+        v_knots: Vec<f64>
+        u_mults: Vec<u32>
+        v_mults: Vec<u32>
+        u_closed: bool
+        v_closed: bool
+        rational: bool
+    }
+    /// Procedural Parasolid surface (e.g. `ROLLING_BALL_BLEND`, `OFFSET_SURF`, `SWEPT_SURF`,
+    /// `SPUN_SURF`) optionally referencing a fitted `BSplineSurface` in the surface arena.
+    ProceduralApprox {
+        kind: str
+        fallback: Option<SurfaceId> = .None
+    }
+}
+
+/// Exact analytic, NURBS, polyline, or approximated 3D curve geometry.
+@derive(Eq, Show)
+pub enum Curve3D {
+    Line { origin: Vec3, direction: Vec3 }
+    Circle { frame: Axis2Placement3D, radius: f64 }
+    Ellipse { frame: Axis2Placement3D, semi_major: f64, semi_minor: f64 }
+    BSplineCurve {
+        degree: u32
+        control_points: Vec<Vec3>
+        /// Empty when non-rational, or matching `control_points.len()`.
+        weights: Vec<f64>
+        knots: Vec<f64>
+        mults: Vec<u32>
+        closed: bool
+        rational: bool
+    }
+    Polyline { points: Vec<Vec3> }
+    /// Procedural curve (e.g. `INTERSECTION` chart curve) with an optional fitted curve in arena.
+    ProceduralApprox {
+        kind: str
+        fallback: Option<Curve3DId> = .None
+    }
+}
+
+/// 2D parameter-space curve (pcurve) lying in a face surface's `(u, v)` domain.
+@derive(Eq, Show)
+pub enum Curve2D {
+    Line2D { origin: Vec2, direction: Vec2 }
+    BSplineCurve2D {
+        degree: u32
+        control_points: Vec<Vec2>
+        weights: Vec<f64>
+        knots: Vec<f64>
+        mults: Vec<u32>
+        closed: bool
+        rational: bool
+    }
+    Polyline2D { points: Vec<Vec2> }
+}
+
+/// Topological vertex with 3D coordinates and geometric tolerance.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Vertex {
+    pub point: Vec3
+    pub tolerance: f64 = 1.0e-6f64
+}
+
+/// Topological edge bounded by `start_vertex` and `end_vertex`, optionally carrying a 3D curve.
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub curve: Option<Curve3DId> = .None
+    pub start_vertex: VertexId
+    pub end_vertex: VertexId
+    pub tolerance: f64 = 1.0e-6f64
+    pub same_sense: bool = true
+}
+
+/// Oriented edge use (Parasolid fin / STEP `ORIENTED_EDGE`) within a face [[Loop]].
+@derive(Copy, Eq, Show)
+pub struct CoEdge {
+    pub edge: EdgeId
+    pub forward: bool = true
+    pub pcurve: Option<Curve2DId> = .None
+}
+
+/// Closed ring of [[CoEdge]]s bounding a [[Face]] (`outer: true` for outer boundary, `false` for holes).
+@derive(Eq, Show)
+pub struct Loop {
+    pub outer: bool = true
+    pub coedges: Vec<CoEdge> = []
+}
+
+/// Topological face bounded by one or more [[Loop]]s on a [[Surface]].
+@derive(Eq, Show)
+pub struct Face {
+    pub surface: SurfaceId
+    pub same_sense: bool = true
+    pub loops: Vec<LoopId> = []
+    pub color: Option<ColorRgba> = .None
+    pub name: str = ""
+}
+
+/// Connected collection of [[Face]]s (`closed: true` for manifold solid boundaries).
+@derive(Eq, Show)
+pub struct Shell {
+    pub closed: bool = true
+    pub faces: Vec<FaceId> = []
+}
+
+/// Topological body classification matching Parasolid body types.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum BodyKind {
+    Solid
+    Sheet
+    Wire
+    General
+}
+
+/// One B-Rep body (solid, sheet, wire, or general) composed of one or more [[Shell]]s.
+@derive(Eq, Show)
+pub struct BRepBody {
+    pub name: str = ""
+    pub kind: BodyKind = BodyKind.Solid
+    pub shells: Vec<ShellId> = []
+    pub color: Option<ColorRgba> = .None
+    pub transform: Mat4 = Mat4.identity()
+}
+
+/// Arena-backed exact B-Rep model shared between Parasolid decoding and STEP AP214/AP242 export.
+@derive(Eq, Show)
+pub struct BRepModel {
+    pub bodies: Vec<BRepBody> = []
+    pub shells: Vec<Shell> = []
+    pub faces: Vec<Face> = []
+    pub loops: Vec<Loop> = []
+    pub edges: Vec<Edge> = []
+    pub vertices: Vec<Vertex> = []
+    pub surfaces: Vec<Surface> = []
+    pub curves_3d: Vec<Curve3D> = []
+    pub curves_2d: Vec<Curve2D> = []
+    /// True when coordinates are in millimeters (STEP default); false when still in SW meters.
+    pub units_mm: bool = true
+    pub diagnostics: DiagnosticLog = DiagnosticLog.new()
+}
+
+pub fn BRepModel.new(units_mm: bool) -> BRepModel {
+    BRepModel { units_mm }
+}
+
+pub fn BRepModel.add_vertex(mut m: BRepModel, v: Vertex) -> VertexId {
+    let id = VertexId { index: m.vertices.len().to_u32() }
+    m.vertices.push(v)
+    id
+}
+
+pub fn BRepModel.add_curve_3d(mut m: BRepModel, move c: Curve3D) -> Curve3DId {
+    let id = Curve3DId { index: m.curves_3d.len().to_u32() }
+    m.curves_3d.push(move c)
+    id
+}
+
+pub fn BRepModel.add_curve_2d(mut m: BRepModel, move c: Curve2D) -> Curve2DId {
+    let id = Curve2DId { index: m.curves_2d.len().to_u32() }
+    m.curves_2d.push(move c)
+    id
+}
+
+pub fn BRepModel.add_surface(mut m: BRepModel, move s: Surface) -> SurfaceId {
+    let id = SurfaceId { index: m.surfaces.len().to_u32() }
+    m.surfaces.push(move s)
+    id
+}
+
+pub fn BRepModel.add_edge(mut m: BRepModel, e: Edge) -> EdgeId {
+    let id = EdgeId { index: m.edges.len().to_u32() }
+    m.edges.push(e)
+    id
+}
+
+pub fn BRepModel.add_loop(mut m: BRepModel, move lp: Loop) -> LoopId {
+    let id = LoopId { index: m.loops.len().to_u32() }
+    m.loops.push(move lp)
+    id
+}
+
+pub fn BRepModel.add_face(mut m: BRepModel, move f: Face) -> FaceId {
+    let id = FaceId { index: m.faces.len().to_u32() }
+    m.faces.push(move f)
+    id
+}
+
+pub fn BRepModel.add_shell(mut m: BRepModel, move sh: Shell) -> ShellId {
+    let id = ShellId { index: m.shells.len().to_u32() }
+    m.shells.push(move sh)
+    id
+}
+
+pub fn BRepModel.add_body(mut m: BRepModel, move b: BRepBody) -> BodyId {
+    let id = BodyId { index: m.bodies.len().to_u32() }
+    m.bodies.push(move b)
+    id
+}
+
+/// Validates arena referential integrity and core B-spline array invariants, returning any
+/// errors or warnings found in a [[DiagnosticLog]].
+pub fn BRepModel.validate(m: BRepModel) -> DiagnosticLog {
+    let log = DiagnosticLog.new()
+    let nb = m.bodies.len()
+    let ns = m.shells.len()
+    let nf = m.faces.len()
+    let nl = m.loops.len()
+    let ne = m.edges.len()
+    let nv = m.vertices.len()
+    let nsurf = m.surfaces.len()
+    let nc3 = m.curves_3d.len()
+    let nc2 = m.curves_2d.len()
+
+    for bi in 0..nb {
+        for sid in m.bodies[bi].shells {
+            if sid.to_u64() >= ns {
+                log.push(Diagnostic.error("brep.bad_shell_id", "body references out-of-bounds shell ${sid.index}").with_entity(bi))
+            }
+        }
+    }
+    for si in 0..ns {
+        for fid in m.shells[si].faces {
+            if fid.to_u64() >= nf {
+                log.push(Diagnostic.error("brep.bad_face_id", "shell references out-of-bounds face ${fid.index}").with_entity(si))
+            }
+        }
+    }
+    for fi in 0..nf {
+        let surf_id = m.faces[fi].surface
+        if surf_id.to_u64() >= nsurf {
+            log.push(Diagnostic.error("brep.bad_surface_id", "face references out-of-bounds surface ${surf_id.index}").with_entity(fi))
+        }
+        for lid in m.faces[fi].loops {
+            if lid.to_u64() >= nl {
+                log.push(Diagnostic.error("brep.bad_loop_id", "face references out-of-bounds loop ${lid.index}").with_entity(fi))
+            }
+        }
+    }
+    for li in 0..nl {
+        for ce in m.loops[li].coedges {
+            if ce.edge.to_u64() >= ne {
+                log.push(Diagnostic.error("brep.bad_edge_id", "coedge references out-of-bounds edge ${ce.edge.index}").with_entity(li))
+            }
+            if ce.pcurve is .Some(cid) {
+                if cid.to_u64() >= nc2 {
+                    log.push(Diagnostic.error("brep.bad_pcurve_id", "coedge references out-of-bounds 2D curve ${cid.index}").with_entity(li))
+                }
+            }
+        }
+    }
+    for ei in 0..ne {
+        let e = m.edges[ei]
+        if e.start_vertex.to_u64() >= nv {
+            log.push(Diagnostic.error("brep.bad_vertex_id", "edge start_vertex ${e.start_vertex.index} out of bounds").with_entity(ei))
+        }
+        if e.end_vertex.to_u64() >= nv {
+            log.push(Diagnostic.error("brep.bad_vertex_id", "edge end_vertex ${e.end_vertex.index} out of bounds").with_entity(ei))
+        }
+        if e.curve is .Some(cid) {
+            if cid.to_u64() >= nc3 {
+                log.push(Diagnostic.error("brep.bad_curve3d_id", "edge references out-of-bounds 3D curve ${cid.index}").with_entity(ei))
+            }
+        }
+    }
+    for si in 0..nsurf {
+        match m.surfaces[si] {
+            .BSplineSurface { u_count, v_count, control_points, weights, u_knots, v_knots, u_mults, v_mults, rational, .. } => {
+                let expected_pts = u_count.to_u64() * v_count.to_u64()
+                if control_points.len() != expected_pts {
+                    log.push(Diagnostic.error("brep.bad_bspline_surface", "control_points length mismatch").with_entity(si))
+                }
+                if rational && weights.len() != expected_pts {
+                    log.push(Diagnostic.error("brep.bad_bspline_weights", "rational surface weights length mismatch").with_entity(si))
+                }
+                if u_knots.len() != u_mults.len() || v_knots.len() != v_mults.len() {
+                    log.push(Diagnostic.error("brep.bad_bspline_knots", "surface knot/multiplicity length mismatch").with_entity(si))
+                }
+            },
+            .ProceduralApprox { fallback, .. } => {
+                if fallback is .Some(fid) {
+                    if fid.to_u64() >= nsurf {
+                        log.push(Diagnostic.error("brep.bad_surface_fallback", "procedural surface fallback out of bounds").with_entity(si))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for ci in 0..nc3 {
+        match m.curves_3d[ci] {
+            .BSplineCurve { control_points, weights, knots, mults, rational, .. } => {
+                if rational && weights.len() != control_points.len() {
+                    log.push(Diagnostic.error("brep.bad_bspline_curve_weights", "rational 3D curve weights length mismatch").with_entity(ci))
+                }
+                if knots.len() != mults.len() {
+                    log.push(Diagnostic.error("brep.bad_bspline_curve_knots", "3D curve knot/multiplicity length mismatch").with_entity(ci))
+                }
+            },
+            .ProceduralApprox { fallback, .. } => {
+                if fallback is .Some(fid) {
+                    if fid.to_u64() >= nc3 {
+                        log.push(Diagnostic.error("brep.bad_curve3d_fallback", "procedural 3D curve fallback out of bounds").with_entity(ci))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    log
+}

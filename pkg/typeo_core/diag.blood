@@ -1,0 +1,150 @@
+/// Structured diagnostics and core error types shared across all TypeO packages.
+namespace typeo_core
+
+/// Severity level for non-fatal and fatal structured diagnostics.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Severity {
+    Info
+    Warning
+    Error
+}
+
+/// A structured diagnostic emitted during container parsing, document decoding, Parasolid
+/// schema evaluation, or export.
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: str
+    pub message: str
+    pub stream_path: Option<str> = .None
+    pub entity_id: Option<u64> = .None
+}
+
+pub fn Diagnostic.info(move code: str, move message: str) -> Diagnostic {
+    Diagnostic { severity: Severity.Info, code, message }
+}
+
+pub fn Diagnostic.warn(move code: str, move message: str) -> Diagnostic {
+    Diagnostic { severity: Severity.Warning, code, message }
+}
+
+pub fn Diagnostic.error(move code: str, move message: str) -> Diagnostic {
+    Diagnostic { severity: Severity.Error, code, message }
+}
+
+pub fn Diagnostic.with_stream(move d: Diagnostic, move stream_path: str) -> Diagnostic {
+    Diagnostic { stream_path: .Some(stream_path), ..d }
+}
+
+pub fn Diagnostic.with_entity(move d: Diagnostic, entity_id: u64) -> Diagnostic {
+    Diagnostic { entity_id: .Some(entity_id), ..d }
+}
+
+/// Growable collection of diagnostics threaded through pure parsers and exporters.
+@derive(Eq, Show, std.Json)
+pub struct DiagnosticLog {
+    pub entries: Vec<Diagnostic> = []
+}
+
+impl std.Default for DiagnosticLog {
+    fn default() -> Self {
+        DiagnosticLog.new()
+    }
+}
+
+pub fn DiagnosticLog.new() -> DiagnosticLog {
+    DiagnosticLog { entries: [] }
+}
+
+pub fn DiagnosticLog.len(log: DiagnosticLog) -> u64 {
+    log.entries.len()
+}
+
+pub fn DiagnosticLog.is_empty(log: DiagnosticLog) -> bool {
+    log.entries.is_empty()
+}
+
+pub fn DiagnosticLog.entries_view(log: DiagnosticLog) -> [Diagnostic] {
+    log.entries.view_of()
+}
+
+pub fn DiagnosticLog.push(mut log: DiagnosticLog, move diag: Diagnostic) {
+    log.entries.push(move diag)
+}
+
+pub fn DiagnosticLog.info(mut log: DiagnosticLog, move code: str, move message: str) {
+    log.entries.push(Diagnostic.info(move code, move message))
+}
+
+pub fn DiagnosticLog.warn(mut log: DiagnosticLog, move code: str, move message: str) {
+    log.entries.push(Diagnostic.warn(move code, move message))
+}
+
+pub fn DiagnosticLog.error(mut log: DiagnosticLog, move code: str, move message: str) {
+    log.entries.push(Diagnostic.error(move code, move message))
+}
+
+/// Moves all diagnostics from `other` onto the end of `log` in O(n) without cloning.
+pub fn DiagnosticLog.merge(mut log: DiagnosticLog, move other: DiagnosticLog) {
+    let DiagnosticLog { entries } = move other
+    log.entries.append_move(move entries)
+}
+
+pub fn DiagnosticLog.warning_count(log: DiagnosticLog) -> u64 {
+    let n: u64 = 0u64
+    for d in log.entries {
+        if d.severity is .Warning { n += 1u64 }
+    }
+    n
+}
+
+pub fn DiagnosticLog.error_count(log: DiagnosticLog) -> u64 {
+    let n: u64 = 0u64
+    for d in log.entries {
+        if d.severity is .Error { n += 1u64 }
+    }
+    n
+}
+
+pub fn DiagnosticLog.has_errors(log: DiagnosticLog) -> bool {
+    log.error_count() > 0u64
+}
+
+/// Errors raised while parsing MS-CFB v3/v4 or Modern SOLIDWORKS 2015+ containers.
+@derive(Eq, Show)
+pub enum ContainerError {
+    TooShort { actual: u64, needed: u64 }
+    BadMagic
+    UnsupportedVersion { version: u16 }
+    CorruptHeader { detail: str }
+    CorruptFat { detail: str }
+    CycleDetected { sector: u32 }
+    OutOfBounds { offset: u64, len: u64 }
+    DecompressFailed { stream: str, detail: str }
+    ChecksumMismatch { stream: str, expected: u32, actual: u32 }
+    StreamNotFound { path: str }
+    LimitExceeded { detail: str }
+}
+
+/// Errors raised while decoding SOLIDWORKS streams, OLE property sets, XML, or Parasolid XT.
+@derive(Eq, Show)
+pub enum ParseError {
+    UnexpectedEof { stream: str, offset: u64 }
+    MalformedStream { stream: str, offset: u64, detail: str }
+    UnsupportedFormat { detail: str }
+    UnsupportedSchema { schema: str }
+    InvalidUtf16 { stream: str, offset: u64 }
+    InvalidXml { stream: str, offset: u64, detail: str }
+    MissingRequiredStream { path: str }
+    EntityNotFound { id: u64 }
+}
+
+/// Errors raised while validating or writing STEP, glTF/GLB, STL, OBJ, or raw Parasolid exports.
+@derive(Eq, Show)
+pub enum ExportError {
+    UnsupportedGeometry { detail: str }
+    EmptyModel
+    InvalidTopology { detail: str }
+    InvalidMesh { detail: str }
+    EncodeFailed { detail: str }
+}

@@ -1,0 +1,272 @@
+/// Unified in-memory container archive model shared by MS-CFB v3/v4 and Modern SW 2015+ parsers.
+/// Uses `std.SecureMap` (keyed SipHash-1-3) for untrusted stream paths.
+namespace typeo_core
+
+/// Discriminates the underlying container format detected for a `.SLD*` file.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ContainerKind {
+    Ole2V3
+    Ole2V4
+    ModernSw
+    HybridOle2Modern
+}
+
+/// Entry kind inside a container directory hierarchy.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StreamEntryKind {
+    Stream
+    Storage
+    Root
+}
+
+/// Metadata descriptor for a single stream or storage entry in a [[ContainerArchive]].
+@derive(Eq, Show, std.Json)
+pub struct StreamEntry {
+    pub path: str
+    pub size: u64 = 0u64
+    pub compressed: bool = false
+    pub kind: StreamEntryKind = StreamEntryKind.Stream
+}
+
+/// Default domain-separated SipHash key for deterministic pure (`caps: []`) archive maps.
+/// Callers with `std.sys.Random` can supply a fresh key via [[ContainerArchive.with_sip_key]].
+priv const DEFAULT_ARCHIVE_SIP_KEY: [u8; 16] = [
+    0x54u8, 0x79u8, 0x70u8, 0x65u8, 0x4fu8, 0x43u8, 0x41u8, 0x44u8,
+    0x32u8, 0x30u8, 0x32u8, 0x36u8, 0x53u8, 0x57u8, 0x49u8, 0x52u8,
+]
+
+/// Builds a `SipKey` deterministically from two 64-bit seed words mixed with `std.hash.mix64`.
+priv fn seeded_sip_key(seed_lo: u64, seed_hi: u64) -> std.crypto.SipKey {
+    let k0: u64 = std.hash.mix64(seed_lo ^ 0x5479_7065_4f43_4144u64)
+    let k1: u64 = std.hash.mix64(seed_hi ^ 0x3230_3236_5357_4952u64)
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut raw, 0u64, k0)
+    std.bytes.store_u64_le_slice(mut raw, 8u64, k1)
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+/// Normalizes a stream path by replacing `\` with `/` and stripping any leading `/`.
+pub fn normalize_stream_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let started: bool = false
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        let norm: u8 = if b == '\\' { '/' } else { b }
+        if !started && norm == '/' { continue }
+        started = true
+        out.push_byte(norm)
+    }
+    out.to_str() ?? path.clone()
+}
+
+/// In-memory parsed container archive supporting exact lookup, case-insensitive lookup, prefix
+/// search, and direct child listing backed by HashDoS-safe `std.SecureMap` indices.
+pub struct ContainerArchive {
+    pub kind: ContainerKind
+    priv entries: Vec<StreamEntry>
+    priv payloads: Vec<Vec<u8>>
+    priv exact_index: std.SecureMap<str, u64>
+    priv lower_index: std.SecureMap<str, u64>
+    pub diagnostics: DiagnosticLog
+}
+
+/// Creates an empty archive using a domain-separated deterministic SipHash key (`caps: []`).
+pub fn ContainerArchive.new(kind: ContainerKind) -> ContainerArchive {
+    let key = std.crypto.SipKey.from_bytes(DEFAULT_ARCHIVE_SIP_KEY)
+    ContainerArchive.with_sip_key(kind, key)
+}
+
+/// Creates an empty archive keyed by two caller-supplied 64-bit seed words (e.g. derived from
+/// input file size/header or OS entropy).
+pub fn ContainerArchive.new_seeded(kind: ContainerKind, seed_lo: u64, seed_hi: u64) -> ContainerArchive {
+    ContainerArchive.with_sip_key(kind, seeded_sip_key(seed_lo, seed_hi))
+}
+
+/// Creates an empty archive using an explicit `std.crypto.SipKey` (e.g. `SipKey.random()`).
+pub fn ContainerArchive.with_sip_key(kind: ContainerKind, key: std.crypto.SipKey) -> ContainerArchive {
+    ContainerArchive {
+        kind,
+        entries: [],
+        payloads: [],
+        exact_index: std.SecureMap.with_key(key),
+        lower_index: std.SecureMap.with_key(key),
+        diagnostics: DiagnosticLog.new(),
+    }
+}
+
+/// Inserts or replaces an entry and its payload. Path separators are normalized to `/`.
+pub fn ContainerArchive.add_entry(mut a: ContainerArchive, move entry: StreamEntry, move data: Vec<u8>) {
+    let norm_path = normalize_stream_path(entry.path)
+    let lower_path = ascii_lower(norm_path)
+    let actual_size = if entry.kind is .Stream { data.len() } else { entry.size }
+    let stored = StreamEntry {
+        path: norm_path.clone(),
+        size: actual_size,
+        compressed: entry.compressed,
+        kind: entry.kind,
+    }
+    if a.exact_index.get_cloned_str(norm_path) is .Some(idx) {
+        let _ = std.mem.replace(mut a.entries[idx], move stored)
+        let _ = std.mem.replace(mut a.payloads[idx], move data)
+    } else {
+        let idx: u64 = a.entries.len()
+        a.entries.push(move stored)
+        a.payloads.push(move data)
+        a.exact_index.insert(move norm_path, idx)
+        if !a.lower_index.contains_str(lower_path) {
+            a.lower_index.insert(move lower_path, idx)
+        }
+    }
+}
+
+/// Convenience helper to add a `Stream` entry with its raw (or already decompressed) bytes.
+pub fn ContainerArchive.add_stream(mut a: ContainerArchive, move path: str, move data: Vec<u8>, compressed: bool) {
+    let sz: u64 = data.len()
+    a.add_entry(
+        StreamEntry { path, size: sz, compressed, kind: StreamEntryKind.Stream },
+        move data,
+    )
+}
+
+/// Convenience helper to register a `Storage` (directory) entry with an empty payload.
+pub fn ContainerArchive.add_storage(mut a: ContainerArchive, move path: str) {
+    a.add_entry(
+        StreamEntry { path, size: 0u64, compressed: false, kind: StreamEntryKind.Storage },
+        [],
+    )
+}
+
+pub fn ContainerArchive.len(a: ContainerArchive) -> u64 {
+    a.entries.len()
+}
+
+pub fn ContainerArchive.is_empty(a: ContainerArchive) -> bool {
+    a.entries.is_empty()
+}
+
+/// Zero-copy view of every [[StreamEntry]] in insertion order.
+pub fn ContainerArchive.entries_view(a: ContainerArchive) -> [StreamEntry] {
+    a.entries.view_of()
+}
+
+/// Number of `Stream` entries (excluding `Storage` and `Root`).
+pub fn ContainerArchive.stream_count(a: ContainerArchive) -> u64 {
+    let n: u64 = 0u64
+    for e in a.entries {
+        if e.kind is .Stream { n += 1u64 }
+    }
+    n
+}
+
+/// Number of `Storage` entries.
+pub fn ContainerArchive.storage_count(a: ContainerArchive) -> u64 {
+    let n: u64 = 0u64
+    for e in a.entries {
+        if e.kind is .Storage { n += 1u64 }
+    }
+    n
+}
+
+/// Exact path lookup (after `\` -> `/` normalization).
+pub fn ContainerArchive.contains(a: ContainerArchive, path: str) -> bool {
+    let norm = normalize_stream_path(path)
+    a.exact_index.contains_str(norm)
+}
+
+/// Case-insensitive ASCII path lookup.
+pub fn ContainerArchive.contains_ci(a: ContainerArchive, path: str) -> bool {
+    let key = ascii_lower(normalize_stream_path(path))
+    a.lower_index.contains_str(key)
+}
+
+/// Returns a zero-copy view of the entry metadata for an exact path match.
+pub fn ContainerArchive.get_entry(a: ContainerArchive, path: str) -> Option<view StreamEntry> {
+    let norm = normalize_stream_path(path)
+    let .Some(idx) = a.exact_index.get_cloned_str(norm) else { return .None }
+    a.entries.get_view(idx)
+}
+
+/// Returns a zero-copy view of the entry metadata for a case-insensitive ASCII path match.
+pub fn ContainerArchive.get_entry_ci(a: ContainerArchive, path: str) -> Option<view StreamEntry> {
+    let key = ascii_lower(normalize_stream_path(path))
+    let .Some(idx) = a.lower_index.get_cloned_str(key) else { return .None }
+    a.entries.get_view(idx)
+}
+
+/// Returns a zero-copy `[u8]` slice of a stream's bytes by exact path, or `.None` if absent or
+/// not a stream.
+pub fn ContainerArchive.get_bytes(a: ContainerArchive, path: str) -> Option<[u8]> {
+    let norm = normalize_stream_path(path)
+    let .Some(idx) = a.exact_index.get_cloned_str(norm) else { return .None }
+    if !(a.entries[idx].kind is .Stream) { return .None }
+    .Some(a.payloads[idx].view_of())
+}
+
+/// Returns a zero-copy `[u8]` slice of a stream's bytes by case-insensitive ASCII path.
+pub fn ContainerArchive.get_bytes_ci(a: ContainerArchive, path: str) -> Option<[u8]> {
+    let key = ascii_lower(normalize_stream_path(path))
+    let .Some(idx) = a.lower_index.get_cloned_str(key) else { return .None }
+    if !(a.entries[idx].kind is .Stream) { return .None }
+    .Some(a.payloads[idx].view_of())
+}
+
+/// Returns a zero-copy `[u8]` slice for entry index `idx` (matching [[entries_view]] indices).
+pub fn ContainerArchive.payload_at(a: ContainerArchive, idx: u64) -> Option<[u8]> {
+    if idx >= a.payloads.len() { return .None }
+    .Some(a.payloads[idx].view_of())
+}
+
+/// Returns all entry paths starting with `prefix` (normalized `/` separators).
+pub fn ContainerArchive.find_by_prefix(a: ContainerArchive, prefix: str) -> Vec<str> {
+    let norm = normalize_stream_path(prefix)
+    let out: Vec<str> = []
+    for e in a.entries {
+        if e.path.starts_with(norm) {
+            out.push(e.path.clone())
+        }
+    }
+    out
+}
+
+/// Returns all entry paths matching `prefix` ASCII case-insensitively.
+pub fn ContainerArchive.find_by_prefix_ci(a: ContainerArchive, prefix: str) -> Vec<str> {
+    let lower_pre = ascii_lower(normalize_stream_path(prefix))
+    let out: Vec<str> = []
+    for e in a.entries {
+        if ascii_lower(e.path).starts_with(lower_pre) {
+            out.push(e.path.clone())
+        }
+    }
+    out
+}
+
+/// Lists all entry paths in archive insertion order.
+pub fn ContainerArchive.list_paths(a: ContainerArchive) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(a.entries.len())
+    for e in a.entries {
+        out.push(e.path.clone())
+    }
+    out
+}
+
+/// Lists direct child entry paths under `dir_prefix` (`""` lists top-level entries).
+pub fn ContainerArchive.list_children(a: ContainerArchive, dir_prefix: str) -> Vec<str> {
+    let base = normalize_stream_path(dir_prefix)
+    let has_base = base.len() > 0u64
+    let prefix = if has_base && !base.ends_with("/") { "$base/" } else { base }
+    let out: Vec<str> = []
+    for e in a.entries {
+        if e.path.len() == 0u64 { continue }
+        if prefix.len() == 0u64 {
+            if !e.path.contains("/") {
+                out.push(e.path.clone())
+            }
+        } else if e.path.starts_with(prefix) && e.path.len() > prefix.len() {
+            let rest: view str = e.path[prefix.len()..]
+            if !rest.contains("/") {
+                out.push(e.path.clone())
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,107 @@
+namespace typeo_core
+
+test "f32 and f64 little-endian and big-endian decoding" {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(1.5f32.to_bits())
+    w.push_u64_le(-42.25f64.to_bits())
+    w.push_u32_be(3.75f32.to_bits())
+    w.push_u64_be(12345.625f64.to_bits())
+    let raw = w.into_vec()
+
+    let r = std.bytes.Reader.new(raw)
+    assert read_f32_le(mut r) == .Some(1.5f32)
+    assert read_f64_le(mut r) == .Some(-42.25f64)
+    assert read_f32_be(mut r) == .Some(3.75f32)
+    assert read_f64_be(mut r) == .Some(12345.625f64)
+    assert read_f32_le(mut r) is .None
+    assert read_f64_le(mut r) is .None
+
+    assert load_f32_le(raw, 0u64) == .Some(1.5f32)
+    assert load_f64_le(raw, 4u64) == .Some(-42.25f64)
+    assert load_f32_be(raw, 12u64) == .Some(3.75f32)
+    assert load_f64_be(raw, 16u64) == .Some(12345.625f64)
+    assert load_f64_le(raw, 20u64) is .None
+}
+
+test "decode_utf16le NUL termination, surrogate pairs, and strict errors" {
+    // "SW\0ignored"
+    let s1: [u8; 10] = [0x53u8, 0x00u8, 0x57u8, 0x00u8, 0x00u8, 0x00u8, 0x41u8, 0x00u8, 0x42u8, 0x00u8]
+    assert decode_utf16le(s1) == "SW"
+    assert decode_utf16le_strict(s1)? == "SW"
+
+    // Surrogate pair U+1F600 (0xD83D 0xDE00) in UTF-16LE + NUL
+    let emoji: [u8; 6] = [0x3Du8, 0xD8u8, 0x00u8, 0xDEu8, 0x00u8, 0x00u8]
+    let dec = decode_utf16le_strict(emoji)?
+    assert dec.len() == 4u64
+    assert decode_utf16le(emoji) == dec
+
+    // Unpaired high surrogate: lossy succeeds with U+FFFD, strict fails Malformed
+    let bad_surr: [u8; 4] = [0x00u8, 0xD8u8, 0x00u8, 0x00u8]
+    assert decode_utf16le(bad_surr).len() == 3u64
+    let strict_failed = try {
+        let _ = decode_utf16le_strict(bad_surr)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert strict_failed
+
+    // Odd trailing byte without NUL fails strict
+    let odd: [u8; 3] = [0x41u8, 0x00u8, 0x42u8]
+    assert decode_utf16le(odd) == "A"
+    let odd_failed = try {
+        let _ = decode_utf16le_strict(odd)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert odd_failed
+
+    // Raw decode keeps embedded NUL
+    let with_nul: [u8; 6] = [0x41u8, 0x00u8, 0x00u8, 0x00u8, 0x42u8, 0x00u8]
+    assert decode_utf16le_raw_strict(with_nul)?.len() == 3u64
+}
+
+test "decode_clsid_le parses MS-OLEPS SummaryInformation FMTID" {
+    // {F29F85E0-4FF9-1068-AB91-08002B27B3D9} in Microsoft mixed-endian binary order
+    let raw: [u8; 16] = [
+        0xE0u8, 0x85u8, 0x9Fu8, 0xF2u8,
+        0xF9u8, 0x4Fu8,
+        0x68u8, 0x10u8,
+        0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8,
+    ]
+    let .Some(id) = decode_clsid_le(raw) else { assert false; return }
+    assert id.text() == "f29f85e0-4ff9-1068-ab91-08002b27b3d9"
+    assert format_clsid_braced(id) == "{F29F85E0-4FF9-1068-AB91-08002B27B3D9}"
+    assert decode_clsid_le(raw[0..15]) is .None
+}
+
+test "crc32_ieee matches ISO 3309 standard vector and incremental updates" {
+    assert crc32_ieee(b"") == 0u32
+    assert crc32_ieee(b"123456789") == 0xCBF4_3926u32
+    let part1 = crc32_ieee(b"1234")
+    let combined = crc32_ieee_update(part1, b"56789")
+    assert combined == 0xCBF4_3926u32
+}
+
+test "rol and ror bit rotation helpers and rotated UTF-16LE names" {
+    assert rol_u8(0x81u8, 1u8) == 0x03u8
+    assert ror_u8(0x03u8, 1u8) == 0x81u8
+    assert rol_u8(0xA5u8, 8u8) == 0xA5u8
+    assert rol_u16(0x8001u16, 1u16) == 0x0003u16
+    assert ror_u16(0x0003u16, 1u16) == 0x8001u16
+    assert ror_u16(rol_u16(0x1234u16, 5u16), 5u16) == 0x1234u16
+
+    // Simulate SW 2015+ ROL-3 encoded UTF-16LE name "Header2\0"
+    let plain = b"H\x00e\x00a\x00d\x00e\x00r\x002\x00\x00\x00"
+    let encoded: Vec<u8> = []
+    for b in plain {
+        encoded.push(rol_u8(b, 3u8))
+    }
+    assert decode_rotated_utf16le(encoded.view_of(), 3u8) == "Header2"
+}
+
+test "ascii_lower only lowercases ASCII letters" {
+    assert ascii_lower("SwXmlContents/MATERIALTREE.SLDPRT") == "swxmlcontents/materialtree.sldprt"
+    assert ascii_lower("Config-0") == "config-0"
+}

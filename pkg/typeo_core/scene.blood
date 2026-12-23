@@ -1,0 +1,272 @@
+/// Tessellated mesh, assembly scene graph IR (`SceneIR`), and Bill of Materials (`BomReport`).
+namespace typeo_core
+
+/// 3D mesh vertex position in double precision.
+@derive(Copy, Eq, Show, Default, std.Json)
+pub struct Vertex3 {
+    pub x: f64 = 0.0f64
+    pub y: f64 = 0.0f64
+    pub z: f64 = 0.0f64
+}
+
+@inline
+pub fn Vertex3.new(x: f64, y: f64, z: f64) -> Vertex3 {
+    Vertex3 { x, y, z }
+}
+
+@inline
+pub fn Vertex3.from_vec3(v: Vec3) -> Vertex3 {
+    Vertex3 { x: v.x, y: v.y, z: v.z }
+}
+
+@inline
+pub fn Vertex3.to_vec3(v: Vertex3) -> Vec3 {
+    Vec3 { x: v.x, y: v.y, z: v.z }
+}
+
+/// Linear length unit of coordinates stored in a [[SceneIR]].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum LengthUnit {
+    Meters
+    Millimeters
+    Inches
+}
+
+/// Scale factor converting `unit` coordinates to millimeters.
+pub fn LengthUnit.to_mm_scale(unit: LengthUnit) -> f64 {
+    match unit {
+        .Meters => 1000.0f64,
+        .Millimeters => 1.0f64,
+        .Inches => 25.4f64,
+    }
+}
+
+/// Scale factor converting `unit` coordinates to meters (glTF 2.0 native unit).
+pub fn LengthUnit.to_meters_scale(unit: LengthUnit) -> f64 {
+    match unit {
+        .Meters => 1.0f64,
+        .Millimeters => 0.001f64,
+        .Inches => 0.0254f64,
+    }
+}
+
+/// Contiguous range of triangle indices inside a [[TriMesh]] belonging to one B-Rep face or material.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FaceSpan {
+    pub start_index: u32
+    pub index_count: u32
+    pub material_index: Option<u32> = .None
+    pub face_id: Option<u64> = .None
+}
+
+/// Indexed triangle mesh with flat `f64` position/normal buffers and optional per-face material spans.
+@derive(Eq, Show)
+pub struct TriMesh {
+    pub name: str = ""
+    /// Flat `[x0, y0, z0, x1, y1, z1, ...]` coordinates (length is `3 * vertex_count`).
+    pub positions: Vec<f64> = []
+    /// Flat `[nx0, ny0, nz0, ...]` normals (empty, or length `3 * vertex_count`).
+    pub normals: Vec<f64> = []
+    /// Triangle vertex indices (length is `3 * triangle_count`).
+    pub indices: Vec<u32> = []
+    pub material_index: Option<u32> = .None
+    pub face_spans: Vec<FaceSpan> = []
+    pub bounds: Aabb3 = Aabb3.empty()
+}
+
+pub fn TriMesh.new(move name: str) -> TriMesh {
+    TriMesh { name }
+}
+
+pub fn TriMesh.vertex_count(m: TriMesh) -> u64 {
+    m.positions.len() / 3u64
+}
+
+pub fn TriMesh.triangle_count(m: TriMesh) -> u64 {
+    m.indices.len() / 3u64
+}
+
+/// Appends one vertex position (expanding `bounds`) and returns its 0-based vertex index.
+pub fn TriMesh.push_vertex(mut m: TriMesh, p: Vec3) -> u32 {
+    let idx: u32 = (m.positions.len() / 3u64).to_u32()
+    m.positions.push(p.x)
+    m.positions.push(p.y)
+    m.positions.push(p.z)
+    m.bounds.expand_point(p)
+    idx
+}
+
+/// Appends one vertex position with a matching normal and returns its 0-based vertex index.
+pub fn TriMesh.push_vertex_with_normal(mut m: TriMesh, p: Vec3, n: Vec3) -> u32 {
+    let idx = m.push_vertex(p)
+    m.normals.push(n.x)
+    m.normals.push(n.y)
+    m.normals.push(n.z)
+    idx
+}
+
+/// Appends one triangle by vertex indices `(i0, i1, i2)`.
+pub fn TriMesh.push_triangle(mut m: TriMesh, i0: u32, i1: u32, i2: u32) {
+    m.indices.push(i0)
+    m.indices.push(i1)
+    m.indices.push(i2)
+}
+
+/// Recomputes `bounds` from `positions`.
+pub fn TriMesh.recompute_bounds(mut m: TriMesh) {
+    let b = Aabb3.empty()
+    let count = m.positions.len() / 3u64
+    for i in 0..count {
+        let base = i * 3u64
+        b.expand_point(Vec3 { x: m.positions[base], y: m.positions[base + 1u64], z: m.positions[base + 2u64] })
+    }
+    m.bounds = b
+}
+
+/// Validates structural invariants: positions multiple of 3, normals empty or equal length,
+/// indices multiple of 3, and all indices in bounds.
+pub fn TriMesh.validate(m: TriMesh) -> bool {
+    if (m.positions.len() % 3u64) != 0u64 { return false }
+    if m.normals.len() != 0u64 && m.normals.len() != m.positions.len() { return false }
+    if (m.indices.len() % 3u64) != 0u64 { return false }
+    let vcount = m.positions.len() / 3u64
+    for idx in m.indices {
+        if idx.to_u64() >= vcount { return false }
+    }
+    true
+}
+
+/// Computes area-weighted smooth vertex normals from `positions` and `indices`.
+pub fn TriMesh.compute_vertex_normals(mut m: TriMesh) {
+    let vcount = m.positions.len() / 3u64
+    let acc: Vec<f64> = Vec.filled(vcount * 3u64, 0.0f64)
+    let tcount = m.indices.len() / 3u64
+    for t in 0..tcount {
+        let i0 = m.indices[t * 3u64].to_u64()
+        let i1 = m.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = m.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= vcount || i1 >= vcount || i2 >= vcount { continue }
+        let p0 = Vec3 { x: m.positions[i0 * 3u64], y: m.positions[i0 * 3u64 + 1u64], z: m.positions[i0 * 3u64 + 2u64] }
+        let p1 = Vec3 { x: m.positions[i1 * 3u64], y: m.positions[i1 * 3u64 + 1u64], z: m.positions[i1 * 3u64 + 2u64] }
+        let p2 = Vec3 { x: m.positions[i2 * 3u64], y: m.positions[i2 * 3u64 + 1u64], z: m.positions[i2 * 3u64 + 2u64] }
+        let fnrm = p1.sub(p0).cross(p2.sub(p0))
+        acc[i0 * 3u64] += fnrm.x
+        acc[i0 * 3u64 + 1u64] += fnrm.y
+        acc[i0 * 3u64 + 2u64] += fnrm.z
+        acc[i1 * 3u64] += fnrm.x
+        acc[i1 * 3u64 + 1u64] += fnrm.y
+        acc[i1 * 3u64 + 2u64] += fnrm.z
+        acc[i2 * 3u64] += fnrm.x
+        acc[i2 * 3u64 + 1u64] += fnrm.y
+        acc[i2 * 3u64 + 2u64] += fnrm.z
+    }
+    for v in 0..vcount {
+        let b = v * 3u64
+        let raw = Vec3 { x: acc[b], y: acc[b + 1u64], z: acc[b + 2u64] }
+        let unit = raw.normalize() ?? VEC3_Z
+        acc[b] = unit.x
+        acc[b + 1u64] = unit.y
+        acc[b + 2u64] = unit.z
+    }
+    m.normals = acc
+}
+
+/// One node in an assembly or part scene hierarchy. Child nodes are referenced by index into
+/// `SceneIR.nodes` to keep the scene graph flat, arena-owned, and cycle-checkable.
+@derive(Eq, Show)
+pub struct SceneNode {
+    pub name: str
+    pub config_name: Option<str> = .None
+    pub part_path: Option<str> = .None
+    pub transform: Mat4 = Mat4.identity()
+    pub mesh_indices: Vec<u32> = []
+    pub children: Vec<u32> = []
+    pub suppressed: bool = false
+    pub properties: Vec<CustomProperty> = []
+}
+
+pub fn SceneNode.new(move name: str) -> SceneNode {
+    SceneNode { name }
+}
+
+/// Unified visual scene IR consumed by STL, OBJ, and glTF 2.0 / GLB exporters.
+@derive(Eq, Show)
+pub struct SceneIR {
+    pub meshes: Vec<TriMesh> = []
+    pub materials: Vec<MaterialInfo> = []
+    pub nodes: Vec<SceneNode> = []
+    pub root_nodes: Vec<u32> = []
+    pub units: LengthUnit = LengthUnit.Meters
+    pub diagnostics: DiagnosticLog = DiagnosticLog.new()
+}
+
+pub fn SceneIR.new(units: LengthUnit) -> SceneIR {
+    SceneIR { units }
+}
+
+pub fn SceneIR.add_mesh(mut s: SceneIR, move mesh: TriMesh) -> u32 {
+    let idx: u32 = s.meshes.len().to_u32()
+    s.meshes.push(move mesh)
+    idx
+}
+
+pub fn SceneIR.add_material(mut s: SceneIR, move mat: MaterialInfo) -> u32 {
+    let idx: u32 = s.materials.len().to_u32()
+    s.materials.push(move mat)
+    idx
+}
+
+pub fn SceneIR.add_node(mut s: SceneIR, move node: SceneNode) -> u32 {
+    let idx: u32 = s.nodes.len().to_u32()
+    s.nodes.push(move node)
+    idx
+}
+
+pub fn SceneIR.add_root(mut s: SceneIR, node_idx: u32) {
+    s.root_nodes.push(node_idx)
+}
+
+pub fn SceneIR.total_triangles(s: SceneIR) -> u64 {
+    let total: u64 = 0u64
+    for m in s.meshes {
+        total += m.triangle_count()
+    }
+    total
+}
+
+pub fn SceneIR.total_vertices(s: SceneIR) -> u64 {
+    let total: u64 = 0u64
+    for m in s.meshes {
+        total += m.vertex_count()
+    }
+    total
+}
+
+/// One aggregated row in an assembly Bill of Materials.
+@derive(Eq, Show, std.Json)
+pub struct BomItem {
+    pub item_no: u32
+    pub part_name: str
+    pub config_name: str = ""
+    pub part_path: str = ""
+    pub quantity: u32 = 1u32
+    pub suppressed_count: u32 = 0u32
+    pub material: Option<str> = .None
+    pub properties: Vec<CustomProperty> = []
+}
+
+/// JSON-serializable Bill of Materials report generated from a `.SLDASM` hierarchy.
+@derive(Eq, Show, std.Json)
+pub struct BomReport {
+    pub assembly_name: str
+    pub active_configuration: Option<str> = .None
+    pub total_instances: u32 = 0u32
+    pub unique_parts: u32 = 0u32
+    pub items: Vec<BomItem> = []
+    pub unresolved_references: Vec<str> = []
+    pub diagnostics: Vec<Diagnostic> = []
+}
+
+pub fn BomReport.new(move assembly_name: str) -> BomReport {
+    BomReport { assembly_name }
+}

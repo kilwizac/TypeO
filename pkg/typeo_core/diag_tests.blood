@@ -1,0 +1,34 @@
+namespace typeo_core
+
+test "DiagnosticLog append, merge, counts, and JSON round-trip" {
+    let log = DiagnosticLog.new()
+    assert log.is_empty()
+    assert !log.has_errors()
+
+    log.push(Diagnostic.warn("xt.blend_approx", "rolling ball blend fitted as B-spline")
+        .with_stream("Contents/Config-0-Partition")
+        .with_entity(42u64))
+    log.info("sw.version", "detected SOLIDWORKS 2024")
+
+    let other = DiagnosticLog.new()
+    other.error("cfb.truncated", "mini-stream ended early")
+    log.merge(move other)
+
+    assert log.len() == 3u64
+    assert log.warning_count() == 1u64
+    assert log.error_count() == 1u64
+    assert log.has_errors()
+
+    let encoded = std.json.encode(log)
+    let decoded = std.json.decode<DiagnosticLog>(encoded)?
+    assert decoded == log
+}
+
+test "core error enums construct and compare cleanly" {
+    let ce = ContainerError.ChecksumMismatch { stream: "Header2", expected: 1u32, actual: 2u32 }
+    assert ce is .ChecksumMismatch { expected: 1u32, .. }
+    let pe = ParseError.UnsupportedSchema { schema: "SCH_36000" }
+    assert pe is .UnsupportedSchema { .. }
+    let ee = ExportError.EmptyModel
+    assert ee == ExportError.EmptyModel
+}

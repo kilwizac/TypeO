@@ -1,0 +1,68 @@
+namespace typeo_core
+
+test "TriMesh bounds, validation, and smooth vertex normals" {
+    let m = TriMesh.new("unit_tri")
+    let i0 = m.push_vertex(Vec3.new(0.0f64, 0.0f64, 0.0f64))
+    let i1 = m.push_vertex(Vec3.new(1.0f64, 0.0f64, 0.0f64))
+    let i2 = m.push_vertex(Vec3.new(0.0f64, 1.0f64, 0.0f64))
+    m.push_triangle(i0, i1, i2)
+
+    assert m.vertex_count() == 3u64
+    assert m.triangle_count() == 1u64
+    assert m.validate()
+    assert m.bounds.min == VEC3_ZERO
+    assert m.bounds.max == Vec3.new(1.0f64, 1.0f64, 0.0f64)
+
+    m.compute_vertex_normals()
+    assert m.normals.len() == 9u64
+    assert m.normals[2] == 1.0f64
+    assert m.normals[5] == 1.0f64
+    assert m.normals[8] == 1.0f64
+
+    // Out-of-bounds index fails validation
+    m.push_triangle(0u32, 1u32, 99u32)
+    assert !m.validate()
+}
+
+test "SceneIR assembly graph and BomReport JSON serialization" {
+    let scene = SceneIR.new(LengthUnit.Meters)
+    assert LengthUnit.Meters.to_mm_scale() == 1000.0f64
+    assert LengthUnit.Inches.to_mm_scale() == 25.4f64
+
+    let mat_idx = scene.add_material(MaterialInfo { name: "Steel" })
+    let mesh = TriMesh.new("plate")
+    let a = mesh.push_vertex(VEC3_ZERO)
+    let b = mesh.push_vertex(VEC3_X)
+    let c = mesh.push_vertex(VEC3_Y)
+    mesh.push_triangle(a, b, c)
+    mesh.material_index = .Some(mat_idx)
+    let mesh_idx = scene.add_mesh(move mesh)
+
+    let child = SceneNode.new("plate-1")
+    child.mesh_indices.push(mesh_idx)
+    child.transform = Mat4.translation(Vec3.new(0.1f64, 0.0f64, 0.0f64))
+    let child_idx = scene.add_node(move child)
+
+    let root = SceneNode.new("top_asm")
+    root.children.push(child_idx)
+    let root_idx = scene.add_node(move root)
+    scene.add_root(root_idx)
+
+    assert scene.total_triangles() == 1u64
+    assert scene.total_vertices() == 3u64
+
+    let bom = BomReport.new("top_asm.SLDASM")
+    bom.total_instances = 2u32
+    bom.unique_parts = 1u32
+    bom.items.push(BomItem {
+        item_no: 1u32,
+        part_name: "plate",
+        config_name: "Default",
+        part_path: "parts/plate.SLDPRT",
+        quantity: 2u32,
+        material: .Some("Steel"),
+    })
+    let raw_json = std.json.encode(bom)
+    let parsed = std.json.decode<BomReport>(raw_json)?
+    assert parsed == bom
+}

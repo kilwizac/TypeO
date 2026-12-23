@@ -1,0 +1,52 @@
+namespace typeo_core
+
+test "SwFileKind detection and SwVersion build code mapping" {
+    assert SwFileKind.from_path("bracket.SLDPRT") == SwFileKind.Part
+    assert SwFileKind.from_path("/cad/robot.sldasm") == SwFileKind.Assembly
+    assert SwFileKind.from_path("sheet1.SldDrw") == SwFileKind.Drawing
+    assert SwFileKind.from_path("readme.txt") == SwFileKind.Unknown
+
+    assert sw_year_from_build_code(1500u32) == 2000u32
+    assert sw_year_from_build_code(5000u32) == 2012u32
+    assert sw_year_from_build_code(8000u32) == 2015u32
+    assert sw_year_from_build_code(13000u32) == 2020u32
+    assert sw_year_from_build_code(17000u32) == 2024u32
+    assert sw_year_from_build_code(18000u32) == 2025u32
+    assert sw_year_from_build_code(19000u32) == 2026u32
+
+    let v = SwVersion.from_build_code(18000u32, "SOLIDWORKS 2025 SP1")
+    assert v.major_year == 2025u32
+}
+
+test "PropertySet lookups and DocumentMeta JSON round-trip" {
+    let ps = PropertySet.new("{D5CDD505-2E9C-101B-9397-08002B2CF9AE}", 65001u32)
+    ps.push(PropertyEntry { id: 2u32, name: .Some("PartNo"), value: PropertyValue.Text("BRK-001") })
+    ps.push(PropertyEntry { id: 3u32, name: .Some("Mass"), value: PropertyValue.Float(0.42f64) })
+
+    let .Some(by_id) = ps.get_by_id(2u32) else { assert false; return }
+    assert by_id.value.display_text() == "BRK-001"
+    let .Some(by_name) = ps.get_by_name("mass") else { assert false; return }
+    assert by_name.id == 3u32
+
+    let meta = DocumentMeta.new(SwFileKind.Part, ContainerKind.ModernSw)
+    meta.version = SwVersion.from_build_code(17000u32, "SW 2024")
+    meta.title = .Some("Mounting Bracket")
+    meta.configurations.push("Default")
+    meta.active_configuration = .Some("Default")
+    meta.materials.push(MaterialInfo {
+        name: "6061-T6 Aluminum",
+        database: "solidworks materials.sldmat",
+        color_rgba: ColorRgba.new(0.75f32, 0.78f32, 0.80f32, 1.0f32),
+        metallic: 0.9f32,
+        roughness: 0.25f32,
+        density_kg_m3: .Some(2700.0f64),
+    })
+    meta.property_sets.push(move ps)
+    meta.has_thumbnail = true
+    meta.thumbnail_format = .Some(ThumbnailFormat.Png)
+    meta.thumbnail_bytes_len = 4096u64
+
+    let json = std.json.encode(meta)
+    let round = std.json.decode<DocumentMeta>(json)?
+    assert round == meta
+}

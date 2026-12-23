@@ -1,0 +1,47 @@
+namespace typeo_core
+
+test "ContainerArchive exact, case-insensitive, prefix, and child queries" {
+    let a = ContainerArchive.new_seeded(ContainerKind.ModernSw, 12345u64, 67890u64)
+    assert a.is_empty()
+
+    a.add_storage("Contents")
+    a.add_storage("SwXmlContents")
+    a.add_stream("\\Header2", [1u8, 2u8, 3u8], false)
+    a.add_stream("Contents\\Config-0-Partition", [0x50u8, 0x53u8], true)
+    a.add_stream("Contents/DisplayLists__ZLB", [0x78u8, 0x9Cu8], true)
+    a.add_stream("SwXmlContents/MATERIALTREE", [0x3Cu8, 0x3Eu8], false)
+
+    assert a.len() == 6u64
+    assert a.stream_count() == 4u64
+    assert a.storage_count() == 2u64
+    assert a.contains("Header2")
+    assert a.contains_ci("header2")
+    assert a.contains_ci("contents/config-0-partition")
+
+    let .Some(hdr) = a.get_bytes("Header2") else { assert false; return }
+    assert hdr.len() == 3u64 && hdr[0] == 1u8 && hdr[2] == 3u8
+    let .Some(hdr_ci) = a.get_bytes_ci("HEADER2") else { assert false; return }
+    assert hdr_ci.eq(hdr)
+    assert a.get_bytes("Contents") is .None
+
+    let .Some(entry) = a.get_entry_ci("contents/displaylists__zlb") else { assert false; return }
+    assert entry.compressed && entry.size == 2u64
+
+    let under_contents = a.find_by_prefix("Contents/")
+    assert under_contents.len() == 2u64
+    let top = a.list_children("")
+    assert top.len() == 3u64
+    let kids = a.list_children("Contents")
+    assert kids.len() == 2u64
+}
+
+test "ContainerArchive replacing an existing stream updates payload and size" {
+    let a = ContainerArchive.new(ContainerKind.Ole2V4)
+    a.add_stream("PreviewPNG", [1u8, 2u8], false)
+    a.add_stream("PreviewPNG", [9u8, 8u8, 7u8, 6u8], false)
+    assert a.len() == 1u64
+    let .Some(bs) = a.get_bytes("PreviewPNG") else { assert false; return }
+    assert bs.len() == 4u64 && bs[0] == 9u8
+    let .Some(e) = a.get_entry("PreviewPNG") else { assert false; return }
+    assert e.size == 4u64
+}

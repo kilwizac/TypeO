@@ -1,0 +1,33 @@
+/// Unified MS-CFB v3/v4 and Modern SOLIDWORKS 2015+ container parser (Stage 2 implementation target).
+namespace typeo_container
+
+/// Detects the container kind from the leading bytes of a SOLIDWORKS file without full parsing.
+pub fn detect_kind(bytes: [u8]) -> Option<typeo_core.ContainerKind> {
+    if bytes.len() < 8u64 { return .None }
+    if bytes[0] == 0xD0u8 && bytes[1] == 0xCFu8 && bytes[2] == 0x11u8 && bytes[3] == 0xE0u8
+        && bytes[4] == 0xA1u8 && bytes[5] == 0xB1u8 && bytes[6] == 0x1Au8 && bytes[7] == 0xE1u8 {
+        if bytes.len() >= 28u64 {
+            let major = std.bytes.load_u16_le(bytes, 26u64)
+            if major == 4u16 { return .Some(typeo_core.ContainerKind.Ole2V4) }
+        }
+        return .Some(typeo_core.ContainerKind.Ole2V3)
+    }
+    if bytes[4] == 0x00u8 && bytes[5] == 0x00u8 && bytes[6] == 0x00u8 && bytes[7] == 0x04u8 {
+        return .Some(typeo_core.ContainerKind.ModernSw)
+    }
+    .None
+}
+
+/// Parses a SOLIDWORKS file buffer into a unified [[typeo_core.ContainerArchive]].
+/// Stage 1 stub — full MS-CFB v3/v4 and Modern SW 2015+ decoding lands in Stage 2.
+pub fn open(bytes: [u8]) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    if bytes.len() < 8u64 {
+        fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: 8u64 }
+    }
+    let .Some(kind) = detect_kind(bytes) else {
+        fail typeo_core.ContainerError.BadMagic
+    }
+    let archive = typeo_core.ContainerArchive.new(kind)
+    archive.diagnostics.info("container.stub", "Stage 1 container stub opened empty archive")
+    archive
+}

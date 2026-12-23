@@ -1,0 +1,395 @@
+/// Double-precision (`f64`) CAD vector, 4x4 row-major matrix, and 3D bounding-box math.
+namespace typeo_core
+
+/// 2D double-precision point or vector (used for surface parameters and 2D pcurves).
+@derive(Copy, Eq, Show, Default, std.Json)
+pub struct Vec2 {
+    pub x: f64 = 0.0f64
+    pub y: f64 = 0.0f64
+}
+
+pub const VEC2_ZERO: Vec2 = Vec2 { x: 0.0f64, y: 0.0f64 }
+
+@inline
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 {
+    Vec2 { x, y }
+}
+
+@inline
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+@inline
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+@inline
+pub fn Vec2.scale(v: Vec2, s: f64) -> Vec2 {
+    Vec2 { x: v.x * s, y: v.y * s }
+}
+
+@inline
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+@inline
+pub fn Vec2.norm_sq(v: Vec2) -> f64 {
+    v.x * v.x + v.y * v.y
+}
+
+@inline
+pub fn Vec2.norm(v: Vec2) -> f64 {
+    v.norm_sq().sqrt()
+}
+
+/// Normalizes `v`, returning `.None` for zero-length or non-finite vectors.
+pub fn Vec2.normalize(v: Vec2) -> Option<Vec2> {
+    if !v.x.is_finite() || !v.y.is_finite() { return .None }
+    let n = v.norm()
+    if !n.is_finite() || n == 0.0f64 { return .None }
+    .Some(Vec2 { x: v.x / n, y: v.y / n })
+}
+
+/// 3D double-precision point or vector.
+@derive(Copy, Eq, Show, Default, std.Json)
+pub struct Vec3 {
+    pub x: f64 = 0.0f64
+    pub y: f64 = 0.0f64
+    pub z: f64 = 0.0f64
+}
+
+pub const VEC3_ZERO: Vec3 = Vec3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+pub const VEC3_X: Vec3 = Vec3 { x: 1.0f64, y: 0.0f64, z: 0.0f64 }
+pub const VEC3_Y: Vec3 = Vec3 { x: 0.0f64, y: 1.0f64, z: 0.0f64 }
+pub const VEC3_Z: Vec3 = Vec3 { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+
+@inline
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+@inline
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+@inline
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+@inline
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline
+pub fn Vec3.norm_sq(v: Vec3) -> f64 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+@inline
+pub fn Vec3.norm(v: Vec3) -> f64 {
+    v.norm_sq().sqrt()
+}
+
+/// Normalizes `v`, returning `.None` for zero-length or non-finite vectors.
+pub fn Vec3.normalize(v: Vec3) -> Option<Vec3> {
+    if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() { return .None }
+    let max_c = std.f64.max(v.x.abs(), std.f64.max(v.y.abs(), v.z.abs()))
+    if max_c == 0.0f64 || !max_c.is_finite() { return .None }
+    let sx = v.x / max_c
+    let sy = v.y / max_c
+    let sz = v.z / max_c
+    let n = (sx * sx + sy * sy + sz * sz).sqrt()
+    if !n.is_finite() || n == 0.0f64 { return .None }
+    .Some(Vec3 { x: sx / n, y: sy / n, z: sz / n })
+}
+
+@inline
+pub fn Vec3.dist(a: Vec3, b: Vec3) -> f64 {
+    a.sub(b).norm()
+}
+
+@inline
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+@inline
+pub fn Vec3.approx_eq(a: Vec3, b: Vec3, eps: f64) -> bool {
+    (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps && (a.z - b.z).abs() <= eps
+}
+
+/// 4x4 row-major double-precision affine/projective matrix.
+/// Element at `(row, col)` is `m[row * 4 + col]`. Acts on column vectors on the right (`M * p`),
+/// so `a.mul(b)` applies `b` first and then `a` (`T_world = T_parent.mul(T_local)`).
+/// Affine (non-`Copy`, 128B): read parameters borrow at zero cost; call `.clone()` to duplicate.
+@derive(Eq, Show)
+pub struct Mat4 {
+    pub m: [f64; 16]
+}
+
+impl std.Default for Mat4 {
+    fn default() -> Self {
+        Mat4.identity()
+    }
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0f64, 0.0f64, 0.0f64, 0.0f64,
+            0.0f64, 1.0f64, 0.0f64, 0.0f64,
+            0.0f64, 0.0f64, 1.0f64, 0.0f64,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+}
+
+pub fn Mat4.from_array(m: [f64; 16]) -> Mat4 {
+    Mat4 { m }
+}
+
+@inline
+pub fn Mat4.get(mat: Mat4, row: u64, col: u64) -> f64 requires row < 4u64 && col < 4u64 {
+    mat.m[row * 4u64 + col]
+}
+
+pub fn Mat4.translation(t: Vec3) -> Mat4 {
+    Mat4 {
+        m: [
+            1.0f64, 0.0f64, 0.0f64, t.x,
+            0.0f64, 1.0f64, 0.0f64, t.y,
+            0.0f64, 0.0f64, 1.0f64, t.z,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+}
+
+pub fn Mat4.scale_uniform(s: f64) -> Mat4 {
+    Mat4.scale_xyz(s, s, s)
+}
+
+pub fn Mat4.scale_xyz(sx: f64, sy: f64, sz: f64) -> Mat4 {
+    Mat4 {
+        m: [
+            sx,     0.0f64, 0.0f64, 0.0f64,
+            0.0f64, sy,     0.0f64, 0.0f64,
+            0.0f64, 0.0f64, sz,     0.0f64,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+}
+
+/// Matrix product `a * b` (row-major, column-vector convention).
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0f64; 16]
+    for r in 0..4u64 {
+        let r4 = r * 4u64
+        let a0 = a.m[r4]
+        let a1 = a.m[r4 + 1u64]
+        let a2 = a.m[r4 + 2u64]
+        let a3 = a.m[r4 + 3u64]
+        for c in 0..4u64 {
+            out[r4 + c] = a0 * b.m[c]
+                + a1 * b.m[4u64 + c]
+                + a2 * b.m[8u64 + c]
+                + a3 * b.m[12u64 + c]
+        }
+    }
+    Mat4 { m: out }
+}
+
+/// Transforms a 3D point `p` by `mat` (applying homogeneous divide if `w != 1.0 && w != 0.0`).
+pub fn Mat4.transform_point(mat: Mat4, p: Vec3) -> Vec3 {
+    let x = mat.m[0] * p.x + mat.m[1] * p.y + mat.m[2] * p.z + mat.m[3]
+    let y = mat.m[4] * p.x + mat.m[5] * p.y + mat.m[6] * p.z + mat.m[7]
+    let z = mat.m[8] * p.x + mat.m[9] * p.y + mat.m[10] * p.z + mat.m[11]
+    let w = mat.m[12] * p.x + mat.m[13] * p.y + mat.m[14] * p.z + mat.m[15]
+    if w != 1.0f64 && w != 0.0f64 {
+        Vec3 { x: x / w, y: y / w, z: z / w }
+    } else {
+        Vec3 { x, y, z }
+    }
+}
+
+/// Transforms a 3D direction vector `v` by the upper-left 3x3 linear part of `mat` (no translation).
+pub fn Mat4.transform_dir(mat: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: mat.m[0] * v.x + mat.m[1] * v.y + mat.m[2] * v.z,
+        y: mat.m[4] * v.x + mat.m[5] * v.y + mat.m[6] * v.z,
+        z: mat.m[8] * v.x + mat.m[9] * v.y + mat.m[10] * v.z,
+    }
+}
+
+/// Returns the transpose of `mat`.
+pub fn Mat4.transpose(mat: Mat4) -> Mat4 {
+    Mat4 {
+        m: [
+            mat.m[0], mat.m[4], mat.m[8],  mat.m[12],
+            mat.m[1], mat.m[5], mat.m[9],  mat.m[13],
+            mat.m[2], mat.m[6], mat.m[10], mat.m[14],
+            mat.m[3], mat.m[7], mat.m[11], mat.m[15],
+        ],
+    }
+}
+
+/// Determinant of the upper-left 3x3 linear submatrix (negative indicates a reflection/mirror).
+pub fn Mat4.determinant_3x3(mat: Mat4) -> f64 {
+    let a = mat.m[0]
+    let b = mat.m[1]
+    let c = mat.m[2]
+    let d = mat.m[4]
+    let e = mat.m[5]
+    let f = mat.m[6]
+    let g = mat.m[8]
+    let h = mat.m[9]
+    let i = mat.m[10]
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
+/// Builds a row-major `Mat4` from a SOLIDWORKS 16-double `MathTransform` array:
+/// `data[0..9]` = 3x3 rotation (stored column-major for row-vectors: `[r00, r10, r20, r01, r11, r21, r02, r12, r22]`,
+/// i.e. basis X = `(d0, d1, d2)`, basis Y = `(d3, d4, d5)`, basis Z = `(d6, d7, d8)`),
+/// `data[9..12]` = translation `(tx, ty, tz)` in meters, `data[12]` = uniform scale (treated as `1.0` if `0.0`).
+pub fn Mat4.from_sw_transform(data: [f64; 16]) -> Mat4 {
+    let s = if data[12] == 0.0f64 { 1.0f64 } else { data[12] }
+    Mat4 {
+        m: [
+            data[0] * s, data[3] * s, data[6] * s, data[9],
+            data[1] * s, data[4] * s, data[7] * s, data[10],
+            data[2] * s, data[5] * s, data[8] * s, data[11],
+            0.0f64,      0.0f64,      0.0f64,      1.0f64,
+        ],
+    }
+}
+
+/// Builds a row-major `Mat4` from an explicit row-major 3x3 rotation matrix, translation, and scale.
+pub fn Mat4.from_rot_trans_scale(rot_rm: [f64; 9], trans: Vec3, scale: f64) -> Mat4 {
+    Mat4 {
+        m: [
+            rot_rm[0] * scale, rot_rm[1] * scale, rot_rm[2] * scale, trans.x,
+            rot_rm[3] * scale, rot_rm[4] * scale, rot_rm[5] * scale, trans.y,
+            rot_rm[6] * scale, rot_rm[7] * scale, rot_rm[8] * scale, trans.z,
+            0.0f64,            0.0f64,            0.0f64,            1.0f64,
+        ],
+    }
+}
+
+/// Uniform scale matrix converting SOLIDWORKS internal meters to CAD millimeters (`x 1000.0`).
+pub fn Mat4.meters_to_mm() -> Mat4 {
+    Mat4.scale_uniform(1000.0f64)
+}
+
+/// Uniform scale matrix converting CAD millimeters to meters (`x 0.001`).
+pub fn Mat4.mm_to_meters() -> Mat4 {
+    Mat4.scale_uniform(0.001f64)
+}
+
+/// Right-handed Z-up CAD frame to right-handed Y-up glTF 2.0 frame (`-90°` about +X):
+/// maps `(x, y, z) -> (x, z, -y)` (`+X -> +X`, `+Z -> +Y`, `+Y -> -Z`).
+/// Note: SOLIDWORKS Front-plane parts are natively right-handed Y-up in meters (identity for glTF);
+/// apply `sw_to_gltf_yup` when converting Z-up CAD / Parasolid coordinate frames to glTF Y-up.
+pub fn Mat4.sw_to_gltf_yup() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0f64,  0.0f64, 0.0f64, 0.0f64,
+            0.0f64,  0.0f64, 1.0f64, 0.0f64,
+            0.0f64, -1.0f64, 0.0f64, 0.0f64,
+            0.0f64,  0.0f64, 0.0f64, 1.0f64,
+        ],
+    }
+}
+
+/// Exports `mat` in column-major 16-float order (as required by glTF 2.0 `node.matrix`).
+pub fn Mat4.to_col_major_f64(mat: Mat4) -> [f64; 16] {
+    mat.transpose().m
+}
+
+/// Axis-aligned 3D bounding box in double precision.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Aabb3 {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+/// An empty (inverted) bounding box with `min = +inf`, `max = -inf`.
+pub fn Aabb3.empty() -> Aabb3 {
+    Aabb3 {
+        min: Vec3 { x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY },
+        max: Vec3 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY },
+    }
+}
+
+/// True iff `b` has finite bounds with `min <= max` on all three axes.
+pub fn Aabb3.is_valid(b: Aabb3) -> bool {
+    b.min.is_finite()
+        && b.max.is_finite()
+        && b.min.x <= b.max.x
+        && b.min.y <= b.max.y
+        && b.min.z <= b.max.z
+}
+
+/// Expands `b` in place to include point `p` (ignores non-finite points).
+pub fn Aabb3.expand_point(mut b: Aabb3, p: Vec3) {
+    if !p.is_finite() { return }
+    if p.x < b.min.x { b.min.x = p.x }
+    if p.y < b.min.y { b.min.y = p.y }
+    if p.z < b.min.z { b.min.z = p.z }
+    if p.x > b.max.x { b.max.x = p.x }
+    if p.y > b.max.y { b.max.y = p.y }
+    if p.z > b.max.z { b.max.z = p.z }
+}
+
+/// Returns the union bounding box of `a` and `b`.
+pub fn Aabb3.merge(a: Aabb3, b: Aabb3) -> Aabb3 {
+    if !a.is_valid() { return b }
+    if !b.is_valid() { return a }
+    Aabb3 {
+        min: Vec3 {
+            x: std.f64.min(a.min.x, b.min.x),
+            y: std.f64.min(a.min.y, b.min.y),
+            z: std.f64.min(a.min.z, b.min.z),
+        },
+        max: Vec3 {
+            x: std.f64.max(a.max.x, b.max.x),
+            y: std.f64.max(a.max.y, b.max.y),
+            z: std.f64.max(a.max.z, b.max.z),
+        },
+    }
+}
+
+/// Returns the extents (`max - min`), or `VEC3_ZERO` when invalid.
+pub fn Aabb3.extents(b: Aabb3) -> Vec3 {
+    if !b.is_valid() { return VEC3_ZERO }
+    b.max.sub(b.min)
+}
+
+/// Returns the center `(min + max) * 0.5`, or `VEC3_ZERO` when invalid.
+pub fn Aabb3.center(b: Aabb3) -> Vec3 {
+    if !b.is_valid() { return VEC3_ZERO }
+    b.min.add(b.max).scale(0.5f64)
+}

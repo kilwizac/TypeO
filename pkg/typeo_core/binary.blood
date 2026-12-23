@@ -1,0 +1,219 @@
+/// Binary decoding, bit-rotation, UTF-16LE, MS-CFB mixed-endian CLSID, and IEEE CRC-32 helpers
+/// for TypeO's pure-Blood SOLIDWORKS parsers.
+namespace typeo_core
+
+/// Reads a little-endian IEEE 754 `f32` from `r` and advances by 4 bytes, or returns `.None`
+/// without advancing if fewer than 4 bytes remain.
+@inline
+pub fn read_f32_le(mut r: std.bytes.Reader) -> Option<f32> {
+    let .Some(bits) = r.u32_le() else { return .None }
+    .Some(std.f32.from_bits(bits))
+}
+
+/// Reads a little-endian IEEE 754 `f64` from `r` and advances by 8 bytes, or returns `.None`
+/// without advancing if fewer than 8 bytes remain.
+@inline
+pub fn read_f64_le(mut r: std.bytes.Reader) -> Option<f64> {
+    let .Some(bits) = r.u64_le() else { return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+/// Reads a big-endian IEEE 754 `f32` from `r` and advances by 4 bytes, or returns `.None`
+/// without advancing if fewer than 4 bytes remain.
+@inline
+pub fn read_f32_be(mut r: std.bytes.Reader) -> Option<f32> {
+    let .Some(bits) = r.u32_be() else { return .None }
+    .Some(std.f32.from_bits(bits))
+}
+
+/// Reads a big-endian IEEE 754 `f64` from `r` and advances by 8 bytes, or returns `.None`
+/// without advancing if fewer than 8 bytes remain.
+@inline
+pub fn read_f64_be(mut r: std.bytes.Reader) -> Option<f64> {
+    let .Some(bits) = r.u64_be() else { return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+/// Loads a little-endian IEEE 754 `f32` at `offset` in `bytes`, or `.None` if out of bounds.
+@inline
+pub fn load_f32_le(bytes: [u8], offset: u64) -> Option<f32> {
+    if offset > bytes.len() || bytes.len() - offset < 4u64 { return .None }
+    .Some(std.f32.from_bits(std.bytes.load_u32_le(bytes, offset)))
+}
+
+/// Loads a little-endian IEEE 754 `f64` at `offset` in `bytes`, or `.None` if out of bounds.
+@inline
+pub fn load_f64_le(bytes: [u8], offset: u64) -> Option<f64> {
+    if offset > bytes.len() || bytes.len() - offset < 8u64 { return .None }
+    .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, offset)))
+}
+
+/// Loads a big-endian IEEE 754 `f32` at `offset` in `bytes`, or `.None` if out of bounds.
+@inline
+pub fn load_f32_be(bytes: [u8], offset: u64) -> Option<f32> {
+    if offset > bytes.len() || bytes.len() - offset < 4u64 { return .None }
+    .Some(std.f32.from_bits(std.bytes.load_u32_be(bytes, offset)))
+}
+
+/// Loads a big-endian IEEE 754 `f64` at `offset` in `bytes`, or `.None` if out of bounds.
+@inline
+pub fn load_f64_be(bytes: [u8], offset: u64) -> Option<f64> {
+    if offset > bytes.len() || bytes.len() - offset < 8u64 { return .None }
+    .Some(std.f64.from_bits(std.bytes.load_u64_be(bytes, offset)))
+}
+
+/// Unpacks little-endian `u16` code units from `bytes`, optionally stopping at the first `0x0000`
+/// NUL terminator. When `stop_at_nul` is true, any trailing odd byte after a NUL is ignored.
+priv fn unpack_utf16le_units(bytes: [u8], stop_at_nul: bool) -> Vec<u16> {
+    let pairs: u64 = bytes.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(pairs)
+    for i in 0..pairs {
+        let u: u16 = std.bytes.load_u16_le(bytes, i * 2u64)
+        if stop_at_nul && u == 0u16 { break }
+        units.push(u)
+    }
+    units
+}
+
+/// Decodes a UTF-16LE byte slice (stopping at the first NUL code unit `0x0000`) into UTF-8.
+/// Unpaired surrogates become U+FFFD; an odd trailing byte before NUL is ignored.
+pub fn decode_utf16le(bytes: [u8]) -> str {
+    let units = unpack_utf16le_units(bytes, true)
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Decodes a UTF-16LE byte slice (stopping at the first NUL code unit `0x0000`) into strict
+/// UTF-8. Fails `std.Malformed` on an unpaired surrogate or an unaligned trailing byte before NUL.
+pub fn decode_utf16le_strict(bytes: [u8]) -> str fails { std.Malformed } {
+    let pairs: u64 = bytes.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(pairs)
+    let saw_nul: bool = for i in 0..pairs {
+        let u: u16 = std.bytes.load_u16_le(bytes, i * 2u64)
+        if u == 0u16 { break true }
+        units.push(u)
+    } else {
+        false
+    }
+    if !saw_nul && (bytes.len() % 2u64) != 0u64 {
+        fail std.Malformed { at: bytes.len() - 1u64 }
+    }
+    std.utf16.utf16_to_utf8_strict(units.view_of())?
+}
+
+/// Decodes all UTF-16LE code units in `bytes` (without truncating at embedded NULs) lossily.
+pub fn decode_utf16le_raw(bytes: [u8]) -> str {
+    let units = unpack_utf16le_units(bytes, false)
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Decodes all UTF-16LE code units in `bytes` strictly, failing `std.Malformed` on odd byte length
+/// or unpaired surrogates.
+pub fn decode_utf16le_raw_strict(bytes: [u8]) -> str fails { std.Malformed } {
+    if (bytes.len() % 2u64) != 0u64 {
+        fail std.Malformed { at: bytes.len() - 1u64 }
+    }
+    let units = unpack_utf16le_units(bytes, false)
+    std.utf16.utf16_to_utf8_strict(units.view_of())?
+}
+
+/// Decodes a 16-byte Microsoft mixed-endian GUID / CLSID (`Data1: u32 LE`, `Data2: u16 LE`,
+/// `Data3: u16 LE`, `Data4: [u8; 8]` big-endian) into a canonical `std.Uuid`, or `.None` if
+/// `bytes.len() < 16`.
+pub fn decode_clsid_le(bytes: [u8]) -> Option<std.Uuid> {
+    if bytes.len() < 16u64 { return .None }
+    let d1: u64 = std.bytes.load_u32_le(bytes, 0u64).to_u64()
+    let d2: u64 = std.bytes.load_u16_le(bytes, 4u64).to_u64()
+    let d3: u64 = std.bytes.load_u16_le(bytes, 6u64).to_u64()
+    let hi: u64 = (d1 << 32u64) | (d2 << 16u64) | d3
+    let lo: u64 = std.bytes.load_u64_be(bytes, 8u64)
+    .Some(std.Uuid { hi, lo })
+}
+
+/// Formats `id` in uppercase braced Microsoft GUID style: `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_clsid_braced(id: std.Uuid) -> str {
+    let lower = id.text()
+    let out = std.bytes.Bytes.with_capacity(38u64)
+    out.push_byte('{')
+    for i in 0..lower.len() {
+        let b: u8 = lower.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// Standard ISO 3309 / IEEE 802.3 / zlib CRC-32 (reflected polynomial `0xEDB88320`, init `0xFFFFFFFF`,
+/// final XOR `0xFFFFFFFF`). For `"123456789"` returns `0xCBF43926`.
+@inline
+@overflow(wrap)
+pub fn crc32_ieee(bytes: [u8]) -> u32 {
+    std.hash.crc32(bytes)
+}
+
+/// Incremental IEEE CRC-32 update: `crc32_ieee_update(crc32_ieee(a), b) == crc32_ieee(a ++ b)`.
+@inline
+@overflow(wrap)
+pub fn crc32_ieee_update(crc: u32, bytes: [u8]) -> u32 {
+    std.hash.crc32_from(crc, bytes)
+}
+
+/// Rotates `x` left by `n` bits (modulo 8; never traps).
+@inline
+@overflow(wrap)
+pub fn rol_u8(x: u8, n: u8) -> u8 {
+    x.rotate_left(n)
+}
+
+/// Rotates `x` right by `n` bits (modulo 8; never traps).
+@inline
+@overflow(wrap)
+pub fn ror_u8(x: u8, n: u8) -> u8 {
+    x.rotate_right(n)
+}
+
+/// Rotates `x` left by `n` bits (modulo 16; never traps).
+@inline
+@overflow(wrap)
+pub fn rol_u16(x: u16, n: u16) -> u16 {
+    x.rotate_left(n)
+}
+
+/// Rotates `x` right by `n` bits (modulo 16; never traps).
+@inline
+@overflow(wrap)
+pub fn ror_u16(x: u16, n: u16) -> u16 {
+    x.rotate_right(n)
+}
+
+/// Decodes a SOLIDWORKS 2015+ bit-rotated UTF-16LE stream name by rotating each byte right by
+/// `shift` bits before unpacking UTF-16LE (stopping at the first NUL code unit).
+pub fn decode_rotated_utf16le(bytes: [u8], shift: u8) -> str {
+    let pairs: u64 = bytes.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(pairs)
+    for i in 0..pairs {
+        let lo: u8 = ror_u8(bytes[i * 2u64], shift)
+        let hi: u8 = ror_u8(bytes[i * 2u64 + 1u64], shift)
+        let u: u16 = lo.to_u16() | (hi.to_u16() << 8u16)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Returns an ASCII-lowercased copy of `s` (non-ASCII UTF-8 bytes preserved verbatim).
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}

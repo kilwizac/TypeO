@@ -1,0 +1,59 @@
+namespace typeo_core
+
+test "BRepModel arena construction and validation passes for planar face" {
+    let m = BRepModel.new(true)
+    let v0 = m.add_vertex(Vertex { point: Vec3.new(0.0f64, 0.0f64, 0.0f64) })
+    let v1 = m.add_vertex(Vertex { point: Vec3.new(10.0f64, 0.0f64, 0.0f64) })
+    let v2 = m.add_vertex(Vertex { point: Vec3.new(10.0f64, 10.0f64, 0.0f64) })
+
+    let c0 = m.add_curve_3d(Curve3D.Line { origin: Vec3.new(0.0f64, 0.0f64, 0.0f64), direction: VEC3_X })
+    let c1 = m.add_curve_3d(Curve3D.Line { origin: Vec3.new(10.0f64, 0.0f64, 0.0f64), direction: VEC3_Y })
+    let c2 = m.add_curve_3d(Curve3D.Line { origin: Vec3.new(10.0f64, 10.0f64, 0.0f64), direction: Vec3.new(-1.0f64, -1.0f64, 0.0f64) })
+
+    let e0 = m.add_edge(Edge { curve: .Some(c0), start_vertex: v0, end_vertex: v1 })
+    let e1 = m.add_edge(Edge { curve: .Some(c1), start_vertex: v1, end_vertex: v2 })
+    let e2 = m.add_edge(Edge { curve: .Some(c2), start_vertex: v2, end_vertex: v0 })
+
+    let lp = m.add_loop(Loop {
+        outer: true,
+        coedges: [
+            CoEdge { edge: e0, forward: true },
+            CoEdge { edge: e1, forward: true },
+            CoEdge { edge: e2, forward: true },
+        ],
+    })
+    let surf = m.add_surface(Surface.Plane { frame: Axis2Placement3D.standard() })
+    let face = m.add_face(Face { surface: surf, same_sense: true, loops: [lp], name: "bottom" })
+    let shell = m.add_shell(Shell { closed: false, faces: [face] })
+    let _body = m.add_body(BRepBody { name: "sheet1", kind: BodyKind.Sheet, shells: [shell] })
+
+    let diag = m.validate()
+    assert !diag.has_errors()
+    assert diag.is_empty()
+}
+
+test "BRepModel.validate catches dangling IDs and invalid B-spline weights" {
+    let m = BRepModel.new(true)
+    let _bad_surf = m.add_surface(Surface.BSplineSurface {
+        u_degree: 1u32,
+        v_degree: 1u32,
+        u_count: 2u32,
+        v_count: 2u32,
+        control_points: [VEC3_ZERO, VEC3_X, VEC3_Y, Vec3.new(1.0f64, 1.0f64, 0.0f64)],
+        weights: [1.0f64],
+        u_knots: [0.0f64, 1.0f64],
+        v_knots: [0.0f64, 1.0f64],
+        u_mults: [2u32, 2u32],
+        v_mults: [2u32, 2u32],
+        u_closed: false,
+        v_closed: false,
+        rational: true,
+    })
+    let _bad_face = m.add_face(Face {
+        surface: SurfaceId { index: 99u32 },
+        loops: [LoopId { index: 5u32 }],
+    })
+    let diag = m.validate()
+    assert diag.has_errors()
+    assert diag.error_count() == 3u64
+}

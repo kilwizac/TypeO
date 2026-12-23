@@ -1,0 +1,14 @@
+/// Pure-Blood schema-driven Parasolid XT binary transmit (`x_b`/`p_b`) decoder into
+/// [[typeo_core.BRepModel]] (Stage 2 implementation target).
+namespace typeo_parasolid
+
+/// Decodes a Parasolid XT binary transmit stream into an arena-backed [[typeo_core.BRepModel]].
+/// Stage 1 stub — full schema-driven XT decoding lands in Stage 2.
+pub fn decode_xt(bytes: [u8]) -> typeo_core.BRepModel fails { typeo_core.ParseError } {
+    if bytes.len() == 0u64 {
+        fail typeo_core.ParseError.UnexpectedEof { stream: "parasolid.xt", offset: 0u64 }
+    }
+    let model = typeo_core.BRepModel.new(true)
+    model.diagnostics.info("parasolid.stub", "Stage 1 Parasolid stub decoded empty BRepModel")
+    model
+}

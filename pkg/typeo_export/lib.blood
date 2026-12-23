@@ -1,0 +1,24 @@
+/// Pure-Blood CAD exporters: ISO 10303-21 STEP AP214/AP242, glTF 2.0 / GLB, Binary STL, and OBJ
+/// (Stage 2 implementation target).
+namespace typeo_export
+
+/// Exports a [[typeo_core.BRepModel]] to ISO 10303-21 STEP ASCII text.
+/// Stage 1 stub — full STEP AP214/AP242 emitter lands in Stage 2.
+pub fn write_step(model: typeo_core.BRepModel) -> str fails { typeo_core.ExportError } {
+    if model.bodies.is_empty() {
+        fail typeo_core.ExportError.EmptyModel
+    }
+    "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
+}
+
+/// Exports a [[typeo_core.SceneIR]] to Binary STL bytes.
+/// Stage 1 stub — full Binary STL/OBJ/GLB emitters land in Stage 2.
+pub fn write_stl_binary(scene: typeo_core.SceneIR) -> Vec<u8> fails { typeo_core.ExportError } {
+    if scene.total_triangles() == 0u64 {
+        fail typeo_core.ExportError.EmptyModel
+    }
+    let w = std.bytes.Writer.with_capacity(84u64)
+    w.resize(80u64, 0u8)
+    w.push_u32_le(0u32)
+    w.into_vec()
+}

@@ -1,0 +1,11 @@
+/// SOLIDWORKS document streams, `[MS-OLEPS]` property sets, XML manifests, thumbnails,
+/// tessellation, and assembly tree decoders (Stage 2 implementation target).
+namespace typeo_sw
+
+/// Extracts high-level document metadata from a parsed [[typeo_core.ContainerArchive]].
+/// Stage 1 stub — full stream decoding lands in Stage 2.
+pub fn inspect_meta(archive: typeo_core.ContainerArchive, path_hint: str) -> typeo_core.DocumentMeta {
+    let meta = typeo_core.DocumentMeta.new(typeo_core.SwFileKind.from_path(path_hint), archive.kind)
+    meta.stream_count = archive.stream_count()
+    meta
+}

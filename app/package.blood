@@ -1,0 +1,13 @@
+Package {
+    name: "typeo"
+    version: "0.1.0"
+    entry: "typeo.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "typeo_core" }
+        Dep { name: "typeo_container" }
+        Dep { name: "typeo_sw" }
+        Dep { name: "typeo_parasolid" }
+        Dep { name: "typeo_export" }
+    ]
+}
