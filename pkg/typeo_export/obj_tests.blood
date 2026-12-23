@@ -1,0 +1,57 @@
+namespace typeo_export
+
+test "OBJ + MTL export uses 1-based global indices across multi-node scenes and matches material names" {
+    let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Millimeters)
+    let mat_al = scene.add_material(typeo_core.MaterialInfo {
+        name: "6061 Aluminum",
+        color_rgba: typeo_core.ColorRgba.new(0.75f32, 0.78f32, 0.8f32, 1.0f32),
+    })
+    let mat_cu = scene.add_material(typeo_core.MaterialInfo {
+        name: "Copper",
+        color_rgba: typeo_core.ColorRgba.new(0.9f32, 0.45f32, 0.25f32, 1.0f32),
+    })
+
+    // Mesh 0: 3 vertices, 1 triangle.
+    let m0 = typeo_core.TriMesh.new("Part A")
+    let a0 = m0.push_vertex(typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64))
+    let a1 = m0.push_vertex(typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64))
+    let a2 = m0.push_vertex(typeo_core.Vec3.new(0.0f64, 10.0f64, 0.0f64))
+    m0.push_triangle(a0, a1, a2)
+    m0.material_index = .Some(mat_al)
+    let m0_id = scene.add_mesh(move m0)
+
+    // Mesh 1: 3 vertices, 1 triangle.
+    let m1 = typeo_core.TriMesh.new("Part B")
+    let b0 = m1.push_vertex(typeo_core.Vec3.new(0.0f64, 0.0f64, 5.0f64))
+    let b1 = m1.push_vertex(typeo_core.Vec3.new(5.0f64, 0.0f64, 5.0f64))
+    let b2 = m1.push_vertex(typeo_core.Vec3.new(0.0f64, 5.0f64, 5.0f64))
+    m1.push_triangle(b0, b1, b2)
+    m1.material_index = .Some(mat_cu)
+    let m1_id = scene.add_mesh(move m1)
+
+    let n0 = typeo_core.SceneNode.new("Node A")
+    n0.mesh_indices.push(m0_id)
+    let n0_id = scene.add_node(move n0)
+
+    let n1 = typeo_core.SceneNode.new("Node B")
+    n1.mesh_indices.push(m1_id)
+    let n1_id = scene.add_node(move n1)
+
+    scene.add_root(n0_id)
+    scene.add_root(n1_id)
+
+    let res = export_obj(scene, "assembly.mtl", 1.0f64)?
+    assert res.obj.contains("mtllib assembly.mtl\n")
+    assert res.obj.contains("o Node_A\ng Part_A\n")
+    assert res.obj.contains("o Node_B\ng Part_B\n")
+    assert res.obj.contains("usemtl 6061_Aluminum_0\n")
+    assert res.obj.contains("usemtl Copper_1\n")
+    // First mesh uses indices 1..3; second mesh MUST continue cumulatively at 4..6!
+    assert res.obj.contains("f 1//1 2//2 3//3\n")
+    assert res.obj.contains("f 4//4 5//5 6//6\n")
+
+    assert res.mtl.contains("newmtl 6061_Aluminum_0\n")
+    assert res.mtl.contains("newmtl Copper_1\n")
+    assert res.mtl.contains("Kd 0.75 0.78 0.8\n")
+    assert res.mtl.contains("d 1.0\n")
+}

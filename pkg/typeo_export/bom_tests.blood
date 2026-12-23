@@ -1,0 +1,36 @@
+namespace typeo_export
+
+test "BOM JSON pretty-print round-trip and RFC 4180 CSV escaping" {
+    let bom = typeo_core.BomReport.new("Robot_Arm.SLDASM")
+    bom.active_configuration = .Some("Default")
+    bom.total_instances = 5u32
+    bom.unique_parts = 2u32
+    bom.items.push(typeo_core.BomItem {
+        item_no: 1u32,
+        part_name: "Bracket, \"Left\"",
+        config_name: "Rev A",
+        part_path: "parts/bracket.SLDPRT",
+        quantity: 2u32,
+        suppressed_count: 0u32,
+        material: .Some("6061-T6, Alloy"),
+    })
+    bom.items.push(typeo_core.BomItem {
+        item_no: 2u32,
+        part_name: "Bolt\nM6",
+        config_name: "Default",
+        part_path: "hardware/m6.SLDPRT",
+        quantity: 3u32,
+        suppressed_count: 1u32,
+        material: .None,
+    })
+
+    let json = export_bom_json(bom)
+    assert json.contains("\n")
+    let decoded = std.json.decode<typeo_core.BomReport>(json)?
+    assert decoded == bom
+
+    let csv = export_bom_csv(bom)
+    assert csv.starts_with("Item,Part Name,Configuration,Quantity,Suppressed,Material,Part Path\r\n")
+    assert csv.contains("1,\"Bracket, \"\"Left\"\"\",Rev A,2,0,\"6061-T6, Alloy\",parts/bracket.SLDPRT\r\n")
+    assert csv.contains("2,\"Bolt\nM6\",Default,3,1,,hardware/m6.SLDPRT\r\n")
+}

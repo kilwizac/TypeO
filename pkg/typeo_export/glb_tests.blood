@@ -1,0 +1,137 @@
+namespace typeo_export
+
+priv fn make_sample_glb_scene() -> typeo_core.SceneIR {
+    let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    let m0 = scene.add_material(typeo_core.MaterialInfo {
+        name: "BlueSteel",
+        color_rgba: typeo_core.ColorRgba.new(0.1f32, 0.3f32, 0.8f32, 1.0f32),
+        metallic: 0.8f32,
+        roughness: 0.3f32,
+    })
+    let m1 = scene.add_material(typeo_core.MaterialInfo {
+        name: "Glass",
+        color_rgba: typeo_core.ColorRgba.new(0.9f32, 0.95f32, 1.0f32, 0.4f32),
+        metallic: 0.0f32,
+        roughness: 0.1f32,
+    })
+
+    // 2-triangle quad on XY plane, split across two FaceSpans with distinct materials.
+    let mesh = typeo_core.TriMesh.new("quad_plate")
+    let i0 = mesh.push_vertex(typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64))
+    let i1 = mesh.push_vertex(typeo_core.Vec3.new(2.0f64, 0.0f64, 0.0f64))
+    let i2 = mesh.push_vertex(typeo_core.Vec3.new(2.0f64, 3.0f64, 0.0f64))
+    let i3 = mesh.push_vertex(typeo_core.Vec3.new(0.0f64, 3.0f64, 0.0f64))
+    mesh.push_triangle(i0, i1, i2)
+    mesh.push_triangle(i0, i2, i3)
+    mesh.face_spans.push(typeo_core.FaceSpan { start_index: 0u32, index_count: 3u32, material_index: .Some(m0) })
+    mesh.face_spans.push(typeo_core.FaceSpan { start_index: 3u32, index_count: 3u32, material_index: .Some(m1) })
+    let mesh_id = scene.add_mesh(move mesh)
+
+    // Two instanced nodes sharing mesh_id, plus one suppressed node that must be skipped.
+    let n1 = typeo_core.SceneNode.new("plate-1")
+    n1.mesh_indices.push(mesh_id)
+    n1.transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(10.0f64, 20.0f64, 30.0f64))
+    let n1_id = scene.add_node(move n1)
+
+    let n2 = typeo_core.SceneNode.new("plate-2")
+    n2.mesh_indices.push(mesh_id)
+    let n2_id = scene.add_node(move n2)
+
+    let n_sup = typeo_core.SceneNode.new("plate-suppressed")
+    n_sup.mesh_indices.push(mesh_id)
+    n_sup.suppressed = true
+    let n_sup_id = scene.add_node(move n_sup)
+
+    let root = typeo_core.SceneNode.new("asm_root")
+    root.children.push(n1_id)
+    root.children.push(n2_id)
+    root.children.push(n_sup_id)
+    let root_id = scene.add_node(move root)
+    scene.add_root(root_id)
+    scene
+}
+
+test "GLB header, 4-byte chunk alignment, padding bytes, JSON validity, min/max, and column-major matrix" {
+    let scene = make_sample_glb_scene()
+    let glb = export_glb(scene, GlbOptions { convert_sw_zup_to_yup: true, unit_scale: 1.0f64 })?
+
+    assert glb.len() >= 28u64
+    assert (glb.len() % 4u64) == 0u64
+
+    let r = std.bytes.Reader.new(glb.view_of())
+    assert (r.u32_le() ?? 0u32) == 0x4654_6C67u32
+    assert (r.u32_le() ?? 0u32) == 2u32
+    let total_len = (r.u32_le() ?? 0u32).to_u64()
+    assert total_len == glb.len()
+
+    // Chunk 0: JSON.
+    let json_len = (r.u32_le() ?? 0u32).to_u64()
+    assert (json_len % 4u64) == 0u64
+    assert (r.u32_le() ?? 0u32) == 0x4E4F_534Au32
+    let json_start = r.pos()
+    assert r.skip(json_len) is .Some(_)
+
+    // Chunk 1: BIN.
+    let bin_len = (r.u32_le() ?? 0u32).to_u64()
+    assert (bin_len % 4u64) == 0u64
+    assert (r.u32_le() ?? 0u32) == 0x004E_4942u32
+    assert r.remaining() == bin_len
+
+    // Check any trailing JSON padding bytes are ASCII space (0x20).
+    let json_slice = glb.view_of()[json_start..json_start + json_len]
+    let trim_end = json_len
+    while trim_end > 0u64 && json_slice[trim_end - 1u64] == 0x20u8 {
+        trim_end -= 1u64
+    }
+    assert json_slice[trim_end - 1u64] == '}'
+
+    // Parse JSON strictly with std.json.Cursor.
+    let root_c = std.json.Cursor.new(json_slice[0u64..trim_end])
+    assert root_c.field("asset")?.field("version")?.as_str()? == "2.0"
+    assert root_c.field("buffers")?.index(0u64)?.field("byteLength")?.as_u64()? == bin_len
+
+    // Verify POSITION accessor bounds (min=[0,0,0], max=[2,3,0]) and componentType=5126.
+    let pos_acc = root_c.field("accessors")?.index(0u64)?
+    assert pos_acc.field("componentType")?.as_u64()? == 5126u64
+    assert pos_acc.field("type")?.as_str()? == "VEC3"
+    assert pos_acc.field("count")?.as_u64()? == 4u64
+    assert pos_acc.field("min")?.index(0u64)?.as_f64()? == 0.0f64
+    assert pos_acc.field("max")?.index(0u64)?.as_f64()? == 2.0f64
+    assert pos_acc.field("max")?.index(1u64)?.as_f64()? == 3.0f64
+
+    // Verify 1 deduplicated mesh with 2 primitives (from FaceSpans) & 2 materials (Glass has BLEND).
+    let mesh0 = root_c.field("meshes")?.index(0u64)?
+    assert mesh0.field("primitives")?.index(0u64)?.field("material")?.as_u64()? == 0u64
+    assert mesh0.field("primitives")?.index(1u64)?.field("material")?.as_u64()? == 1u64
+    assert root_c.field("materials")?.index(1u64)?.field("alphaMode")?.as_str()? == "BLEND"
+
+    // Verify plate-1 node matrix is column-major transposed: translation (10, 20, 30) at indices 12..14!
+    let plate1 = root_c.field("nodes")?.index(0u64)?
+    assert plate1.field("name")?.as_str()? == "plate-1"
+    let mat = plate1.field("matrix")?
+    assert mat.index(3u64)?.as_f64()? == 0.0f64
+    assert mat.index(12u64)?.as_f64()? == 10.0f64
+    assert mat.index(13u64)?.as_f64()? == 20.0f64
+    assert mat.index(14u64)?.as_f64()? == 30.0f64
+    assert mat.index(15u64)?.as_f64()? == 1.0f64
+
+    // Suppressed node must not appear in JSON text.
+    let json_text = std.text.from_utf8_slice(json_slice[0u64..trim_end])?
+    assert !json_text.contains("plate-suppressed")
+    assert json_text.contains("TypeO_YUpRoot")
+}
+
+test "GLB export rejects empty scenes" {
+    let empty = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    let ok = try {
+        let _ = export_glb(empty, GlbOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.EmptyModel => true,
+        typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert ok
+}

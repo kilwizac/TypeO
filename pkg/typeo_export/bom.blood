@@ -1,0 +1,58 @@
+/// Bill of Materials (BOM) JSON and RFC 4180 CSV writers.
+namespace typeo_export
+
+/// Pretty-prints a [[typeo_core.BomReport]] as indented UTF-8 JSON.
+pub fn export_bom_json(bom: typeo_core.BomReport) -> str {
+    std.json.encode_pretty(bom)
+}
+
+/// Appends one RFC 4180 CSV field, quoting with `"` and escaping embedded `"` as `""` whenever
+/// the field contains `,`, `"`, `\n`, or `\r`.
+priv fn push_csv_field(mut out: std.bytes.Bytes, s: str) {
+    let needs_quote: bool = for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ',' || b == '"' || b == '\n' || b == '\r' { break true }
+    } else {
+        false
+    }
+    if !needs_quote {
+        out.push_str(s)
+        return
+    }
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\"\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Exports a [[typeo_core.BomReport]] as RFC 4180 CSV (`CRLF` line endings, proper quoting/escaping).
+pub fn export_bom_csv(bom: typeo_core.BomReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(bom.items.len() * 96u64 + 128u64)
+    out.push_str("Item,Part Name,Configuration,Quantity,Suppressed,Material,Part Path\r\n")
+    for item in bom.items {
+        out.push_u64(item.item_no.to_u64())
+        out.push_byte(',')
+        push_csv_field(mut out, item.part_name)
+        out.push_byte(',')
+        push_csv_field(mut out, item.config_name)
+        out.push_byte(',')
+        out.push_u64(item.quantity.to_u64())
+        out.push_byte(',')
+        out.push_u64(item.suppressed_count.to_u64())
+        out.push_byte(',')
+        match item.material {
+            .Some(mat) => push_csv_field(mut out, mat),
+            .None => (),
+        }
+        out.push_byte(',')
+        push_csv_field(mut out, item.part_path)
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}

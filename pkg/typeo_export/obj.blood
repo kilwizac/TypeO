@@ -1,0 +1,334 @@
+/// Pure-Blood Wavefront OBJ + MTL exporter.
+///
+/// Tracks global 1-based vertex and normal offsets across all scene nodes/meshes, sanitizes
+/// object/group/material identifiers, handles reflected instances, and emits companion `.mtl`
+/// material definitions.
+namespace typeo_export
+
+/// Combined Wavefront OBJ geometry and companion MTL material library text.
+@derive(Eq, Show)
+pub struct ObjOutput {
+    pub obj: str
+    pub mtl: str
+}
+
+priv struct ObjInstance {
+    priv object_name: str
+    priv mesh_idx: u64
+    priv world: typeo_core.Mat4
+}
+
+/// Replaces whitespace and control characters with `_` so OBJ/MTL tokens stay single-word.
+priv fn sanitize_obj_token(raw: str, fallback: str) -> str {
+    if raw.len() == 0u64 { return fallback.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? fallback.clone()
+}
+
+priv fn push_obj_f64(mut out: std.bytes.Bytes, x: f64) fails { typeo_core.ExportError } {
+    if !x.is_finite() {
+        fail typeo_core.ExportError.EncodeFailed { detail: "non-finite float in OBJ export" }
+    }
+    let clean = if x == 0.0f64 { 0.0f64 } else { x }
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, clean)
+    out.push_str(s)
+}
+
+priv fn push_obj_f32(mut out: std.bytes.Bytes, x: f32) fails { typeo_core.ExportError } {
+    if !x.is_finite() {
+        fail typeo_core.ExportError.EncodeFailed { detail: "non-finite float in MTL export" }
+    }
+    let clean = if x == 0.0f32 { 0.0f32 } else { x }
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, clean)
+    out.push_str(s)
+}
+
+priv fn collect_obj_instances(
+    scene: typeo_core.SceneIR,
+    node_idx: u64,
+    parent_world: typeo_core.Mat4,
+    depth: u64,
+    mut visited: Vec<bool>,
+    mut out: Vec<ObjInstance>,
+) fails { typeo_core.ExportError } {
+    if node_idx >= scene.nodes.len() || depth > 256u64 { return }
+    if visited[node_idx] {
+        fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
+    }
+    if scene.nodes[node_idx].suppressed { return }
+    visited[node_idx] = true
+
+    let world = parent_world.mul(scene.nodes[node_idx].transform)
+    for mi in scene.nodes[node_idx].mesh_indices {
+        let idx = mi.to_u64()
+        if idx < scene.meshes.len() {
+            out.push(ObjInstance {
+                object_name: scene.nodes[node_idx].name.clone(),
+                mesh_idx: idx,
+                world: world.clone(),
+            })
+        }
+    }
+    for cid in scene.nodes[node_idx].children {
+        collect_obj_instances(scene, cid.to_u64(), world, depth + 1u64, mut visited, mut out)?
+    }
+    visited[node_idx] = false
+}
+
+/// Computes smooth vertex normals in local space when a mesh omits `normals`.
+priv fn obj_fallback_normals(mesh: typeo_core.TriMesh) -> Vec<f64> {
+    let vcount = mesh.vertex_count()
+    let acc: Vec<f64> = Vec.filled(vcount * 3u64, 0.0f64)
+    let tcount = mesh.triangle_count()
+    for t in 0..tcount {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= vcount || i1 >= vcount || i2 >= vcount { continue }
+        let p0 = typeo_core.Vec3.new(mesh.positions[i0 * 3u64], mesh.positions[i0 * 3u64 + 1u64], mesh.positions[i0 * 3u64 + 2u64])
+        let p1 = typeo_core.Vec3.new(mesh.positions[i1 * 3u64], mesh.positions[i1 * 3u64 + 1u64], mesh.positions[i1 * 3u64 + 2u64])
+        let p2 = typeo_core.Vec3.new(mesh.positions[i2 * 3u64], mesh.positions[i2 * 3u64 + 1u64], mesh.positions[i2 * 3u64 + 2u64])
+        let fnrm = p1.sub(p0).cross(p2.sub(p0))
+        acc[i0 * 3u64] += fnrm.x
+        acc[i0 * 3u64 + 1u64] += fnrm.y
+        acc[i0 * 3u64 + 2u64] += fnrm.z
+        acc[i1 * 3u64] += fnrm.x
+        acc[i1 * 3u64 + 1u64] += fnrm.y
+        acc[i1 * 3u64 + 2u64] += fnrm.z
+        acc[i2 * 3u64] += fnrm.x
+        acc[i2 * 3u64 + 1u64] += fnrm.y
+        acc[i2 * 3u64 + 2u64] += fnrm.z
+    }
+    for v in 0..vcount {
+        let b = v * 3u64
+        let raw = typeo_core.Vec3.new(acc[b], acc[b + 1u64], acc[b + 2u64])
+        let unit = raw.normalize() ?? typeo_core.VEC3_Z
+        acc[b] = unit.x
+        acc[b + 1u64] = unit.y
+        acc[b + 2u64] = unit.z
+    }
+    acc
+}
+
+/// Exports a [[typeo_core.SceneIR]] to Wavefront OBJ + MTL text, scaling world coordinates by
+/// `unit_scale`. `mtl_filename` is referenced by `mtllib` when non-empty.
+pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64) -> ObjOutput fails { typeo_core.ExportError } {
+    if scene.meshes.is_empty() {
+        fail typeo_core.ExportError.EmptyModel
+    }
+    if !unit_scale.is_finite() || unit_scale <= 0.0f64 {
+        fail typeo_core.ExportError.EncodeFailed { detail: "unit_scale must be positive finite" }
+    }
+
+    let instances: Vec<ObjInstance> = []
+    if !scene.root_nodes.is_empty() {
+        let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
+        let id_mat = typeo_core.Mat4.identity()
+        for rid in scene.root_nodes {
+            collect_obj_instances(scene, rid.to_u64(), id_mat, 0u64, mut visited, mut instances)?
+        }
+    } else {
+        for mi in 0..scene.meshes.len() {
+            let name = if scene.meshes[mi].name.len() > 0u64 { scene.meshes[mi].name.clone() } else { "mesh_$mi" }
+            instances.push(ObjInstance { object_name: name, mesh_idx: mi, world: typeo_core.Mat4.identity() })
+        }
+    }
+
+    let total_tris: u64 = 0u64
+    for inst in instances {
+        if !scene.meshes[inst.mesh_idx].validate() {
+            fail typeo_core.ExportError.InvalidMesh { detail: "mesh ${inst.mesh_idx} failed validation" }
+        }
+        total_tris += scene.meshes[inst.mesh_idx].triangle_count()
+    }
+    if total_tris == 0u64 {
+        fail typeo_core.ExportError.EmptyModel
+    }
+
+    // Build deterministic unique material names and .mtl library.
+    let mat_names: Vec<str> = Vec.with_capacity(scene.materials.len())
+    let mtl = std.bytes.Bytes.with_capacity(scene.materials.len() * 128u64 + 64u64)
+    mtl.push_str("# TypeO Pure-Blood Wavefront MTL Export\n")
+    for i in 0..scene.materials.len() {
+        let base = sanitize_obj_token(scene.materials[i].name, "material_$i")
+        let unique = "${base}_$i"
+        let c = scene.materials[i].color_rgba
+        mtl.push_str("\nnewmtl ")
+        mtl.push_str(unique)
+        mtl.push_str("\nKd ")
+        push_obj_f32(mut mtl, c.r)?
+        mtl.push_byte(' ')
+        push_obj_f32(mut mtl, c.g)?
+        mtl.push_byte(' ')
+        push_obj_f32(mut mtl, c.b)?
+        mtl.push_str("\nKs 0.2 0.2 0.2\nNs 32.0\nd ")
+        push_obj_f32(mut mtl, c.a)?
+        mtl.push_byte('\n')
+        mat_names.push(move unique)
+    }
+
+    let obj = std.bytes.Bytes.with_capacity(total_tris * 64u64 + 128u64)
+    obj.push_str("# TypeO Pure-Blood Wavefront OBJ Export\n")
+    if mtl_filename.len() > 0u64 && !scene.materials.is_empty() {
+        obj.push_str("mtllib ")
+        obj.push_str(mtl_filename)
+        obj.push_byte('\n')
+    }
+
+    // OBJ vertex & normal indices are 1-based and globally cumulative across the file.
+    let v_offset: u64 = 1u64
+    let vn_offset: u64 = 1u64
+
+    for idx_inst in 0..instances.len() {
+        let mi = instances[idx_inst].mesh_idx
+        let vcount = scene.meshes[mi].vertex_count()
+        let icount = scene.meshes[mi].indices.len()
+        if vcount == 0u64 || icount == 0u64 { continue }
+
+        let oname = sanitize_obj_token(instances[idx_inst].object_name, "object_$idx_inst")
+        let gname = sanitize_obj_token(scene.meshes[mi].name, "mesh_$mi")
+        obj.push_str("\no ")
+        obj.push_str(oname)
+        obj.push_str("\ng ")
+        obj.push_str(gname)
+        obj.push_byte('\n')
+
+        let flipped = instances[idx_inst].world.determinant_3x3() < 0.0f64
+        let fallback_norms: Vec<f64> = if scene.meshes[mi].normals.is_empty() {
+            obj_fallback_normals(scene.meshes[mi])
+        } else {
+            []
+        }
+
+        for v in 0..vcount {
+            let b = v * 3u64
+            let lp = typeo_core.Vec3.new(
+                scene.meshes[mi].positions[b],
+                scene.meshes[mi].positions[b + 1u64],
+                scene.meshes[mi].positions[b + 2u64],
+            )
+            let wp = instances[idx_inst].world.transform_point(lp).scale(unit_scale)
+            obj.push_str("v ")
+            push_obj_f64(mut obj, wp.x)?
+            obj.push_byte(' ')
+            push_obj_f64(mut obj, wp.y)?
+            obj.push_byte(' ')
+            push_obj_f64(mut obj, wp.z)?
+            obj.push_byte('\n')
+        }
+
+        for v in 0..vcount {
+            let b = v * 3u64
+            let ln = if !scene.meshes[mi].normals.is_empty() {
+                typeo_core.Vec3.new(
+                    scene.meshes[mi].normals[b],
+                    scene.meshes[mi].normals[b + 1u64],
+                    scene.meshes[mi].normals[b + 2u64],
+                )
+            } else {
+                typeo_core.Vec3.new(fallback_norms[b], fallback_norms[b + 1u64], fallback_norms[b + 2u64])
+            }
+            let wn_raw = instances[idx_inst].world.transform_dir(ln).normalize() ?? typeo_core.VEC3_Z
+            let wn = if flipped { wn_raw.neg() } else { wn_raw }
+            obj.push_str("vn ")
+            push_obj_f64(mut obj, wn.x)?
+            obj.push_byte(' ')
+            push_obj_f64(mut obj, wn.y)?
+            obj.push_byte(' ')
+            push_obj_f64(mut obj, wn.z)?
+            obj.push_byte('\n')
+        }
+
+        let emitted_spans: bool = false
+        if !scene.meshes[mi].face_spans.is_empty() {
+            for sp in scene.meshes[mi].face_spans {
+                let start = sp.start_index.to_u64()
+                let cnt = sp.index_count.to_u64()
+                if cnt == 0u64 || start > icount || cnt > icount - start || (cnt % 3u64) != 0u64 {
+                    continue
+                }
+                let mat_opt: Option<u32> = match sp.material_index {
+                    .Some(m) => .Some(m),
+                    .None => scene.meshes[mi].material_index,
+                }
+                if mat_opt is .Some(m) {
+                    if m.to_u64() < mat_names.len() {
+                        obj.push_str("usemtl ")
+                        obj.push_str(mat_names[m.to_u64()])
+                        obj.push_byte('\n')
+                    }
+                }
+                let tcount = cnt / 3u64
+                for t in 0..tcount {
+                    let a = scene.meshes[mi].indices[start + t * 3u64].to_u64()
+                    let b_raw = scene.meshes[mi].indices[start + t * 3u64 + 1u64].to_u64()
+                    let c_raw = scene.meshes[mi].indices[start + t * 3u64 + 2u64].to_u64()
+                    let b_i = if flipped { c_raw } else { b_raw }
+                    let c_i = if flipped { b_raw } else { c_raw }
+                    obj.push_str("f ")
+                    obj.push_u64(v_offset + a)
+                    obj.push_str("//")
+                    obj.push_u64(vn_offset + a)
+                    obj.push_byte(' ')
+                    obj.push_u64(v_offset + b_i)
+                    obj.push_str("//")
+                    obj.push_u64(vn_offset + b_i)
+                    obj.push_byte(' ')
+                    obj.push_u64(v_offset + c_i)
+                    obj.push_str("//")
+                    obj.push_u64(vn_offset + c_i)
+                    obj.push_byte('\n')
+                }
+                emitted_spans = true
+            }
+        }
+        if !emitted_spans {
+            if scene.meshes[mi].material_index is .Some(m) {
+                if m.to_u64() < mat_names.len() {
+                    obj.push_str("usemtl ")
+                    obj.push_str(mat_names[m.to_u64()])
+                    obj.push_byte('\n')
+                }
+            }
+            let tcount = icount / 3u64
+            for t in 0..tcount {
+                let a = scene.meshes[mi].indices[t * 3u64].to_u64()
+                let b_raw = scene.meshes[mi].indices[t * 3u64 + 1u64].to_u64()
+                let c_raw = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()
+                let b_i = if flipped { c_raw } else { b_raw }
+                let c_i = if flipped { b_raw } else { c_raw }
+                obj.push_str("f ")
+                obj.push_u64(v_offset + a)
+                obj.push_str("//")
+                obj.push_u64(vn_offset + a)
+                obj.push_byte(' ')
+                obj.push_u64(v_offset + b_i)
+                obj.push_str("//")
+                obj.push_u64(vn_offset + b_i)
+                obj.push_byte(' ')
+                obj.push_u64(v_offset + c_i)
+                obj.push_str("//")
+                obj.push_u64(vn_offset + c_i)
+                obj.push_byte('\n')
+            }
+        }
+
+        v_offset += vcount
+        vn_offset += vcount
+    }
+
+    ObjOutput {
+        obj: obj.to_str() ?? "",
+        mtl: mtl.to_str() ?? "",
+    }
+}

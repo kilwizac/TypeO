@@ -1,0 +1,143 @@
+/// Pure-Blood Binary STL exporter (`80B header + u32 triangle_count + 50B * N`).
+///
+/// Header starts with `"TypeO Binary STL"` (never `"solid "`) so downstream viewers never
+/// misclassify binary files as ASCII STL. Flattens scene transforms, handles negative-determinant
+/// reflections by reversing triangle winding, and computes unit facet normals.
+namespace typeo_export
+
+/// One flattened mesh instance with its accumulated world-space transform.
+priv struct StlInstance {
+    priv mesh_idx: u64
+    priv world: typeo_core.Mat4
+}
+
+priv fn collect_stl_instances(
+    scene: typeo_core.SceneIR,
+    node_idx: u64,
+    parent_world: typeo_core.Mat4,
+    depth: u64,
+    mut visited: Vec<bool>,
+    mut out: Vec<StlInstance>,
+) fails { typeo_core.ExportError } {
+    if node_idx >= scene.nodes.len() || depth > 256u64 { return }
+    if visited[node_idx] {
+        fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
+    }
+    if scene.nodes[node_idx].suppressed { return }
+    visited[node_idx] = true
+
+    let world = parent_world.mul(scene.nodes[node_idx].transform)
+    for mi in scene.nodes[node_idx].mesh_indices {
+        let idx = mi.to_u64()
+        if idx < scene.meshes.len() {
+            out.push(StlInstance { mesh_idx: idx, world: world.clone() })
+        }
+    }
+    for cid in scene.nodes[node_idx].children {
+        collect_stl_instances(scene, cid.to_u64(), world, depth + 1u64, mut visited, mut out)?
+    }
+    visited[node_idx] = false
+}
+
+/// Exports a [[typeo_core.SceneIR]] to Binary STL bytes, scaling world coordinates by `unit_scale`
+/// (e.g., `1000.0` to convert SOLIDWORKS meters to millimeters, or `1.0` if already in target units).
+pub fn export_stl_binary(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8> fails { typeo_core.ExportError } {
+    if scene.meshes.is_empty() {
+        fail typeo_core.ExportError.EmptyModel
+    }
+    if !unit_scale.is_finite() || unit_scale <= 0.0f64 {
+        fail typeo_core.ExportError.EncodeFailed { detail: "unit_scale must be positive finite" }
+    }
+
+    let instances: Vec<StlInstance> = []
+    if !scene.root_nodes.is_empty() {
+        let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
+        let id_mat = typeo_core.Mat4.identity()
+        for rid in scene.root_nodes {
+            collect_stl_instances(scene, rid.to_u64(), id_mat, 0u64, mut visited, mut instances)?
+        }
+    } else {
+        for mi in 0..scene.meshes.len() {
+            instances.push(StlInstance { mesh_idx: mi, world: typeo_core.Mat4.identity() })
+        }
+    }
+
+    let total_tris: u64 = 0u64
+    for inst in instances {
+        let mi = inst.mesh_idx
+        if !scene.meshes[mi].validate() {
+            fail typeo_core.ExportError.InvalidMesh { detail: "mesh $mi failed validation" }
+        }
+        total_tris += scene.meshes[mi].triangle_count()
+    }
+    if total_tris == 0u64 {
+        fail typeo_core.ExportError.EmptyModel
+    }
+    if total_tris > std.u32.MAX.to_u64() {
+        fail typeo_core.ExportError.EncodeFailed { detail: "STL triangle count exceeds u32 max" }
+    }
+
+    let w = std.bytes.Writer.with_capacity(84u64 + total_tris * 50u64)
+    // 80-byte header — must NEVER begin with "solid ".
+    let header_text = "TypeO Binary STL Export"
+    w.push_bytes(header_text)
+    w.resize(80u64, 0u8)
+    w.push_u32_le(total_tris.to_u32())
+
+    for inst in instances {
+        let mi = inst.mesh_idx
+        let flipped = inst.world.determinant_3x3() < 0.0f64
+        let tcount = scene.meshes[mi].triangle_count()
+        for t in 0..tcount {
+            let i0 = scene.meshes[mi].indices[t * 3u64].to_u64()
+            let i1 = scene.meshes[mi].indices[t * 3u64 + 1u64].to_u64()
+            let i2 = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()
+
+            let r0 = typeo_core.Vec3.new(
+                scene.meshes[mi].positions[i0 * 3u64],
+                scene.meshes[mi].positions[i0 * 3u64 + 1u64],
+                scene.meshes[mi].positions[i0 * 3u64 + 2u64],
+            )
+            let r1 = typeo_core.Vec3.new(
+                scene.meshes[mi].positions[i1 * 3u64],
+                scene.meshes[mi].positions[i1 * 3u64 + 1u64],
+                scene.meshes[mi].positions[i1 * 3u64 + 2u64],
+            )
+            let r2 = typeo_core.Vec3.new(
+                scene.meshes[mi].positions[i2 * 3u64],
+                scene.meshes[mi].positions[i2 * 3u64 + 1u64],
+                scene.meshes[mi].positions[i2 * 3u64 + 2u64],
+            )
+
+            let p0 = inst.world.transform_point(r0).scale(unit_scale)
+            let p1_raw = inst.world.transform_point(r1).scale(unit_scale)
+            let p2_raw = inst.world.transform_point(r2).scale(unit_scale)
+            let p1 = if flipped { p2_raw } else { p1_raw }
+            let p2 = if flipped { p1_raw } else { p2_raw }
+
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                fail typeo_core.ExportError.InvalidMesh { detail: "non-finite transformed vertex in mesh $mi" }
+            }
+            let nrm = p1.sub(p0).cross(p2.sub(p0)).normalize() ?? typeo_core.VEC3_ZERO
+
+            w.push_u32_le(nrm.x.to_f32().to_bits())
+            w.push_u32_le(nrm.y.to_f32().to_bits())
+            w.push_u32_le(nrm.z.to_f32().to_bits())
+
+            w.push_u32_le(p0.x.to_f32().to_bits())
+            w.push_u32_le(p0.y.to_f32().to_bits())
+            w.push_u32_le(p0.z.to_f32().to_bits())
+
+            w.push_u32_le(p1.x.to_f32().to_bits())
+            w.push_u32_le(p1.y.to_f32().to_bits())
+            w.push_u32_le(p1.z.to_f32().to_bits())
+
+            w.push_u32_le(p2.x.to_f32().to_bits())
+            w.push_u32_le(p2.y.to_f32().to_bits())
+            w.push_u32_le(p2.z.to_f32().to_bits())
+
+            w.push_u16_le(0u16)
+        }
+    }
+    w.into_vec()
+}

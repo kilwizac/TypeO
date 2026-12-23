@@ -1,0 +1,573 @@
+namespace typeo_export
+
+/// Builds a watertight 6-face analytic solid box `[0..100] x [0..50] x [0..25]` mm
+/// (exact volume = `125,000 mm^3`, 8 vertices, 12 manifold edges, 6 outward-oriented faces).
+priv fn make_box_100x50x25() -> typeo_core.BRepModel {
+    let m = typeo_core.BRepModel.new(true)
+    let v0 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64) })
+    let v1 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(100.0f64, 0.0f64, 0.0f64) })
+    let v2 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(100.0f64, 50.0f64, 0.0f64) })
+    let v3 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.0f64, 50.0f64, 0.0f64) })
+    let v4 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.0f64, 0.0f64, 25.0f64) })
+    let v5 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(100.0f64, 0.0f64, 25.0f64) })
+    let v6 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(100.0f64, 50.0f64, 25.0f64) })
+    let v7 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.0f64, 50.0f64, 25.0f64) })
+
+    let c0 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64), direction: typeo_core.VEC3_X })
+    let c1 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(100.0f64, 0.0f64, 0.0f64), direction: typeo_core.VEC3_Y })
+    let c2 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(100.0f64, 50.0f64, 0.0f64), direction: typeo_core.VEC3_X.neg() })
+    let c3 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(0.0f64, 50.0f64, 0.0f64), direction: typeo_core.VEC3_Y.neg() })
+
+    let c4 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(0.0f64, 0.0f64, 25.0f64), direction: typeo_core.VEC3_X })
+    let c5 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(100.0f64, 0.0f64, 25.0f64), direction: typeo_core.VEC3_Y })
+    let c6 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(100.0f64, 50.0f64, 25.0f64), direction: typeo_core.VEC3_X.neg() })
+    let c7 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(0.0f64, 50.0f64, 25.0f64), direction: typeo_core.VEC3_Y.neg() })
+
+    let c8 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64), direction: typeo_core.VEC3_Z })
+    let c9 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(100.0f64, 0.0f64, 0.0f64), direction: typeo_core.VEC3_Z })
+    let c10 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(100.0f64, 50.0f64, 0.0f64), direction: typeo_core.VEC3_Z })
+    let c11 = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(0.0f64, 50.0f64, 0.0f64), direction: typeo_core.VEC3_Z })
+
+    let e0 = m.add_edge(typeo_core.Edge { curve: .Some(c0), start_vertex: v0, end_vertex: v1 })
+    let e1 = m.add_edge(typeo_core.Edge { curve: .Some(c1), start_vertex: v1, end_vertex: v2 })
+    let e2 = m.add_edge(typeo_core.Edge { curve: .Some(c2), start_vertex: v2, end_vertex: v3 })
+    let e3 = m.add_edge(typeo_core.Edge { curve: .Some(c3), start_vertex: v3, end_vertex: v0 })
+
+    let e4 = m.add_edge(typeo_core.Edge { curve: .Some(c4), start_vertex: v4, end_vertex: v5 })
+    let e5 = m.add_edge(typeo_core.Edge { curve: .Some(c5), start_vertex: v5, end_vertex: v6 })
+    let e6 = m.add_edge(typeo_core.Edge { curve: .Some(c6), start_vertex: v6, end_vertex: v7 })
+    let e7 = m.add_edge(typeo_core.Edge { curve: .Some(c7), start_vertex: v7, end_vertex: v4 })
+
+    let e8 = m.add_edge(typeo_core.Edge { curve: .Some(c8), start_vertex: v0, end_vertex: v4 })
+    let e9 = m.add_edge(typeo_core.Edge { curve: .Some(c9), start_vertex: v1, end_vertex: v5 })
+    let e10 = m.add_edge(typeo_core.Edge { curve: .Some(c10), start_vertex: v2, end_vertex: v6 })
+    let e11 = m.add_edge(typeo_core.Edge { curve: .Some(c11), start_vertex: v3, end_vertex: v7 })
+
+    // 1. Bottom face (z=0, normal -Z): v0 -> v3 -> v2 -> v1 -> v0
+    let s_bot = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.VEC3_ZERO, typeo_core.VEC3_Z.neg(), typeo_core.VEC3_X),
+    })
+    let l_bot = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e3, forward: false },
+            typeo_core.CoEdge { edge: e2, forward: false },
+            typeo_core.CoEdge { edge: e1, forward: false },
+            typeo_core.CoEdge { edge: e0, forward: false },
+        ],
+    })
+    let f_bot = m.add_face(typeo_core.Face { surface: s_bot, same_sense: true, loops: [l_bot], name: "Bottom" })
+
+    // 2. Top face (z=25, normal +Z): v4 -> v5 -> v6 -> v7 -> v4
+    let s_top = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.Vec3.new(0.0f64, 0.0f64, 25.0f64), typeo_core.VEC3_Z, typeo_core.VEC3_X),
+    })
+    let l_top = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e4, forward: true },
+            typeo_core.CoEdge { edge: e5, forward: true },
+            typeo_core.CoEdge { edge: e6, forward: true },
+            typeo_core.CoEdge { edge: e7, forward: true },
+        ],
+    })
+    let f_top = m.add_face(typeo_core.Face {
+        surface: s_top,
+        same_sense: true,
+        loops: [l_top],
+        color: .Some(typeo_core.ColorRgba.new(0.2f32, 0.5f32, 0.9f32, 1.0f32)),
+        name: "Top",
+    })
+
+    // 3. Front face (y=0, normal -Y): v0 -> v1 -> v5 -> v4 -> v0
+    let s_front = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.VEC3_ZERO, typeo_core.VEC3_Y.neg(), typeo_core.VEC3_X),
+    })
+    let l_front = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e0, forward: true },
+            typeo_core.CoEdge { edge: e9, forward: true },
+            typeo_core.CoEdge { edge: e4, forward: false },
+            typeo_core.CoEdge { edge: e8, forward: false },
+        ],
+    })
+    let f_front = m.add_face(typeo_core.Face { surface: s_front, same_sense: true, loops: [l_front], name: "Front" })
+
+    // 4. Back face (y=50, normal +Y): v2 -> v3 -> v7 -> v6 -> v2
+    let s_back = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.Vec3.new(0.0f64, 50.0f64, 0.0f64), typeo_core.VEC3_Y, typeo_core.VEC3_X.neg()),
+    })
+    let l_back = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e2, forward: true },
+            typeo_core.CoEdge { edge: e11, forward: true },
+            typeo_core.CoEdge { edge: e6, forward: false },
+            typeo_core.CoEdge { edge: e10, forward: false },
+        ],
+    })
+    let f_back = m.add_face(typeo_core.Face { surface: s_back, same_sense: true, loops: [l_back], name: "Back" })
+
+    // 5. Left face (x=0, normal -X): v3 -> v0 -> v4 -> v7 -> v3
+    let s_left = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.VEC3_ZERO, typeo_core.VEC3_X.neg(), typeo_core.VEC3_Y.neg()),
+    })
+    let l_left = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e3, forward: true },
+            typeo_core.CoEdge { edge: e8, forward: true },
+            typeo_core.CoEdge { edge: e7, forward: false },
+            typeo_core.CoEdge { edge: e11, forward: false },
+        ],
+    })
+    let f_left = m.add_face(typeo_core.Face { surface: s_left, same_sense: true, loops: [l_left], name: "Left" })
+
+    // 6. Right face (x=100, normal +X): v1 -> v2 -> v6 -> v5 -> v1
+    let s_right = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.Vec3.new(100.0f64, 0.0f64, 0.0f64), typeo_core.VEC3_X, typeo_core.VEC3_Y),
+    })
+    let l_right = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e1, forward: true },
+            typeo_core.CoEdge { edge: e10, forward: true },
+            typeo_core.CoEdge { edge: e5, forward: false },
+            typeo_core.CoEdge { edge: e9, forward: false },
+        ],
+    })
+    let f_right = m.add_face(typeo_core.Face { surface: s_right, same_sense: true, loops: [l_right], name: "Right" })
+
+    let sh = m.add_shell(typeo_core.Shell {
+        closed: true,
+        faces: [f_bot, f_top, f_front, f_back, f_left, f_right],
+    })
+    let _b = m.add_body(typeo_core.BRepBody {
+        name: "Box_100x50x25",
+        kind: typeo_core.BodyKind.Solid,
+        shells: [sh],
+    })
+    m
+}
+
+/// Builds a watertight closed analytic solid cylinder (`R = 20 mm`, `H = 60 mm`, axis `+Z`,
+/// exact volume = `pi * 20^2 * 60 = 75398.223686 mm^3`, 3 faces: cylindrical wall + top/bottom caps).
+priv fn make_cylinder_r20_h60() -> typeo_core.BRepModel {
+    let m = typeo_core.BRepModel.new(true)
+    let v_bot = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(20.0f64, 0.0f64, 0.0f64) })
+    let v_top = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(20.0f64, 0.0f64, 60.0f64) })
+
+    let c_bot = m.add_curve_3d(typeo_core.Curve3D.Circle {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.VEC3_ZERO, typeo_core.VEC3_Z, typeo_core.VEC3_X),
+        radius: 20.0f64,
+    })
+    let c_top = m.add_curve_3d(typeo_core.Curve3D.Circle {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.Vec3.new(0.0f64, 0.0f64, 60.0f64), typeo_core.VEC3_Z, typeo_core.VEC3_X),
+        radius: 20.0f64,
+    })
+
+    let e_bot = m.add_edge(typeo_core.Edge { curve: .Some(c_bot), start_vertex: v_bot, end_vertex: v_bot, same_sense: true })
+    let e_top = m.add_edge(typeo_core.Edge { curve: .Some(c_top), start_vertex: v_top, end_vertex: v_top, same_sense: true })
+
+    // Cylindrical side face: bottom loop (+u -> forward=true), top loop (-u -> forward=false).
+    let s_cyl = m.add_surface(typeo_core.Surface.Cylinder {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.VEC3_ZERO, typeo_core.VEC3_Z, typeo_core.VEC3_X),
+        radius: 20.0f64,
+    })
+    let l_cyl_bot = m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e_bot, forward: true }] })
+    let l_cyl_top = m.add_loop(typeo_core.Loop { outer: false, coedges: [typeo_core.CoEdge { edge: e_top, forward: false }] })
+    let f_cyl = m.add_face(typeo_core.Face {
+        surface: s_cyl,
+        same_sense: true,
+        loops: [l_cyl_bot, l_cyl_top],
+        name: "CylSide",
+    })
+
+    // Top disk face (z=60, normal +Z): CCW (+u -> forward=true).
+    let s_top = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.Vec3.new(0.0f64, 0.0f64, 60.0f64), typeo_core.VEC3_Z, typeo_core.VEC3_X),
+    })
+    let l_top = m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e_top, forward: true }] })
+    let f_top = m.add_face(typeo_core.Face { surface: s_top, same_sense: true, loops: [l_top], name: "CylTop" })
+
+    // Bottom disk face (z=0, normal -Z): CCW from -Z is CW from +Z (forward=false).
+    let s_bot = m.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.VEC3_ZERO, typeo_core.VEC3_Z.neg(), typeo_core.VEC3_X),
+    })
+    let l_bot = m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e_bot, forward: false }] })
+    let f_bot = m.add_face(typeo_core.Face { surface: s_bot, same_sense: true, loops: [l_bot], name: "CylBottom" })
+
+    let sh = m.add_shell(typeo_core.Shell { closed: true, faces: [f_cyl, f_top, f_bot] })
+    let _b = m.add_body(typeo_core.BRepBody {
+        name: "Cylinder_R20_H60",
+        kind: typeo_core.BodyKind.Solid,
+        shells: [sh],
+        color: .Some(typeo_core.ColorRgba.new(0.85f32, 0.35f32, 0.15f32, 1.0f32)),
+    })
+    m
+}
+
+/// Builds a sheet body containing a rational NURBS surface patch (quarter-cylinder arc extruded
+/// in V) bounded by a rational NURBS curve + linear edges.
+priv fn make_rational_nurbs_patch() -> typeo_core.BRepModel {
+    let m = typeo_core.BRepModel.new(true)
+    let w_mid = 0.7071067811865476f64
+
+    let v00 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64) })
+    let v10 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.0f64, 10.0f64, 0.0f64) })
+    let v11 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.0f64, 10.0f64, 20.0f64) })
+    let v01 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(10.0f64, 0.0f64, 20.0f64) })
+
+    let c_bot = m.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+        degree: 2u32,
+        control_points: [
+            typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64),
+            typeo_core.Vec3.new(10.0f64, 10.0f64, 0.0f64),
+            typeo_core.Vec3.new(0.0f64, 10.0f64, 0.0f64),
+        ],
+        weights: [1.0f64, w_mid, 1.0f64],
+        knots: [0.0f64, 1.0f64],
+        mults: [3u32, 3u32],
+        closed: false,
+        rational: true,
+    })
+    let c_top = m.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+        degree: 2u32,
+        control_points: [
+            typeo_core.Vec3.new(10.0f64, 0.0f64, 20.0f64),
+            typeo_core.Vec3.new(10.0f64, 10.0f64, 20.0f64),
+            typeo_core.Vec3.new(0.0f64, 10.0f64, 20.0f64),
+        ],
+        weights: [1.0f64, w_mid, 1.0f64],
+        knots: [0.0f64, 1.0f64],
+        mults: [3u32, 3u32],
+        closed: false,
+        rational: true,
+    })
+    let e0 = m.add_edge(typeo_core.Edge { curve: .Some(c_bot), start_vertex: v00, end_vertex: v10 })
+    let e1 = m.add_edge(typeo_core.Edge { curve: .None, start_vertex: v10, end_vertex: v11 })
+    let e2 = m.add_edge(typeo_core.Edge { curve: .Some(c_top), start_vertex: v01, end_vertex: v11 })
+    let e3 = m.add_edge(typeo_core.Edge { curve: .None, start_vertex: v00, end_vertex: v01 })
+
+    let s_nurbs = m.add_surface(typeo_core.Surface.BSplineSurface {
+        u_degree: 2u32,
+        v_degree: 1u32,
+        u_count: 3u32,
+        v_count: 2u32,
+        control_points: [
+            typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64),
+            typeo_core.Vec3.new(10.0f64, 0.0f64, 20.0f64),
+            typeo_core.Vec3.new(10.0f64, 10.0f64, 0.0f64),
+            typeo_core.Vec3.new(10.0f64, 10.0f64, 20.0f64),
+            typeo_core.Vec3.new(0.0f64, 10.0f64, 0.0f64),
+            typeo_core.Vec3.new(0.0f64, 10.0f64, 20.0f64),
+        ],
+        weights: [1.0f64, 1.0f64, w_mid, w_mid, 1.0f64, 1.0f64],
+        u_knots: [0.0f64, 1.0f64],
+        v_knots: [0.0f64, 1.0f64],
+        u_mults: [3u32, 3u32],
+        v_mults: [2u32, 2u32],
+        u_closed: false,
+        v_closed: false,
+        rational: true,
+    })
+    let lp = m.add_loop(typeo_core.Loop {
+        outer: true,
+        coedges: [
+            typeo_core.CoEdge { edge: e0, forward: true },
+            typeo_core.CoEdge { edge: e1, forward: true },
+            typeo_core.CoEdge { edge: e2, forward: false },
+            typeo_core.CoEdge { edge: e3, forward: false },
+        ],
+    })
+    let f = m.add_face(typeo_core.Face { surface: s_nurbs, same_sense: true, loops: [lp], name: "NurbsPatch" })
+    let sh = m.add_shell(typeo_core.Shell { closed: false, faces: [f] })
+    let _b = m.add_body(typeo_core.BRepBody { name: "QuarterCylPatch", kind: typeo_core.BodyKind.Sheet, shells: [sh] })
+    m
+}
+
+/// Parses and validates structural ISO 10303-21 STEP integrity:
+/// - Proper framing (`ISO-10303-21;`, `HEADER;`, `DATA;`, `ENDSEC;`, `END-ISO-10303-21;`)
+/// - Strictly sequential `#1..#N` entity IDs with balanced parens
+/// - Every `#ref` inside each entity body refers strictly to an earlier defined entity (`1 <= ref < id`)
+/// - Zero `NaN` or `Inf` tokens
+priv fn check_step_structure(step: str) -> u64 {
+    assert step.starts_with("ISO-10303-21;\nHEADER;\n")
+    assert step.ends_with("ENDSEC;\nEND-ISO-10303-21;\n")
+    assert !step.contains("NaN") && !step.contains("Inf") && !step.contains("inf")
+
+    let lines = step.lines()
+    let in_data = false
+    let expected_id: u64 = 1u64
+    let count: u64 = 0u64
+
+    for line in lines {
+        if line == "DATA;" {
+            in_data = true
+            continue
+        }
+        if in_data && line == "ENDSEC;" {
+            in_data = false
+            continue
+        }
+        if !in_data || line.is_empty() { continue }
+
+        assert line.starts_with("#")
+        assert line.ends_with(";")
+
+        let eq_pos = line.find("=") ?? 0u64
+        assert eq_pos > 1u64
+        let id_str: view str = line[1u64..eq_pos]
+        let id_val = std.num.parse_u64(id_str) ?? 0u64
+        assert id_val == expected_id
+        expected_id += 1u64
+        count += 1u64
+
+        // Check balanced parens & every `#ref` in body (outside single-quoted strings) < id_val.
+        let depth: i64 = 0i64
+        let in_quote = false
+        let i: u64 = eq_pos + 1u64
+        let n = line.len()
+        while i < n {
+            let b = line.byte(i)
+            if in_quote {
+                if b == '\'' {
+                    if i + 1u64 < n && line.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                        continue
+                    }
+                    in_quote = false
+                }
+                i += 1u64
+                continue
+            }
+            if b == '\'' {
+                in_quote = true
+                i += 1u64
+                continue
+            }
+            if b == '(' { depth += 1i64 }
+            if b == ')' {
+                depth -= 1i64
+                assert depth >= 0i64
+            }
+            if b == '#' {
+                let start = i + 1u64
+                let j = start
+                while j < n && line.byte(j) >= '0' && line.byte(j) <= '9' {
+                    j += 1u64
+                }
+                assert j > start
+                let ref_slice: view str = line[start..j]
+                let ref_id = std.num.parse_u64(ref_slice) ?? 0u64
+                assert ref_id >= 1u64 && ref_id < id_val
+                i = j
+                continue
+            }
+            i += 1u64
+        }
+        assert !in_quote
+        assert depth == 0i64
+    }
+    assert count > 10u64
+    count
+}
+
+test "STEP AP214 and AP242 export of watertight 100x50x25 box" {
+    let box_model = make_box_100x50x25()
+    assert !box_model.validate().has_errors()
+
+    let ap214 = export_step(box_model, StepOptions {
+        schema: StepSchema.Ap214,
+        product_name: "O'Brien_Box",
+        author: "TypeO",
+        organization: "TypeO",
+        timestamp: "2026-01-01T00:00:00",
+    })?
+    let n214 = check_step_structure(ap214)
+    assert n214 > 60u64
+    assert ap214.contains("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }")
+    assert ap214.contains("'O''Brien_Box'")
+    assert ap214.contains("SI_UNIT(.MILLI.,.METRE.)")
+    assert ap214.contains("MANIFOLD_SOLID_BREP('Box_100x50x25',")
+    assert ap214.contains("ADVANCED_BREP_SHAPE_REPRESENTATION(")
+    assert ap214.contains("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(")
+    assert ap214.contains("COLOUR_RGB('',")
+    // Verify REAL literals always include decimal points (100.0, 50.0, 25.0, 0.0).
+    assert ap214.contains("CARTESIAN_POINT('',(100.0,50.0,25.0))")
+    assert ap214.contains("CARTESIAN_POINT('',(0.0,0.0,0.0))")
+
+    let ap242 = export_step(box_model, StepOptions { schema: StepSchema.Ap242, product_name: "Box242" })?
+    let _ = check_step_structure(ap242)
+    assert ap242.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }")
+    assert ap242.contains("APPLICATION_CONTEXT('managed model based 3d engineering')")
+
+    // Compatibility shim write_step delegates cleanly to AP242.
+    let via_shim = write_step(box_model)?
+    assert via_shim.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF")
+}
+
+test "STEP export of watertight R20 H60 closed cylinder" {
+    let cyl = make_cylinder_r20_h60()
+    assert !cyl.validate().has_errors()
+    let step = export_step(cyl, StepOptions { schema: StepSchema.Ap242, product_name: "Cyl_R20_H60" })?
+    let _ = check_step_structure(step)
+    assert step.contains("CYLINDRICAL_SURFACE('',")
+    assert step.contains(",20.0)")
+    assert step.contains("CIRCLE('',")
+    assert step.contains("FACE_OUTER_BOUND(")
+    assert step.contains("FACE_BOUND(")
+    assert step.contains("MANIFOLD_SOLID_BREP('Cylinder_R20_H60',")
+    assert step.contains("CARTESIAN_POINT('',(20.0,0.0,60.0))")
+}
+
+test "STEP export of rational NURBS patch enforces alphabetical complex entity order" {
+    let patch = make_rational_nurbs_patch()
+    assert !patch.validate().has_errors()
+    let step = export_step(patch, StepOptions { schema: StepSchema.Ap242, product_name: "NurbsPatch" })?
+    let _ = check_step_structure(step)
+    assert step.contains("SHELL_BASED_SURFACE_MODEL('QuarterCylPatch',")
+    assert step.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION(")
+    assert step.contains("(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,")
+    assert step.contains(")B_SPLINE_SURFACE_WITH_KNOTS((3,3),(2,2),(0.0,1.0),(0.0,1.0),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(")
+    assert step.contains(")REPRESENTATION_ITEM('')SURFACE())")
+    assert step.contains("(BOUNDED_CURVE()B_SPLINE_CURVE(2,")
+    assert step.contains(")B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.0,1.0),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(")
+}
+
+test "STEP export of 2-part assembly with transform and colors" {
+    let p1 = StepAssemblyPart {
+        name: "BaseBox",
+        instance_name: "BaseBox-1",
+        model: make_box_100x50x25(),
+        transform: typeo_core.Mat4.identity(),
+        transform_in_mm: true,
+    }
+    let p2 = StepAssemblyPart {
+        name: "PinCyl",
+        instance_name: "PinCyl-1",
+        model: make_cylinder_r20_h60(),
+        transform: typeo_core.Mat4.translation(typeo_core.Vec3.new(50.0f64, 25.0f64, 25.0f64)),
+        transform_in_mm: true,
+    }
+    let parts = [move p1, move p2]
+    let step = export_step_assembly(parts, StepOptions {
+        schema: StepSchema.Ap242,
+        product_name: "PinOnBox_Asm",
+    })?
+    let _ = check_step_structure(step)
+    assert step.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','BaseBox-1',")
+    assert step.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','PinCyl-1',")
+    assert step.contains("ITEM_DEFINED_TRANSFORMATION(")
+    assert step.contains("(REPRESENTATION_RELATIONSHIP(")
+    assert step.contains("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(")
+    assert step.contains("SHAPE_REPRESENTATION_RELATIONSHIP())")
+    assert step.contains("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(")
+    assert step.contains("CARTESIAN_POINT('',(50.0,25.0,25.0))")
+    assert step.contains("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(")
+}
+
+test "STEP export handles BREP_WITH_VOIDS, meter scaling, analytics, and ProceduralApprox" {
+    // 1. Meter-unit model scales cleanly by 1000x to mm and supports procedural fallback.
+    let m = typeo_core.BRepModel.new(false)
+    let v0 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.01f64, 0.0f64, 0.0f64) })
+    let v1 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.02f64, 0.0f64, 0.0f64) })
+    let c_ell = m.add_curve_3d(typeo_core.Curve3D.Ellipse {
+        frame: typeo_core.Axis2Placement3D.standard(),
+        semi_major: 0.02f64,
+        semi_minor: 0.01f64,
+    })
+    let c_proc = m.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: .Some(c_ell) })
+    let e0 = m.add_edge(typeo_core.Edge { curve: .Some(c_proc), start_vertex: v0, end_vertex: v1 })
+    let lp = m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e0, forward: true }] })
+
+    let s_cone = m.add_surface(typeo_core.Surface.Cone { frame: typeo_core.Axis2Placement3D.standard(), radius: 0.01f64, semi_angle_rad: 0.25f64 })
+    let s_proc = m.add_surface(typeo_core.Surface.ProceduralApprox { kind: "ROLLING_BALL_BLEND", fallback: .Some(s_cone) })
+    let f0 = m.add_face(typeo_core.Face { surface: s_proc, loops: [lp] })
+    let s_sph = m.add_surface(typeo_core.Surface.Sphere { frame: typeo_core.Axis2Placement3D.standard(), radius: 0.005f64 })
+    let f1 = m.add_face(typeo_core.Face { surface: s_sph, loops: [lp] })
+
+    let sh_out = m.add_shell(typeo_core.Shell { closed: true, faces: [f0] })
+    let sh_in = m.add_shell(typeo_core.Shell { closed: true, faces: [f1] })
+    let _b = m.add_body(typeo_core.BRepBody { name: "Voided", kind: typeo_core.BodyKind.Solid, shells: [sh_out, sh_in] })
+
+    let step = export_step(m, StepOptions.default())?
+    let _ = check_step_structure(step)
+    assert step.contains("BREP_WITH_VOIDS('Voided',")
+    assert step.contains("ORIENTED_CLOSED_SHELL('',*,")
+    assert step.contains("CONICAL_SURFACE('',")
+    assert step.contains("SPHERICAL_SURFACE('',")
+    assert step.contains("ELLIPSE('',")
+    assert step.contains(",20.0,10.0)")
+
+    // 2. Unresolved ProceduralApprox without fallback returns ExportError.UnsupportedGeometry.
+    let bad = typeo_core.BRepModel.new(true)
+    let bv = bad.add_vertex(typeo_core.Vertex { point: typeo_core.VEC3_ZERO })
+    let be = bad.add_edge(typeo_core.Edge { curve: .None, start_vertex: bv, end_vertex: bv })
+    let bl = bad.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: be, forward: true }] })
+    let bs = bad.add_surface(typeo_core.Surface.ProceduralApprox { kind: "ROLLING_BALL_BLEND", fallback: .None })
+    let bf = bad.add_face(typeo_core.Face { surface: bs, loops: [bl] })
+    let bsh = bad.add_shell(typeo_core.Shell { closed: false, faces: [bf] })
+    let _bb = bad.add_body(typeo_core.BRepBody { kind: typeo_core.BodyKind.Sheet, shells: [bsh] })
+
+    let got_unsupported = try {
+        let _ = export_step(bad, StepOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.UnsupportedGeometry { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert got_unsupported
+}
+
+test "STEP REAL formatting guarantees decimal point, uppercase E, and rejects non-finite values" {
+    let r0 = step_real(-0.0f64)?
+    assert r0 == "0.0"
+    let r1 = step_real(100.0f64)?
+    assert r1.contains(".")
+    let r_sci = step_real(1.0e-5f64)?
+    assert r_sci.contains(".")
+    assert !r_sci.contains("e")
+    let r_big = step_real(1.0e25f64)?
+    assert r_big.contains(".") && r_big.contains("E")
+
+    let nan_rejected = try {
+        let _ = step_real(std.f64.NAN)?
+        false
+    } catch {
+        typeo_core.ExportError.EncodeFailed { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.InvalidMesh { .. } => false,
+    }
+    assert nan_rejected
+
+    // Verify Torus surface and Polyline curve emission.
+    let m = typeo_core.BRepModel.new(true)
+    let v0 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(30.0f64, 0.0f64, 0.0f64) })
+    let v1 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(30.0f64, 1.0f64, 0.0f64) })
+    let c_poly = m.add_curve_3d(typeo_core.Curve3D.Polyline {
+        points: [typeo_core.Vec3.new(30.0f64, 0.0f64, 0.0f64), typeo_core.Vec3.new(30.0f64, 1.0f64, 0.0f64)],
+    })
+    let e0 = m.add_edge(typeo_core.Edge { curve: .Some(c_poly), start_vertex: v0, end_vertex: v1 })
+    let lp = m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e0, forward: true }] })
+    let s_tor = m.add_surface(typeo_core.Surface.Torus {
+        frame: typeo_core.Axis2Placement3D.standard(),
+        major_radius: 25.0f64,
+        minor_radius: 5.0f64,
+    })
+    let f = m.add_face(typeo_core.Face { surface: s_tor, loops: [lp] })
+    let sh = m.add_shell(typeo_core.Shell { closed: false, faces: [f] })
+    let _b = m.add_body(typeo_core.BRepBody { name: "TorusPatch", kind: typeo_core.BodyKind.Sheet, shells: [sh] })
+
+    let step = export_step(m, StepOptions.default())?
+    let _ = check_step_structure(step)
+    assert step.contains("TOROIDAL_SURFACE('',")
+    assert step.contains(",25.0,5.0)")
+    assert step.contains("POLYLINE('',")
+}
