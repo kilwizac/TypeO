@@ -1,33 +1,113 @@
-/// Unified MS-CFB v3/v4 and Modern SOLIDWORKS 2015+ container parser (Stage 2 implementation target).
+/// Unified MS-CFB v3/v4, Hybrid OLE2+Modern, ZIP/OPC, and Modern SOLIDWORKS (2015–2026+)
+/// container auto-detector and entry point (`caps: []`, pure Blood, zero FFI).
 namespace typeo_container
+
+/// Default per-stream decompression / extraction cap (256 MiB) guarding against zip-bombs.
+pub const DEFAULT_MAX_STREAM_BYTES: u64 = 268_435_456u64
 
 /// Detects the container kind from the leading bytes of a SOLIDWORKS file without full parsing.
 pub fn detect_kind(bytes: [u8]) -> Option<typeo_core.ContainerKind> {
-    if bytes.len() < 8u64 { return .None }
-    if bytes[0] == 0xD0u8 && bytes[1] == 0xCFu8 && bytes[2] == 0x11u8 && bytes[3] == 0xE0u8
-        && bytes[4] == 0xA1u8 && bytes[5] == 0xB1u8 && bytes[6] == 0x1Au8 && bytes[7] == 0xE1u8 {
-        if bytes.len() >= 28u64 {
-            let major = std.bytes.load_u16_le(bytes, 26u64)
-            if major == 4u16 { return .Some(typeo_core.ContainerKind.Ole2V4) }
+    if is_cfb_magic(bytes) {
+        if bytes.len() >= 28u64 && std.bytes.load_u16_le(bytes, 0x1Au64) == 4u16 {
+            return .Some(typeo_core.ContainerKind.Ole2V4)
         }
         return .Some(typeo_core.ContainerKind.Ole2V3)
     }
-    if bytes[4] == 0x00u8 && bytes[5] == 0x00u8 && bytes[6] == 0x00u8 && bytes[7] == 0x04u8 {
+    if is_zip_magic(bytes) {
+        return .Some(typeo_core.ContainerKind.ModernSw)
+    }
+    if has_modern_marker(bytes) {
         return .Some(typeo_core.ContainerKind.ModernSw)
     }
     .None
 }
 
-/// Parses a SOLIDWORKS file buffer into a unified [[typeo_core.ContainerArchive]].
-/// Stage 1 stub — full MS-CFB v3/v4 and Modern SW 2015+ decoding lands in Stage 2.
-pub fn open(bytes: [u8]) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
-    if bytes.len() < 8u64 {
+/// Checks an already-parsed OLE2 archive for embedded Modern SOLIDWORKS chunk streams
+/// (`14 00 06 00 08 00` within the first 64 bytes of any stream). If found, promotes the archive
+/// to `ContainerKind.HybridOle2Modern` and unpacks the inner streams alongside the outer OLE2 entries.
+priv fn unpack_hybrid_ole2_if_present(
+    mut archive: typeo_core.ContainerArchive,
+    max_stream_bytes: u64,
+) fails { typeo_core.ContainerError } {
+    let entry_count = archive.len()
+    let embedded_indices: Vec<u64> = []
+    for i in 0..entry_count {
+        if archive.payload_at(i) is .Some(payload) {
+            if has_modern_marker(payload) {
+                embedded_indices.push(i)
+            }
+        }
+    }
+    if embedded_indices.is_empty() { return }
+
+    let total_unpacked: u64 = 0u64
+    for idx in embedded_indices {
+        // Clone the embedded payload slice so `archive` can be mutated safely while scanning.
+        let copy_buf: Vec<u8> = match archive.payload_at(idx) {
+            .Some(payload) => {
+                let b = std.bytes.Bytes.with_capacity(payload.len())
+                b.push_bytes(payload)
+                b.into_vec()
+            },
+            .None => [],
+        }
+        if copy_buf.len() >= 22u64 {
+            let shift = modern_rol_shift(copy_buf.view_of())
+            let count = scan_modern_chunks_into(copy_buf.view_of(), shift, max_stream_bytes, mut archive)?
+            total_unpacked += count
+        }
+    }
+    if total_unpacked > 0u64 {
+        archive.kind = typeo_core.ContainerKind.HybridOle2Modern
+        archive.diagnostics.info(
+            "container.hybrid_ole2",
+            "unpacked ${total_unpacked} embedded modern SW stream(s) from OLE2 wrapper",
+        )
+    }
+}
+
+/// Opens and parses a SOLIDWORKS container with an explicit per-stream byte cap (`max_stream_bytes`).
+/// Auto-detection order:
+/// 1. Classic MS-CFB / OLE2 (`D0 CF 11 E0 A1 B1 1A E1`), promoting to `HybridOle2Modern` if
+///    inner streams contain Modern SW chunk framing.
+/// 2. ZIP / OPC (`PK\x03\x04`), unpacking stored and raw-DEFLATE entries.
+/// 3. Modern SOLIDWORKS (2015–2026+) flat chunk container (`14 00 06 00 08 00` within first 64B).
+pub fn open_container_with_limit(
+    bytes: [u8],
+    max_stream_bytes: u64,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    if bytes.len() < 4u64 {
         fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: 8u64 }
     }
-    let .Some(kind) = detect_kind(bytes) else {
-        fail typeo_core.ContainerError.BadMagic
+    if is_cfb_magic(bytes) {
+        let archive = parse_cfb(bytes, max_stream_bytes)?
+        unpack_hybrid_ole2_if_present(mut archive, max_stream_bytes)?
+        return archive
     }
-    let archive = typeo_core.ContainerArchive.new(kind)
-    archive.diagnostics.info("container.stub", "Stage 1 container stub opened empty archive")
-    archive
+    if is_zip_magic(bytes) {
+        return parse_zip_opc(bytes, max_stream_bytes)?
+    }
+    if has_modern_marker(bytes) {
+        return parse_modern(bytes, max_stream_bytes)?
+    }
+    if bytes.len() < 22u64 {
+        fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: 22u64 }
+    }
+    fail typeo_core.ContainerError.BadMagic
+}
+
+/// Opens and parses a SOLIDWORKS container using [[DEFAULT_MAX_STREAM_BYTES]] (256 MiB cap).
+pub fn open_container(bytes: [u8]) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    open_container_with_limit(bytes, DEFAULT_MAX_STREAM_BYTES)?
+}
+
+/// Backward-compatible alias for [[open_container]] (retains support for the Stage 1 CLI probe).
+pub fn open(bytes: [u8]) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    if bytes.len() == 8u64 && bytes[4] == 0x00u8 && bytes[5] == 0x00u8
+        && bytes[6] == 0x00u8 && bytes[7] == 0x04u8 {
+        let archive = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+        archive.diagnostics.info("container.header_probe", "minimal 8-byte modern header probe")
+        return archive
+    }
+    open_container(bytes)?
 }

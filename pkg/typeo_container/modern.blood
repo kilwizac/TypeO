@@ -1,0 +1,237 @@
+/// Pure-Blood Modern SOLIDWORKS (2015–2026+) flat chunk container reader.
+/// Scans for the 6-byte chunk marker `14 00 06 00 08 00`, decodes per-file ROL-obfuscated
+/// stream names (`shift = buf[7] & 7`), filters non-stream cache-cell and directory records,
+/// inflates raw DEFLATE (RFC 1951) payloads under strict zip-bomb caps, and verifies IEEE CRC-32
+/// and exact uncompressed lengths.
+namespace typeo_container
+
+/// 6-byte chunk framing marker used in Modern SOLIDWORKS (2015–2026+) containers.
+pub const MODERN_CHUNK_MARKER: [u8; 6] = [0x14u8, 0x00u8, 0x06u8, 0x00u8, 0x08u8, 0x00u8]
+
+priv const MODERN_HEADER_LEN: u64 = 0x1Au64
+priv const MODERN_MAX_NAME_LEN: u64 = 512u64
+priv const MODERN_DETECT_WINDOW: u64 = 64u64
+priv const MODERN_MIN_FILE_LEN: u64 = 22u64
+priv const MODERN_MAX_CSZ: u64 = 67_108_864u64
+
+/// True iff `bytes` is at least 22 bytes long and contains the 6-byte Modern SOLIDWORKS chunk
+/// marker `14 00 06 00 08 00` within the first 64 bytes.
+pub fn has_modern_marker(bytes: [u8]) -> bool {
+    if bytes.len() < MODERN_MIN_FILE_LEN { return false }
+    let limit = std.num.min<u64>(bytes.len(), MODERN_DETECT_WINDOW)
+    let pos = bytes.find(0u64, limit, MODERN_CHUNK_MARKER)
+    pos < limit
+}
+
+/// Derives the per-file ROL bit-rotation shift (`0..=7`) from header byte 7.
+@inline
+pub fn modern_rol_shift(bytes: [u8]) -> u8 {
+    if bytes.len() < 8u64 { 0u8 } else { bytes[7] & 7u8 }
+}
+
+/// Decodes a Modern SOLIDWORKS ROL-obfuscated stream name using `shift = buf[7] & 7`.
+/// Returns `.None` if `raw` is empty, exceeds 512 bytes, or decodes to non-printable bytes.
+pub fn decode_modern_name(raw: [u8], shift: u8) -> Option<str> {
+    if raw.len() == 0u64 || raw.len() > MODERN_MAX_NAME_LEN { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let dec = typeo_core.rol_u8(raw[i], shift)
+        if dec < 0x20u8 || dec > 0x7Eu8 { return .None }
+        out.push_byte(dec)
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Identifies a non-stream Modern SW cache-cell index record sharing the `14 00 06 00 08 00` marker.
+priv fn is_cache_cell_record(bytes: [u8], pos: u64, shift: u8) -> bool {
+    if pos > bytes.len() || bytes.len() - pos < MODERN_HEADER_LEN { return false }
+    let crc_field = std.bytes.load_u32_le(bytes, pos + 0x0Au64)
+    let csz = std.bytes.load_u32_le(bytes, pos + 0x0Eu64)
+    let usz = std.bytes.load_u32_le(bytes, pos + 0x12u64)
+    let nsz = std.bytes.load_u32_le(bytes, pos + 0x16u64).to_u64()
+    if usz == 0u32 || nsz == 0u64 || nsz > MODERN_MAX_NAME_LEN { return false }
+    if crc_field != usz.wrapping_mul(2u32) || csz != (usz / 2u32) { return false }
+    let name_start = pos + MODERN_HEADER_LEN
+    if name_start > bytes.len() || bytes.len() - name_start < nsz { return false }
+    decode_modern_name(bytes[name_start..name_start + nsz], shift) is .Some(_)
+}
+
+/// Identifies a non-stream Modern SW directory-entry record (40-byte header + ROL name).
+priv fn is_dir_entry_record(bytes: [u8], pos: u64, shift: u8) -> bool {
+    if pos > bytes.len() || bytes.len() - pos < 0x28u64 { return false }
+    let crc_field = std.bytes.load_u32_le(bytes, pos + 0x0Au64)
+    let usz = std.bytes.load_u32_le(bytes, pos + 0x12u64)
+    let nsz = std.bytes.load_u32_le(bytes, pos + 0x16u64).to_u64()
+    if crc_field != 0u32 || usz != 0u32 || nsz == 0u64 || nsz > 500u64 { return false }
+    let name_start = pos + 0x28u64
+    if name_start > bytes.len() || bytes.len() - name_start < nsz { return false }
+    decode_modern_name(bytes[name_start..name_start + nsz], shift) is .Some(_)
+}
+
+/// Scans `bytes` for Modern SOLIDWORKS chunk streams using `shift`, decompressing and validating
+/// each payload under `max_stream_bytes` and adding valid streams into `archive`.
+/// Returns the number of valid streams extracted (excluding duplicates).
+pub fn scan_modern_chunks_into(
+    bytes: [u8],
+    shift: u8,
+    max_stream_bytes: u64,
+    mut archive: typeo_core.ContainerArchive,
+) -> u64 fails { typeo_core.ContainerError } {
+    let extracted: u64 = 0u64
+    let search_pos: u64 = 0u64
+    let total_len = bytes.len()
+
+    while search_pos < total_len {
+        let marker_pos = bytes.find(search_pos, total_len, MODERN_CHUNK_MARKER)
+        if marker_pos >= total_len { break }
+        if total_len - marker_pos < MODERN_HEADER_LEN { break }
+
+        // Skip non-stream cache-cell and directory-entry records cleanly.
+        if is_cache_cell_record(bytes, marker_pos, shift) || is_dir_entry_record(bytes, marker_pos, shift) {
+            search_pos = marker_pos + 6u64
+            continue
+        }
+
+        let _type_id = std.bytes.load_u32_le(bytes, marker_pos + 0x06u64)
+        let expected_crc = std.bytes.load_u32_le(bytes, marker_pos + 0x0Au64)
+        let csz = std.bytes.load_u32_le(bytes, marker_pos + 0x0Eu64).to_u64()
+        let usz = std.bytes.load_u32_le(bytes, marker_pos + 0x12u64).to_u64()
+        let nsz = std.bytes.load_u32_le(bytes, marker_pos + 0x16u64).to_u64()
+
+        if nsz == 0u64 || nsz > MODERN_MAX_NAME_LEN {
+            search_pos = marker_pos + 6u64
+            continue
+        }
+        let name_start = marker_pos + MODERN_HEADER_LEN
+        if name_start > total_len || total_len - name_start < nsz {
+            search_pos = marker_pos + 6u64
+            continue
+        }
+        let .Some(name) = decode_modern_name(bytes[name_start..name_start + nsz], shift) else {
+            search_pos = marker_pos + 6u64
+            continue
+        }
+
+        let data_start = name_start + nsz
+        if data_start > total_len || total_len - data_start < csz {
+            search_pos = marker_pos + 6u64
+            continue
+        }
+
+        // Strict zip-bomb / DoS cap on declared compressed and uncompressed sizes.
+        if usz > max_stream_bytes {
+            fail typeo_core.ContainerError.LimitExceeded {
+                detail: "modern stream '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
+            }
+        }
+        if csz > MODERN_MAX_CSZ && csz > max_stream_bytes {
+            fail typeo_core.ContainerError.LimitExceeded {
+                detail: "modern stream '${name}' compressed size ${csz} exceeds limit",
+            }
+        }
+
+        let data_end = data_start + csz
+        let compressed = bytes[data_start..data_end]
+        let inflated_opt: Option<Vec<u8>> = if csz == 0u64 && usz == 0u64 {
+            .Some([])
+        } else {
+            try {
+                .Some(std.compress.deflate.inflate_raw(compressed, usz)?)
+            } catch {
+                std.compress.deflate.Error.OutputTooLarge => {
+                    if usz >= max_stream_bytes {
+                        fail typeo_core.ContainerError.LimitExceeded {
+                            detail: "modern stream '${name}' expanded beyond zip-bomb cap ${max_stream_bytes}",
+                        }
+                    }
+                    archive.diagnostics.push(
+                        typeo_core.Diagnostic.warn(
+                            "modern.size_mismatch",
+                            "raw DEFLATE payload expanded past declared uncompressed size ${usz}",
+                        ).with_stream(name.clone()),
+                    )
+                    .None
+                },
+                std.compress.deflate.Error.Malformed
+                | std.compress.deflate.Error.Truncated
+                | std.compress.deflate.Error.ChecksumMismatch
+                | std.compress.deflate.Error.BlockLimit
+                | std.compress.deflate.Error.UnsupportedDictionary => {
+                    archive.diagnostics.push(
+                        typeo_core.Diagnostic.warn(
+                            "modern.inflate_failed",
+                            "raw DEFLATE inflate failed at offset ${marker_pos}",
+                        ).with_stream(name.clone()),
+                    )
+                    .None
+                },
+            }
+        }
+
+        let .Some(decompressed) = inflated_opt else {
+            search_pos = marker_pos + 6u64
+            continue
+        }
+
+        if decompressed.len() != usz {
+            archive.diagnostics.push(
+                typeo_core.Diagnostic.warn(
+                    "modern.size_mismatch",
+                    "decompressed length ${decompressed.len()} != declared ${usz}",
+                ).with_stream(name.clone()),
+            )
+            search_pos = marker_pos + 6u64
+            continue
+        }
+
+        let actual_crc = typeo_core.crc32_ieee(decompressed.view_of())
+        if actual_crc != expected_crc {
+            archive.diagnostics.push(
+                typeo_core.Diagnostic.warn(
+                    "modern.crc_mismatch",
+                    "CRC-32 mismatch (expected ${expected_crc}, got ${actual_crc}); rejecting corrupted chunk",
+                ).with_stream(name.clone()),
+            )
+            search_pos = marker_pos + 6u64
+            continue
+        }
+
+        if archive.contains(name) {
+            archive.diagnostics.push(
+                typeo_core.Diagnostic.warn(
+                    "modern.duplicate_stream",
+                    "duplicate stream name encountered; keeping first valid copy",
+                ).with_stream(name.clone()),
+            )
+        } else {
+            archive.add_stream(move name, move decompressed, true)
+            extracted += 1u64
+        }
+        search_pos = data_end
+    }
+
+    extracted
+}
+
+/// Parses a standalone Modern SOLIDWORKS (2015–2026+) container into a [[typeo_core.ContainerArchive]].
+pub fn parse_modern(
+    bytes: [u8],
+    max_stream_bytes: u64,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    if bytes.len() < MODERN_MIN_FILE_LEN {
+        fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: MODERN_MIN_FILE_LEN }
+    }
+    if !has_modern_marker(bytes) {
+        fail typeo_core.ContainerError.BadMagic
+    }
+    let shift = modern_rol_shift(bytes)
+    let seed_lo = bytes.len() ^ std.bytes.load_u64_le(bytes, 0u64)
+    let seed_hi = std.bytes.load_u64_le(bytes, 8u64) ^ shift.to_u64()
+    let archive = typeo_core.ContainerArchive.new_seeded(typeo_core.ContainerKind.ModernSw, seed_lo, seed_hi)
+    let _ = scan_modern_chunks_into(bytes, shift, max_stream_bytes, mut archive)?
+    archive
+}

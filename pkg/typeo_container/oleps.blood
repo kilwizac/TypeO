@@ -1,0 +1,411 @@
+/// Pure-Blood `[MS-OLEPS]` OLE Property Set parser for `\x05SummaryInformation`,
+/// `\x05DocumentSummaryInformation`, and `UserDefinedProperties`.
+namespace typeo_container
+
+/// Well-known MS-OLEPS FMTID for `\x05SummaryInformation`.
+pub const FMTID_SUMMARY_INFO: str = "{F29F85E0-4FF9-1068-AB91-08002B27B3D9}"
+/// Well-known MS-OLEPS FMTID for `\x05DocumentSummaryInformation` Section 0.
+pub const FMTID_DOC_SUMMARY_INFO: str = "{D5CDD502-2E9C-101B-9397-08002B2CF9AE}"
+/// Well-known MS-OLEPS FMTID for `UserDefinedProperties` (Section 1 of `\x05DocumentSummaryInformation`).
+pub const FMTID_USER_DEFINED_PROPS: str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
+
+priv const OLEPS_BYTE_ORDER_LE: u16 = 0xFFFEu16
+priv const OLEPS_MAX_SECTIONS: u64 = 16u64
+priv const OLEPS_MAX_PROPERTIES: u64 = 65_536u64
+priv const OLEPS_PID_DICTIONARY: u32 = 0u32
+priv const OLEPS_PID_CODEPAGE: u32 = 1u32
+priv const OLEPS_CODEPAGE_UTF16LE: u32 = 1200u32
+priv const OLEPS_CODEPAGE_UTF8: u32 = 65001u32
+
+priv const VT_EMPTY: u16 = 0x0000u16
+priv const VT_NULL: u16 = 0x0001u16
+priv const VT_I2: u16 = 0x0002u16
+priv const VT_I4: u16 = 0x0003u16
+priv const VT_R4: u16 = 0x0004u16
+priv const VT_R8: u16 = 0x0005u16
+priv const VT_BOOL: u16 = 0x000Bu16
+priv const VT_UI2: u16 = 0x0012u16
+priv const VT_UI4: u16 = 0x0013u16
+priv const VT_I8: u16 = 0x0014u16
+priv const VT_UI8: u16 = 0x0015u16
+priv const VT_INT: u16 = 0x0016u16
+priv const VT_UINT: u16 = 0x0017u16
+priv const VT_LPSTR: u16 = 0x001Eu16
+priv const VT_LPWSTR: u16 = 0x001Fu16
+priv const VT_FILETIME: u16 = 0x0040u16
+priv const VT_BLOB: u16 = 0x0041u16
+
+@derive(Copy)
+priv struct OlepsPropRef {
+    pid: u32
+    rel_off: u64
+}
+
+/// Decodes a NUL-terminated ANSI / CodePage string according to `codepage`.
+priv fn decode_codepage_str(raw: [u8], codepage: u32) -> str {
+    let nul_pos = raw.find_byte(0u64, raw.len(), 0u8)
+    let slice = raw[0..nul_pos]
+    if codepage == OLEPS_CODEPAGE_UTF8 {
+        std.text.from_utf8_lossy(slice)
+    } else if codepage == OLEPS_CODEPAGE_UTF16LE {
+        typeo_core.decode_utf16le(raw)
+    } else {
+        std.text.from_windows_1252(slice)
+    }
+}
+
+/// Rounds `n` up to the next 4-byte boundary.
+@inline
+priv fn align4(n: u64) -> u64 {
+    let rem = n & 3u64
+    if rem == 0u64 { n } else { n + (4u64 - rem) }
+}
+
+/// Decodes `PID == 1` (CodePage) from a `TypedPropertyValue` at `off`, returning `1252` on mismatch.
+priv fn decode_codepage_prop(bytes: [u8], off: u64, limit: u64) -> u32 {
+    if off > limit || limit - off < 6u64 { return 1252u32 }
+    let vt = std.bytes.load_u16_le(bytes, off)
+    if vt == VT_I2 || vt == VT_UI2 {
+        std.bytes.load_u16_le(bytes, off + 4u64).to_u32()
+    } else if (vt == VT_I4 || vt == VT_UI4) && limit - off >= 8u64 {
+        std.bytes.load_u32_le(bytes, off + 4u64) & 0xFFFFu32
+    } else {
+        1252u32
+    }
+}
+
+/// Decodes `PID == 0` (Property Dictionary) directly without a `TypedPropertyValue` header.
+priv fn parse_oleps_dictionary(
+    stream_name: str,
+    bytes: [u8],
+    off: u64,
+    limit: u64,
+    codepage: u32,
+) -> Map<u32, str> fails { typeo_core.ParseError } {
+    if off > limit || limit - off < 4u64 {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: off }
+    }
+    let count = std.bytes.load_u32_le(bytes, off).to_u64()
+    if count > OLEPS_MAX_PROPERTIES {
+        fail typeo_core.ParseError.MalformedStream {
+            stream: stream_name.clone(),
+            offset: off,
+            detail: "OLEPS dictionary entry count ${count} exceeds limit",
+        }
+    }
+    let dict: Map<u32, str> = Map.new()
+    let at = off + 4u64
+    for _i in 0..count {
+        if at > limit || limit - at < 8u64 {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: at }
+        }
+        let pid = std.bytes.load_u32_le(bytes, at)
+        let len_units = std.bytes.load_u32_le(bytes, at + 4u64).to_u64()
+        at += 8u64
+        if codepage == OLEPS_CODEPAGE_UTF16LE {
+            let byte_len = try {
+                len_units.checked_mul(2u64)?
+            } catch {
+                std.Overflow => fail typeo_core.ParseError.MalformedStream {
+                    stream: stream_name.clone(),
+                    offset: at,
+                    detail: "OLEPS UTF-16 dictionary string length overflow",
+                },
+            }
+            if at > limit || limit - at < byte_len {
+                fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: at }
+            }
+            let name = typeo_core.decode_utf16le(bytes[at..at + byte_len])
+            dict.insert(pid, move name)
+            let padded = align4(byte_len)
+            at = if padded <= limit - at { at + padded } else { limit }
+        } else {
+            if at > limit || limit - at < len_units {
+                fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: at }
+            }
+            let name = decode_codepage_str(bytes[at..at + len_units], codepage)
+            dict.insert(pid, move name)
+            at += len_units
+        }
+    }
+    dict
+}
+
+/// Decodes one `[MS-OLEPS]` `TypedPropertyValue` at `off`, returning `.None` for `VT_EMPTY` /
+/// `VT_NULL` or unsupported VT tags.
+priv fn decode_typed_value(
+    stream_name: str,
+    bytes: [u8],
+    off: u64,
+    limit: u64,
+    codepage: u32,
+) -> Option<typeo_core.PropertyValue> fails { typeo_core.ParseError } {
+    if off > limit || limit - off < 4u64 {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: off }
+    }
+    let vt = std.bytes.load_u16_le(bytes, off)
+    let val_off = off + 4u64
+    let rem = limit - val_off
+
+    if vt == VT_EMPTY || vt == VT_NULL {
+        return .None
+    }
+    if vt == VT_I2 {
+        if rem < 2u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Int(std.bytes.load_u16_le(bytes, val_off).to_i16().to_i64()))
+    }
+    if vt == VT_UI2 {
+        if rem < 2u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Int(std.bytes.load_u16_le(bytes, val_off).to_i64()))
+    }
+    if vt == VT_I4 || vt == VT_INT {
+        if rem < 4u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Int(std.bytes.load_u32_le(bytes, val_off).to_i32().to_i64()))
+    }
+    if vt == VT_UI4 || vt == VT_UINT {
+        if rem < 4u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Int(std.bytes.load_u32_le(bytes, val_off).to_i64()))
+    }
+    if vt == VT_I8 {
+        if rem < 8u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Int(std.bytes.load_u64_le(bytes, val_off).to_i64()))
+    }
+    if vt == VT_UI8 {
+        if rem < 8u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Int(std.bytes.load_u64_le(bytes, val_off).to_i64()))
+    }
+    if vt == VT_R4 {
+        if rem < 4u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        let f = std.f32.from_bits(std.bytes.load_u32_le(bytes, val_off))
+        return .Some(typeo_core.PropertyValue.Float(f.to_f64()))
+    }
+    if vt == VT_R8 {
+        if rem < 8u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        let f = std.f64.from_bits(std.bytes.load_u64_le(bytes, val_off))
+        return .Some(typeo_core.PropertyValue.Float(f))
+    }
+    if vt == VT_BOOL {
+        if rem < 2u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Bool(std.bytes.load_u16_le(bytes, val_off) != 0u16))
+    }
+    if vt == VT_FILETIME {
+        if rem < 8u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        return .Some(typeo_core.PropertyValue.Filetime(std.bytes.load_u64_le(bytes, val_off)))
+    }
+    if vt == VT_LPSTR {
+        if rem < 4u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        let n = std.bytes.load_u32_le(bytes, val_off).to_u64()
+        let str_off = val_off + 4u64
+        if str_off > limit || limit - str_off < n {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: str_off }
+        }
+        return .Some(typeo_core.PropertyValue.Text(decode_codepage_str(bytes[str_off..str_off + n], codepage)))
+    }
+    if vt == VT_LPWSTR {
+        if rem < 4u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        let units = std.bytes.load_u32_le(bytes, val_off).to_u64()
+        let byte_len = try {
+            units.checked_mul(2u64)?
+        } catch {
+            std.Overflow => fail typeo_core.ParseError.MalformedStream {
+                stream: stream_name.clone(),
+                offset: val_off,
+                detail: "VT_LPWSTR length overflow",
+            },
+        }
+        let str_off = val_off + 4u64
+        if str_off > limit || limit - str_off < byte_len {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: str_off }
+        }
+        return .Some(typeo_core.PropertyValue.Text(typeo_core.decode_utf16le(bytes[str_off..str_off + byte_len])))
+    }
+    if vt == VT_BLOB {
+        if rem < 4u64 { fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: val_off } }
+        let n = std.bytes.load_u32_le(bytes, val_off).to_u64()
+        let blob_off = val_off + 4u64
+        if blob_off > limit || limit - blob_off < n {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: blob_off }
+        }
+        let b = std.bytes.Bytes.with_capacity(n)
+        b.push_bytes(bytes[blob_off..blob_off + n])
+        return .Some(typeo_core.PropertyValue.Bytes(b.into_vec()))
+    }
+    .None
+}
+
+/// Parses one `[MS-OLEPS]` property-set section at `sec_off`.
+priv fn parse_oleps_section(
+    stream_name: str,
+    fmtid: str,
+    bytes: [u8],
+    sec_off: u64,
+) -> typeo_core.PropertySet fails { typeo_core.ParseError } {
+    if sec_off > bytes.len() || bytes.len() - sec_off < 8u64 {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+    }
+    let sec_size = std.bytes.load_u32_le(bytes, sec_off).to_u64()
+    let num_props = std.bytes.load_u32_le(bytes, sec_off + 4u64).to_u64()
+    if sec_size < 8u64 {
+        fail typeo_core.ParseError.MalformedStream {
+            stream: stream_name.clone(),
+            offset: sec_off,
+            detail: "OLEPS section size ${sec_size} is smaller than 8-byte header",
+        }
+    }
+    if num_props > OLEPS_MAX_PROPERTIES {
+        fail typeo_core.ParseError.MalformedStream {
+            stream: stream_name.clone(),
+            offset: sec_off + 4u64,
+            detail: "OLEPS property count ${num_props} exceeds limit",
+        }
+    }
+    let sec_end = if sec_size <= bytes.len() - sec_off { sec_off + sec_size } else { bytes.len() }
+    let table_bytes = num_props * 8u64
+    if sec_off + 8u64 > sec_end || sec_end - (sec_off + 8u64) < table_bytes {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off + 8u64 }
+    }
+
+    let refs: Vec<OlepsPropRef> = Vec.with_capacity(num_props)
+    let codepage: u32 = 1252u32
+    let dict_rel_off: Option<u64> = .None
+
+    for i in 0..num_props {
+        let entry_off = sec_off + 8u64 + i * 8u64
+        let pid = std.bytes.load_u32_le(bytes, entry_off)
+        let rel_off = std.bytes.load_u32_le(bytes, entry_off + 4u64).to_u64()
+        refs.push(OlepsPropRef { pid, rel_off })
+        if pid == OLEPS_PID_CODEPAGE && rel_off <= sec_end - sec_off {
+            codepage = decode_codepage_prop(bytes, sec_off + rel_off, sec_end)
+        } else if pid == OLEPS_PID_DICTIONARY {
+            dict_rel_off = .Some(rel_off)
+        }
+    }
+
+    let dict: Map<u32, str> = if dict_rel_off is .Some(d_off) {
+        if d_off > sec_end - sec_off {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+        }
+        parse_oleps_dictionary(stream_name, bytes, sec_off + d_off, sec_end, codepage)?
+    } else {
+        Map.new()
+    }
+
+    let ps = typeo_core.PropertySet.new(fmtid.clone(), codepage)
+    for r in refs {
+        if r.pid == OLEPS_PID_DICTIONARY { continue }
+        if r.rel_off > sec_end - sec_off {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+        }
+        let val_opt = decode_typed_value(stream_name, bytes, sec_off + r.rel_off, sec_end, codepage)?
+        if val_opt is .Some(val) {
+            let name = dict.get_cloned(r.pid)
+            ps.push(typeo_core.PropertyEntry { id: r.pid, name, value: move val })
+        }
+    }
+    ps
+}
+
+/// Parses an `[MS-OLEPS]` property-set stream (such as `\x05SummaryInformation` or dual-section
+/// `\x05DocumentSummaryInformation`) into its constituent [[typeo_core.PropertySet]] sections.
+pub fn parse_property_set(
+    stream_name: str,
+    bytes: [u8],
+) -> Vec<typeo_core.PropertySet> fails { typeo_core.ParseError } {
+    if bytes.len() < 28u64 {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: bytes.len() }
+    }
+    let byte_order = std.bytes.load_u16_le(bytes, 0u64)
+    if byte_order != OLEPS_BYTE_ORDER_LE {
+        fail typeo_core.ParseError.MalformedStream {
+            stream: stream_name.clone(),
+            offset: 0u64,
+            detail: "unsupported OLEPS byte order (expected 0xFFFE)",
+        }
+    }
+    let version = std.bytes.load_u16_le(bytes, 2u64)
+    if version > 1u16 {
+        fail typeo_core.ParseError.UnsupportedFormat { detail: "unsupported OLEPS version ${version}" }
+    }
+    let num_sets = std.bytes.load_u32_le(bytes, 0x18u64).to_u64()
+    if num_sets == 0u64 || num_sets > OLEPS_MAX_SECTIONS {
+        fail typeo_core.ParseError.MalformedStream {
+            stream: stream_name.clone(),
+            offset: 0x18u64,
+            detail: "invalid OLEPS section count ${num_sets}",
+        }
+    }
+    let header_end = 28u64 + num_sets * 20u64
+    if bytes.len() < header_end {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: bytes.len() }
+    }
+
+    let sets: Vec<typeo_core.PropertySet> = Vec.with_capacity(num_sets)
+    for i in 0..num_sets {
+        let desc_off = 28u64 + i * 20u64
+        let fmtid = match typeo_core.decode_clsid_le(bytes[desc_off..desc_off + 16u64]) {
+            .Some(id) => typeo_core.format_clsid_braced(id),
+            .None => "{00000000-0000-0000-0000-000000000000}",
+        }
+        let sec_off = std.bytes.load_u32_le(bytes, desc_off + 16u64).to_u64()
+        let ps = parse_oleps_section(stream_name, fmtid, bytes, sec_off)?
+        sets.push(move ps)
+    }
+    sets
+}
+
+priv fn try_extract_oleps_stream(
+    archive: typeo_core.ContainerArchive,
+    primary_name: str,
+    fallback_name: str,
+    mut out: Vec<typeo_core.PropertySet>,
+    mut diag: typeo_core.DiagnosticLog,
+) {
+    let found_bytes: Option<[u8]> = match archive.get_bytes_ci(primary_name) {
+        .Some(b) => .Some(b),
+        .None => archive.get_bytes_ci(fallback_name),
+    }
+    let .Some(raw) = found_bytes else { return }
+    try {
+        let parsed = parse_property_set(primary_name, raw)?
+        out.append_move(move parsed)
+    } catch {
+        e => {
+            diag.push(
+                typeo_core.Diagnostic.warn("oleps.parse_failed", std.text.show(e))
+                    .with_stream(primary_name.clone()),
+            )
+        },
+    }
+}
+
+/// Extracts `[MS-OLEPS]` property sets from `\x05SummaryInformation` and
+/// `\x05DocumentSummaryInformation` (when present in `archive`), recording non-fatal warnings
+/// into `diag` on malformed streams.
+pub fn extract_ole_property_sets_with_diag(
+    archive: typeo_core.ContainerArchive,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Vec<typeo_core.PropertySet> {
+    let out: Vec<typeo_core.PropertySet> = []
+    try_extract_oleps_stream(
+        archive,
+        "\u{0005}SummaryInformation",
+        "SummaryInformation",
+        mut out,
+        mut diag,
+    )
+    try_extract_oleps_stream(
+        archive,
+        "\u{0005}DocumentSummaryInformation",
+        "DocumentSummaryInformation",
+        mut out,
+        mut diag,
+    )
+    out
+}
+
+/// Extracts `[MS-OLEPS]` property sets from `\x05SummaryInformation` and
+/// `\x05DocumentSummaryInformation` if present in `archive`, ignoring malformed streams gracefully.
+pub fn extract_ole_property_sets(archive: typeo_core.ContainerArchive) -> Vec<typeo_core.PropertySet> {
+    let diag = typeo_core.DiagnosticLog.new()
+    extract_ole_property_sets_with_diag(archive, mut diag)
+}

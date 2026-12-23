@@ -1,0 +1,202 @@
+/// Pure-Blood ZIP / OPC (`PK\x03\x04`) fallback container reader for stored and raw-DEFLATE
+/// entries, with IEEE CRC-32 verification and strict zip-bomb size caps.
+namespace typeo_container
+
+priv const ZIP_LFH_SIG: u32 = 0x0403_4B50u32
+priv const ZIP_CD_SIG: u32 = 0x0201_4B50u32
+priv const ZIP_EOCD_SIG: u32 = 0x0605_4B50u32
+priv const ZIP_METHOD_STORE: u16 = 0u16
+priv const ZIP_METHOD_DEFLATE: u16 = 8u16
+priv const ZIP_MAX_EOCD_SCAN: u64 = 65_557u64
+
+/// True iff `bytes` starts with the 4-byte ZIP Local File Header signature `PK\x03\x04`.
+pub fn is_zip_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0] == 0x50u8 && bytes[1] == 0x4Bu8
+        && bytes[2] == 0x03u8 && bytes[3] == 0x04u8
+}
+
+/// Locates the End of Central Directory (EOCD) record offset scanning backwards from EOF.
+priv fn find_zip_eocd(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 22u64 { return .None }
+    let min_pos = if bytes.len() > ZIP_MAX_EOCD_SCAN { bytes.len() - ZIP_MAX_EOCD_SCAN } else { 0u64 }
+    let pos = bytes.len() - 22u64
+    loop {
+        if std.bytes.load_u32_le(bytes, pos) == ZIP_EOCD_SIG {
+            let comment_len = std.bytes.load_u16_le(bytes, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == bytes.len() {
+                return .Some(pos)
+            }
+        }
+        if pos == min_pos { break }
+        pos -= 1u64
+    }
+    .None
+}
+
+/// Extracts one ZIP payload slice (stored or raw DEFLATE) with strict zip-bomb and CRC checks.
+priv fn decode_zip_entry(
+    name: str,
+    method: u16,
+    expected_crc: u32,
+    usz: u64,
+    payload: [u8],
+    max_stream_bytes: u64,
+) -> Vec<u8> fails { typeo_core.ContainerError } {
+    if usz > max_stream_bytes {
+        fail typeo_core.ContainerError.LimitExceeded {
+            detail: "ZIP entry '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
+        }
+    }
+    let data: Vec<u8> = if method == ZIP_METHOD_STORE {
+        if payload.len() > max_stream_bytes {
+            fail typeo_core.ContainerError.LimitExceeded { detail: "ZIP stored entry '${name}' exceeds limit" }
+        }
+        let b = std.bytes.Bytes.with_capacity(payload.len())
+        b.push_bytes(payload)
+        b.into_vec()
+    } else if method == ZIP_METHOD_DEFLATE {
+        try {
+            std.compress.deflate.inflate_raw(payload, max_stream_bytes)?
+        } catch {
+            std.compress.deflate.Error.OutputTooLarge => {
+                fail typeo_core.ContainerError.LimitExceeded { detail: "ZIP deflated entry '${name}' exceeded zip-bomb cap" }
+            },
+            e => {
+                fail typeo_core.ContainerError.DecompressFailed {
+                    stream: name.clone(),
+                    detail: std.text.show(e),
+                }
+            },
+        }
+    } else {
+        fail typeo_core.ContainerError.DecompressFailed {
+            stream: name.clone(),
+            detail: "unsupported ZIP compression method ${method}",
+        }
+    }
+    if data.len() != usz {
+        fail typeo_core.ContainerError.DecompressFailed {
+            stream: name.clone(),
+            detail: "ZIP entry size mismatch (decoded ${data.len()}, expected ${usz})",
+        }
+    }
+    let actual_crc = typeo_core.crc32_ieee(data.view_of())
+    if actual_crc != expected_crc {
+        fail typeo_core.ContainerError.ChecksumMismatch {
+            stream: name.clone(),
+            expected: expected_crc,
+            actual: actual_crc,
+        }
+    }
+    data
+}
+
+/// Unpacks a ZIP / OPC container via its Central Directory (falling back to Local File Headers).
+pub fn parse_zip_opc(
+    bytes: [u8],
+    max_stream_bytes: u64,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    if !is_zip_magic(bytes) {
+        fail typeo_core.ContainerError.BadMagic
+    }
+    let seed_lo = bytes.len()
+    let seed_hi = if bytes.len() >= 16u64 { std.bytes.load_u64_le(bytes, 8u64) } else { 0u64 }
+    let archive = typeo_core.ContainerArchive.new_seeded(typeo_core.ContainerKind.ModernSw, seed_lo, seed_hi)
+    archive.diagnostics.info("container.zip_opc", "detected ZIP/OPC container; unpacking entries")
+
+    if find_zip_eocd(bytes) is .Some(eocd_pos) {
+        let total_entries = std.bytes.load_u16_le(bytes, eocd_pos + 10u64).to_u64()
+        let cd_size = std.bytes.load_u32_le(bytes, eocd_pos + 12u64).to_u64()
+        let cd_off = std.bytes.load_u32_le(bytes, eocd_pos + 16u64).to_u64()
+        if cd_off > bytes.len() || bytes.len() - cd_off < cd_size {
+            fail typeo_core.ContainerError.OutOfBounds { offset: cd_off, len: cd_size }
+        }
+        let cd_end = cd_off + cd_size
+        let at = cd_off
+        let seen: u64 = 0u64
+        while seen < total_entries && at + 46u64 <= cd_end {
+            if std.bytes.load_u32_le(bytes, at) != ZIP_CD_SIG {
+                fail typeo_core.ContainerError.CorruptHeader { detail: "invalid ZIP central directory signature" }
+            }
+            let method = std.bytes.load_u16_le(bytes, at + 10u64)
+            let expected_crc = std.bytes.load_u32_le(bytes, at + 16u64)
+            let csz = std.bytes.load_u32_le(bytes, at + 20u64).to_u64()
+            let usz = std.bytes.load_u32_le(bytes, at + 24u64).to_u64()
+            let name_len = std.bytes.load_u16_le(bytes, at + 28u64).to_u64()
+            let extra_len = std.bytes.load_u16_le(bytes, at + 30u64).to_u64()
+            let comment_len = std.bytes.load_u16_le(bytes, at + 32u64).to_u64()
+            let lfh_off = std.bytes.load_u32_le(bytes, at + 42u64).to_u64()
+            let rec_end = at + 46u64 + name_len + extra_len + comment_len
+            if rec_end > cd_end {
+                fail typeo_core.ContainerError.OutOfBounds { offset: at, len: rec_end - at }
+            }
+            let name = std.text.from_utf8_lossy(bytes[at + 46u64..at + 46u64 + name_len])
+            if name.ends_with("/") {
+                if name_len > 1u64 {
+                    let trimmed = std.text.from_utf8_lossy(bytes[at + 46u64..at + 46u64 + name_len - 1u64])
+                    archive.add_storage(move trimmed)
+                }
+            } else {
+                if lfh_off > bytes.len() || bytes.len() - lfh_off < 30u64 {
+                    fail typeo_core.ContainerError.OutOfBounds { offset: lfh_off, len: 30u64 }
+                }
+                if std.bytes.load_u32_le(bytes, lfh_off) != ZIP_LFH_SIG {
+                    fail typeo_core.ContainerError.CorruptHeader { detail: "invalid ZIP local file header signature" }
+                }
+                let lfh_name_len = std.bytes.load_u16_le(bytes, lfh_off + 26u64).to_u64()
+                let lfh_extra_len = std.bytes.load_u16_le(bytes, lfh_off + 28u64).to_u64()
+                let data_off = lfh_off + 30u64 + lfh_name_len + lfh_extra_len
+                if data_off > bytes.len() || bytes.len() - data_off < csz {
+                    fail typeo_core.ContainerError.OutOfBounds { offset: data_off, len: csz }
+                }
+                let data = decode_zip_entry(
+                    name,
+                    method,
+                    expected_crc,
+                    usz,
+                    bytes[data_off..data_off + csz],
+                    max_stream_bytes,
+                )?
+                archive.add_stream(move name, move data, method == ZIP_METHOD_DEFLATE)
+            }
+            at = rec_end
+            seen += 1u64
+        }
+        return archive
+    }
+
+    // Fallback: sequential Local File Header walk when EOCD is absent.
+    let at: u64 = 0u64
+    while at + 30u64 <= bytes.len() && std.bytes.load_u32_le(bytes, at) == ZIP_LFH_SIG {
+        let method = std.bytes.load_u16_le(bytes, at + 8u64)
+        let expected_crc = std.bytes.load_u32_le(bytes, at + 14u64)
+        let csz = std.bytes.load_u32_le(bytes, at + 18u64).to_u64()
+        let usz = std.bytes.load_u32_le(bytes, at + 22u64).to_u64()
+        let name_len = std.bytes.load_u16_le(bytes, at + 26u64).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, at + 28u64).to_u64()
+        let data_off = at + 30u64 + name_len + extra_len
+        if data_off > bytes.len() || bytes.len() - data_off < csz {
+            fail typeo_core.ContainerError.OutOfBounds { offset: data_off, len: csz }
+        }
+        let name = std.text.from_utf8_lossy(bytes[at + 30u64..at + 30u64 + name_len])
+        if name.ends_with("/") {
+            if name_len > 1u64 {
+                let trimmed = std.text.from_utf8_lossy(bytes[at + 30u64..at + 30u64 + name_len - 1u64])
+                archive.add_storage(move trimmed)
+            }
+        } else {
+            let data = decode_zip_entry(
+                name,
+                method,
+                expected_crc,
+                usz,
+                bytes[data_off..data_off + csz],
+                max_stream_bytes,
+            )?
+            archive.add_stream(move name, move data, method == ZIP_METHOD_DEFLATE)
+        }
+        at = data_off + csz
+    }
+    archive
+}

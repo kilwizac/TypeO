@@ -1,0 +1,239 @@
+namespace typeo_container
+
+/// Helper: appends one ROL-encoded Modern SW stream chunk into `w`.
+priv fn push_modern_stream_chunk(
+    mut w: std.bytes.Writer,
+    shift: u8,
+    name: str,
+    payload: [u8],
+    override_crc: Option<u32>,
+    override_usz: Option<u32>,
+) {
+    let comp = std.compress.deflate.deflate(payload)
+    let crc = override_crc ?? typeo_core.crc32_ieee(payload)
+    let usz = override_usz ?? payload.len().to_u32()
+    w.push_bytes(MODERN_CHUNK_MARKER)
+    w.push_u32_le(1u32)
+    w.push_u32_le(crc)
+    w.push_u32_le(comp.len().to_u32())
+    w.push_u32_le(usz)
+    w.push_u32_le(name.len().to_u32())
+    for i in 0..name.len() {
+        w.push_u8(typeo_core.ror_u8(name.byte(i), shift))
+    }
+    w.push_bytes(comp.view_of())
+}
+
+/// Helper: appends a Modern SW non-stream cache-cell index record into `w`.
+priv fn push_modern_cache_cell(mut w: std.bytes.Writer, shift: u8, name: str, usz: u32) {
+    w.push_bytes(MODERN_CHUNK_MARKER)
+    w.push_u32_le(0u32)
+    w.push_u32_le(usz.wrapping_mul(2u32))
+    w.push_u32_le(usz / 2u32)
+    w.push_u32_le(usz)
+    w.push_u32_le(name.len().to_u32())
+    for i in 0..name.len() {
+        w.push_u8(typeo_core.ror_u8(name.byte(i), shift))
+    }
+}
+
+/// Helper: appends a Modern SW non-stream directory-entry record (40-byte header + ROL name) into `w`.
+priv fn push_modern_dir_record(mut w: std.bytes.Writer, shift: u8, name: str) {
+    w.push_bytes(MODERN_CHUNK_MARKER)
+    w.push_u32_le(0u32) // +0x06 type_id
+    w.push_u32_le(0u32) // +0x0A crc == 0
+    w.push_u32_le(0u32) // +0x0E csz
+    w.push_u32_le(0u32) // +0x12 usz == 0
+    w.push_u32_le(name.len().to_u32()) // +0x16 nsz
+    w.push_bytes([0u8; 14]) // +0x1A..+0x28 padding to 40-byte header
+    for i in 0..name.len() {
+        w.push_u8(typeo_core.ror_u8(name.byte(i), shift))
+    }
+    w.push_bytes([0u8; 6]) // 6-byte trailer
+}
+
+test "Modern SW container decodes ROL-obfuscated names across all shifts 0..7" {
+    for shift_u64 in 0..8u64 {
+        let shift = shift_u64.to_u8()
+        let w = std.bytes.Writer.new()
+        w.push_bytes([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x00u8, 0x00u8, 0x00u8, shift])
+        w.push_bytes([0u8; 10]) // marker starts at offset 18 (inside first 64B)
+
+        push_modern_stream_chunk(mut w, shift, "Contents/Config-0-Partition", b"PS\x00\x00test_xt", .None, .None)
+        push_modern_stream_chunk(mut w, shift, "docProps/custom.xml", b"<Properties/>", .None, .None)
+        push_modern_stream_chunk(mut w, shift, "_MO_VERSION_17000/meta", b"SW2024", .None, .None)
+
+        let raw = w.into_vec()
+        assert detect_kind(raw.view_of()) == .Some(typeo_core.ContainerKind.ModernSw)
+        let archive = open_container(raw.view_of())?
+        assert archive.kind == typeo_core.ContainerKind.ModernSw
+        assert archive.stream_count() == 3u64
+
+        let .Some(part) = archive.get_bytes("Contents/Config-0-Partition") else { assert false; return }
+        assert part.eq(b"PS\x00\x00test_xt")
+        let .Some(xml) = archive.get_bytes_ci("DOCPROPS/CUSTOM.XML") else { assert false; return }
+        assert xml.eq(b"<Properties/>")
+        let .Some(ver) = archive.get_bytes("_MO_VERSION_17000/meta") else { assert false; return }
+        assert ver.eq(b"SW2024")
+        assert !archive.diagnostics.has_errors()
+    }
+}
+
+test "Modern SW skips cache-cell and dir records, warns on duplicate and rejects corrupted CRC" {
+    let shift: u8 = 4u8
+    let w = std.bytes.Writer.new()
+    w.push_bytes([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, shift])
+    w.push_bytes([0u8; 8])
+
+    // Valid primary stream
+    push_modern_stream_chunk(mut w, shift, "Header2", b"primary-header", .None, .None)
+    // Non-stream cache-cell record (must be skipped cleanly with no error/warning)
+    push_modern_cache_cell(mut w, shift, "CacheCell0", 64u32)
+    // Non-stream directory record (must be skipped cleanly)
+    push_modern_dir_record(mut w, shift, "Contents")
+    // Duplicate stream (must keep first valid copy and emit warning)
+    push_modern_stream_chunk(mut w, shift, "Header2", b"duplicate-header", .None, .None)
+    // Corrupted CRC stream (must be rejected and emit warning)
+    push_modern_stream_chunk(mut w, shift, "CorruptedStream", b"bad-crc-data", .Some(0xDEAD_BEEFu32), .None)
+    // Final valid stream after corrupted/skipped records
+    push_modern_stream_chunk(mut w, shift, "PreviewPNG", b"\x89PNG\r\n\x1a\n", .None, .None)
+
+    let raw = w.into_vec()
+    let archive = open_container(raw.view_of())?
+    assert archive.stream_count() == 2u64
+
+    let .Some(h2) = archive.get_bytes("Header2") else { assert false; return }
+    assert h2.eq(b"primary-header")
+    assert !archive.contains("CacheCell0")
+    assert !archive.contains("CorruptedStream")
+    let .Some(png) = archive.get_bytes("PreviewPNG") else { assert false; return }
+    assert png.eq(b"\x89PNG\r\n\x1a\n")
+
+    let saw_dup = false
+    let saw_crc = false
+    for d in archive.diagnostics.entries_view() {
+        if d.code == "modern.duplicate_stream" { saw_dup = true }
+        if d.code == "modern.crc_mismatch" { saw_crc = true }
+    }
+    assert saw_dup && saw_crc
+}
+
+test "Modern SW rejects oversized usz zip-bomb cap and expands-past-cap bomb" {
+    let shift: u8 = 5u8
+
+    // Case 1: Declared usz exceeds max_stream_bytes cap
+    let w1 = std.bytes.Writer.new()
+    w1.push_bytes([0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, shift])
+    w1.push_bytes([0u8; 8])
+    push_modern_stream_chunk(mut w1, shift, "BombStream", b"tiny", .None, .Some(500_000_000u32))
+    let raw1 = w1.into_vec()
+    assert capture_open_err(raw1.view_of(), DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.LimitExceeded { .. })
+
+    // Case 2: Actual compressed payload expands to 4096B while header lies usz == cap (256B)
+    let zeros: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let w2 = std.bytes.Writer.new()
+    w2.push_bytes([0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, shift])
+    w2.push_bytes([0u8; 8])
+    push_modern_stream_chunk(mut w2, shift, "SilentBomb", zeros.view_of(), .None, .Some(256u32))
+    let raw2 = w2.into_vec()
+    assert capture_open_err(raw2.view_of(), 256u64) is .Some(typeo_core.ContainerError.LimitExceeded { .. })
+}
+
+/// Helper: builds a minimal ZIP/OPC archive with one Stored entry and one Deflated entry + Central Directory + EOCD.
+priv fn build_synthetic_zip() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+
+    // Entry 0: Stored
+    let name0 = "docProps/core.xml"
+    let data0 = b"<core>stored</core>"
+    let crc0 = typeo_core.crc32_ieee(data0)
+    let lfh0 = w.len().to_u32()
+    w.push_u32_le(0x0403_4B50u32)
+    w.push_u16_le(20u16)
+    w.push_u16_le(0u16)
+    w.push_u16_le(0u16) // method STORE
+    w.push_u16_le(0u16)
+    w.push_u16_le(0u16)
+    w.push_u32_le(crc0)
+    w.push_u32_le(data0.len().to_u32())
+    w.push_u32_le(data0.len().to_u32())
+    w.push_u16_le(name0.len().to_u16())
+    w.push_u16_le(0u16)
+    w.push_bytes(name0)
+    w.push_bytes(data0)
+
+    // Entry 1: Deflated
+    let name1 = "Contents/Config-0"
+    let data1 = b"DEFLATE_ENTRY_PAYLOAD_REPEATED_REPEATED_REPEATED"
+    let comp1 = std.compress.deflate.deflate(data1)
+    let crc1 = typeo_core.crc32_ieee(data1)
+    let lfh1 = w.len().to_u32()
+    w.push_u32_le(0x0403_4B50u32)
+    w.push_u16_le(20u16)
+    w.push_u16_le(0u16)
+    w.push_u16_le(8u16) // method DEFLATE
+    w.push_u16_le(0u16)
+    w.push_u16_le(0u16)
+    w.push_u32_le(crc1)
+    w.push_u32_le(comp1.len().to_u32())
+    w.push_u32_le(data1.len().to_u32())
+    w.push_u16_le(name1.len().to_u16())
+    w.push_u16_le(0u16)
+    w.push_bytes(name1)
+    w.push_bytes(comp1.view_of())
+
+    // Central Directory
+    let cd_start = w.len().to_u32()
+    // CD 0
+    w.push_u32_le(0x0201_4B50u32)
+    w.push_u16_le(20u16); w.push_u16_le(20u16); w.push_u16_le(0u16); w.push_u16_le(0u16)
+    w.push_u16_le(0u16); w.push_u16_le(0u16)
+    w.push_u32_le(crc0); w.push_u32_le(data0.len().to_u32()); w.push_u32_le(data0.len().to_u32())
+    w.push_u16_le(name0.len().to_u16()); w.push_u16_le(0u16); w.push_u16_le(0u16)
+    w.push_u16_le(0u16); w.push_u16_le(0u16); w.push_u32_le(0u32); w.push_u32_le(lfh0)
+    w.push_bytes(name0)
+    // CD 1
+    w.push_u32_le(0x0201_4B50u32)
+    w.push_u16_le(20u16); w.push_u16_le(20u16); w.push_u16_le(0u16); w.push_u16_le(8u16)
+    w.push_u16_le(0u16); w.push_u16_le(0u16)
+    w.push_u32_le(crc1); w.push_u32_le(comp1.len().to_u32()); w.push_u32_le(data1.len().to_u32())
+    w.push_u16_le(name1.len().to_u16()); w.push_u16_le(0u16); w.push_u16_le(0u16)
+    w.push_u16_le(0u16); w.push_u16_le(0u16); w.push_u32_le(0u32); w.push_u32_le(lfh1)
+    w.push_bytes(name1)
+    let cd_size = w.len().to_u32() - cd_start
+
+    // EOCD
+    w.push_u32_le(0x0605_4B50u32)
+    w.push_u16_le(0u16); w.push_u16_le(0u16)
+    w.push_u16_le(2u16); w.push_u16_le(2u16)
+    w.push_u32_le(cd_size); w.push_u32_le(cd_start)
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+test "ZIP/OPC container auto-detects and unpacks stored and deflated entries" {
+    let raw = build_synthetic_zip()
+    assert detect_kind(raw.view_of()) == .Some(typeo_core.ContainerKind.ModernSw)
+    let archive = open_container(raw.view_of())?
+    assert archive.stream_count() == 2u64
+    let .Some(e0) = archive.get_bytes("docProps/core.xml") else { assert false; return }
+    assert e0.eq(b"<core>stored</core>")
+    let .Some(e1) = archive.get_bytes("Contents/Config-0") else { assert false; return }
+    assert e1.eq(b"DEFLATE_ENTRY_PAYLOAD_REPEATED_REPEATED_REPEATED")
+
+    assert capture_open_err(raw.view_of(), 20u64) is .Some(typeo_core.ContainerError.LimitExceeded { .. })
+}
+
+test "Auto-detector rejects unknown magic and buffers with marker past byte 64" {
+    let junk: [u8; 32] = [0x42u8; 32]
+    assert detect_kind(junk) is .None
+    assert capture_open_err(junk, DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.BadMagic)
+
+    // Marker placed at offset 70 (past 64-byte detection window) must not match ModernSw
+    let late = std.bytes.Writer.new()
+    late.resize(70u64, 0x33u8)
+    late.push_bytes(MODERN_CHUNK_MARKER)
+    late.resize(120u64, 0u8)
+    let late_raw = late.into_vec()
+    assert detect_kind(late_raw.view_of()) is .None
+}
