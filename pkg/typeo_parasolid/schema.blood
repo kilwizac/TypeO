@@ -535,18 +535,16 @@ pub fn SchemaRegistry.sch_13006() -> SchemaRegistry {
     f_spun.push(fld("scale", FieldKind.DoubleF))
     reg_base(mut base, NT_SPUN_SURF, "SPUN_SURF", move f_spun)
 
-    // 70 LIST, 74 POINTER_LIS_BLOCK
+    // 70 LIST (exact 9-field SCH_13006 base layout), 74 POINTER_LIS_BLOCK
     reg_base(mut base, NT_LIST, "LIST", [
         fld("node_id", FieldKind.IntD),
-        fld("list_type", FieldKind.ByteU),
         fld("owner", FieldKind.PtrP),
         fld("next", FieldKind.PtrP),
         fld("previous", FieldKind.PtrP),
-        fld("list_length", FieldKind.IntD),
+        fld("list_type", FieldKind.ByteU),
         fld("block_length", FieldKind.IntD),
         fld("size_of_entry", FieldKind.IntD),
-        fld("finger_index", FieldKind.IntD),
-        fld("finger_block", FieldKind.PtrP),
+        fld("finger", FieldKind.PtrP),
         fld("list_block", FieldKind.PtrP),
     ])
     reg_base(mut base, NT_POINTER_LIS_BLOCK, "POINTER_LIS_BLOCK", [

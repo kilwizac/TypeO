@@ -896,6 +896,154 @@ priv fn convert_loop(
     .Some(ctx.model.add_loop(typeo_core.Loop { outer: is_outer, coedges }))
 }
 
+/// Expands 2D `(min_u, max_u, min_v, max_v)` bounds by projecting 3D point `p` onto a plane frame.
+priv fn project_point_2d(
+    p: typeo_core.Vec3,
+    origin: typeo_core.Vec3,
+    u_axis: typeo_core.Vec3,
+    v_axis: typeo_core.Vec3,
+    mut has_pt: bool,
+    mut min_u: f64,
+    mut max_u: f64,
+    mut min_v: f64,
+    mut max_v: f64,
+) {
+    if !p.is_finite() { return }
+    let d = p.sub(origin)
+    let u = d.dot(u_axis)
+    let v = d.dot(v_axis)
+    if !u.is_finite() || !v.is_finite() { return }
+    if !has_pt {
+        min_u = u; max_u = u; min_v = v; max_v = v
+        has_pt = true
+    } else {
+        if u < min_u { min_u = u }
+        if u > max_u { max_u = u }
+        if v < min_v { min_v = v }
+        if v > max_v { max_v = v }
+    }
+}
+
+/// Computes the projected 2D AABB area of `loop_id` in the local frame of a planar face.
+/// Samples both edge vertices and curve geometry (so full 360-degree circles/ellipses with a
+/// single seam vertex contribute their exact diameter box rather than zero area).
+priv fn planar_loop_aabb_area(
+    model: typeo_core.BRepModel,
+    loop_id: typeo_core.LoopId,
+    origin: typeo_core.Vec3,
+    u_axis: typeo_core.Vec3,
+    v_axis: typeo_core.Vec3,
+) -> f64 {
+    let li = loop_id.to_u64()
+    if li >= model.loops.len() { return 0.0f64 }
+    let has_pt: bool = false
+    let min_u: f64 = 0.0f64
+    let max_u: f64 = 0.0f64
+    let min_v: f64 = 0.0f64
+    let max_v: f64 = 0.0f64
+
+    for ce in model.loops[li].coedges {
+        let ei = ce.edge.to_u64()
+        if ei >= model.edges.len() { continue }
+        let edge = model.edges[ei]
+        let sv = edge.start_vertex.to_u64()
+        let ev = edge.end_vertex.to_u64()
+        if sv < model.vertices.len() {
+            project_point_2d(model.vertices[sv].point, origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+        }
+        if ev < model.vertices.len() {
+            project_point_2d(model.vertices[ev].point, origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+        }
+        if edge.curve is .Some(cid) {
+            let ci = cid.to_u64()
+            if ci < model.curves_3d.len() {
+                match model.curves_3d[ci] {
+                    .Circle { frame, radius } => {
+                        let cx = frame.ref_direction.normalize() ?? u_axis
+                        let cy = frame.y_axis() ?? v_axis
+                        let r = radius.abs()
+                        project_point_2d(frame.origin.add(cx.scale(r)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        project_point_2d(frame.origin.sub(cx.scale(r)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        project_point_2d(frame.origin.add(cy.scale(r)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        project_point_2d(frame.origin.sub(cy.scale(r)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                    },
+                    .Ellipse { frame, semi_major, semi_minor } => {
+                        let cx = frame.ref_direction.normalize() ?? u_axis
+                        let cy = frame.y_axis() ?? v_axis
+                        let ra = semi_major.abs()
+                        let rb = semi_minor.abs()
+                        project_point_2d(frame.origin.add(cx.scale(ra)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        project_point_2d(frame.origin.sub(cx.scale(ra)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        project_point_2d(frame.origin.add(cy.scale(rb)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        project_point_2d(frame.origin.sub(cy.scale(rb)), origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                    },
+                    .BSplineCurve { control_points, .. } => {
+                        for pt in control_points {
+                            project_point_2d(pt, origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        }
+                    },
+                    .Polyline { points } => {
+                        for pt in points {
+                            project_point_2d(pt, origin, u_axis, v_axis, mut has_pt, mut min_u, mut max_u, mut min_v, mut max_v)
+                        }
+                    },
+                    .Line { .. } | .ProceduralApprox { .. } => (),
+                }
+            }
+        }
+    }
+    if !has_pt { return 0.0f64 }
+    let du = max_u - min_u
+    let dv = max_v - min_v
+    if du <= 0.0f64 || dv <= 0.0f64 { 0.0f64 } else { du * dv }
+}
+
+/// For planar faces with more than one loop (where Parasolid / SOLIDWORKS may emit inner hole
+/// loops ahead of the outer boundary loop), marks the loop with the largest 2D projected AABB area
+/// in the plane frame as `outer = true` and all remaining loops as `outer = false`.
+priv fn assign_planar_outer_loop(
+    surf_id: typeo_core.SurfaceId,
+    loops: [typeo_core.LoopId],
+    mut model: typeo_core.BRepModel,
+) {
+    if loops.len() <= 1u64 { return }
+    let si = surf_id.to_u64()
+    if si >= model.surfaces.len() { return }
+    let frame_opt: Option<typeo_core.Axis2Placement3D> = match model.surfaces[si] {
+        .Plane { frame } => .Some(frame.clone()),
+        _ => .None,
+    }
+    let .Some(frame) = frame_opt else { return }
+
+    let n = frame.axis.normalize() ?? typeo_core.VEC3_Z
+    let u_proj = frame.ref_direction.sub(n.scale(frame.ref_direction.dot(n)))
+    let u_axis = match u_proj.normalize() {
+        .Some(u) => u,
+        .None => {
+            let fallback = if n.x.abs() < 0.9f64 { typeo_core.VEC3_X } else { typeo_core.VEC3_Y }
+            fallback.cross(n).normalize() ?? typeo_core.VEC3_X
+        },
+    }
+    let v_axis = n.cross(u_axis).normalize() ?? typeo_core.VEC3_Y
+
+    let best_idx: u64 = 0u64
+    let best_area: f64 = -1.0f64
+    for i in 0..loops.len() {
+        let area = planar_loop_aabb_area(model, loops[i], frame.origin, u_axis, v_axis)
+        if area > best_area {
+            best_area = area
+            best_idx = i
+        }
+    }
+    if best_area <= 0.0f64 { return }
+    for i in 0..loops.len() {
+        let li = loops[i].to_u64()
+        if li < model.loops.len() {
+            model.loops[li].outer = i == best_idx
+        }
+    }
+}
+
 /// Converts a `14 FACE` node into `BRepModel.faces`.
 priv fn convert_face(
     doc: XtDocument,
@@ -939,6 +1087,10 @@ priv fn convert_face(
         }
         let .Some(lnode) = doc.node_view(cur_loop) else { break }
         cur_loop = lnode.ptr("next")
+    }
+
+    if loops.len() > 1u64 {
+        assign_planar_outer_loop(surf_id, loops.view_of(), mut ctx.model)
     }
 
     let color = doc.extract_entity_color(face_idx)

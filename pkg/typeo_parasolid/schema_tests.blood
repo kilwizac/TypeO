@@ -159,3 +159,72 @@ test "embedded schema delta engine applies C/D/I/A/Z edit script and decodes pat
     let .Some(samples) = m3.doubles("samples") else { assert false; return }
     assert samples.len() == 2u64 && samples[0] == 11.5f64 && samples[1] == 22.5f64
 }
+
+test "NT_LIST (70) 9-field SCH_13006 base matches SW 2024 CIICCCDCCDIICZ edit script without byte drift" {
+    let reg = SchemaRegistry.sch_13006()
+    let .Some(base_list) = reg.base_of(NT_LIST) else { assert false; return }
+    assert base_list.fields.len() == 9u64
+    assert base_list.fields[0].name == "node_id"
+    assert base_list.fields[4].name == "list_type" && base_list.fields[4].kind == FieldKind.ByteU
+    assert base_list.fields[7].name == "finger" && base_list.fields[7].kind == FieldKind.PtrP
+    assert base_list.fields[8].name == "list_block" && base_list.fields[8].kind == FieldKind.PtrP
+
+    // Replay SW 2024 SCH_3501256_35102_13006 edit script on NT_LIST (70): C I I C C C D C C D I I C Z
+    let w = std.bytes.Writer.new()
+    push_xt_binary_header(
+        mut w,
+        "Parasolid (partition) version 35.1.256",
+        "SCH_3501256_35102_13006",
+        .Some(250u16),
+        0i32,
+    )
+    w.push_u16_be(NT_LIST)
+    w.push_u8(11u8) // 11 resulting active fields (9 base - 2 deleted + 4 inserted)
+    // C (node_id), I (f1: int_d), I (f2: byte_u), C (owner), C (next), C (previous), D (list_type),
+    // C (block_length), C (size_of_entry), D (finger), I (f3: int_d), I (f4: ptr_p), C (list_block), Z
+    w.push_u8('C')
+    w.push_u8('I'); push_inline_field(mut w, "f1", 0u16, 0u32, "int_d", false)
+    w.push_u8('I'); push_inline_field(mut w, "f2", 0u16, 0u32, "byte_u", false)
+    w.push_u8('C'); w.push_u8('C'); w.push_u8('C'); w.push_u8('D')
+    w.push_u8('C'); w.push_u8('C'); w.push_u8('D')
+    w.push_u8('I'); push_inline_field(mut w, "f3", 0u16, 0u32, "int_d", false)
+    w.push_u8('I'); push_inline_field(mut w, "f4", 0u16, 0u32, "ptr_p", false)
+    w.push_u8('C'); w.push_u8('Z')
+
+    // Emit one NT_LIST instance (#1): 11 active fields -> exact alignment before following NT_POINT (#2)
+    push_xt_index_be(mut w, 1u32)
+    w.push_u32_be(700u32) // node_id
+    w.push_u32_be(11u32)  // f1 (IntD)
+    w.push_u8(0x05u8)     // f2 (ByteU)
+    push_xt_index_be(mut w, 0u32) // owner
+    push_xt_index_be(mut w, 0u32) // next
+    push_xt_index_be(mut w, 0u32) // previous
+    w.push_u32_be(20u32)  // block_length
+    w.push_u32_be(4u32)   // size_of_entry
+    w.push_u32_be(0u32)   // f3 (IntD)
+    push_xt_index_be(mut w, 0u32) // f4 (PtrP)
+    push_xt_index_be(mut w, 0u32) // list_block
+
+    // Immediately follow with NT_POINT (#2) to verify zero byte drift!
+    w.push_u16_be(NT_POINT)
+    w.push_u8(0xFFu8)
+    push_xt_index_be(mut w, 2u32)
+    w.push_u32_be(2u32)
+    for _ in 0..4u64 { push_xt_index_be(mut w, 0u32) }
+    w.push_u64_be(1.25f64.to_bits())
+    w.push_u64_be(2.5f64.to_bits())
+    w.push_u64_be(3.75f64.to_bits())
+
+    w.push_u16_be(NT_TERMINATOR)
+    w.push_u16_be(1u16)
+
+    let raw = w.into_vec()
+    let doc = parse_xt(raw.view_of())?
+    assert doc.node_count() == 2u64
+    let .Some(list_node) = doc.node_view(1u32) else { assert false; return }
+    assert list_node.int("node_id") == .Some(700i32)
+    assert list_node.int("block_length") == .Some(20i32)
+    assert list_node.byte_val("f2") == 0x05u8
+    let .Some(pt_node) = doc.node_view(2u32) else { assert false; return }
+    assert pt_node.vec3("pvec") == .Some(typeo_core.Vec3.new(1.25f64, 2.5f64, 3.75f64))
+}

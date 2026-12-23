@@ -295,7 +295,8 @@ priv fn resolve_attrib_name(doc: XtDocument, attr_node: view XtNode) -> str {
 }
 
 /// Walks `attributes_features` on `entity_idx` (`BODY` or `FACE`) with cycle guards and extracts
-/// `SDL/TYSA_COLOUR` (RGB) and optional `SDL/TYSA_TRANSPARENCY` into [[typeo_core.ColorRgba]].
+/// `SDL/TYSA_COLOUR` / `SDL/TYSA_COLOUR_2` (RGB) and optional `SDL/TYSA_TRANSPARENCY` /
+/// `SDL/TYSA_TRANSLUCENCY` / `SDL/TYSA_TRANSLUCENCY_2` into [[typeo_core.ColorRgba]].
 pub fn XtDocument.extract_entity_color(doc: XtDocument, entity_idx: u32) -> Option<typeo_core.ColorRgba> {
     let .Some(ent) = doc.node_view(entity_idx) else { return .None }
     let cur: u32 = ent.ptr("attributes_features")
@@ -318,22 +319,28 @@ pub fn XtDocument.extract_entity_color(doc: XtDocument, entity_idx: u32) -> Opti
         if node.node_type == NT_ATTRIBUTE {
             let name = resolve_attrib_name(doc, node)
             if node.ptrs("fields") is .Some(field_ptrs) {
-                if name == "SDL/TYSA_COLOUR" && !field_ptrs.is_empty() {
-                    if doc.node_view(field_ptrs[0]) is .Some(rv) {
-                        if rv.doubles("values") is .Some(vals) {
-                            if vals.len() >= 3u64 {
-                                r = clamp01_f32(vals[0])
-                                g = clamp01_f32(vals[1])
-                                b = clamp01_f32(vals[2])
-                                has_rgb = true
+                if (name == "SDL/TYSA_COLOUR" || name == "SDL/TYSA_COLOUR_2") && !field_ptrs.is_empty() {
+                    for fptr in field_ptrs {
+                        if doc.node_view(fptr) is .Some(rv) {
+                            if rv.doubles("values") is .Some(vals) {
+                                if vals.len() >= 3u64 {
+                                    r = clamp01_f32(vals[0])
+                                    g = clamp01_f32(vals[1])
+                                    b = clamp01_f32(vals[2])
+                                    has_rgb = true
+                                    break
+                                }
                             }
                         }
                     }
-                } else if name == "SDL/TYSA_TRANSPARENCY" && !field_ptrs.is_empty() {
-                    if doc.node_view(field_ptrs[0]) is .Some(rv) {
-                        if rv.doubles("values") is .Some(vals) {
-                            if vals.len() >= 1u64 {
-                                a = clamp01_f32(1.0f64 - vals[0])
+                } else if (name == "SDL/TYSA_TRANSPARENCY" || name == "SDL/TYSA_TRANSLUCENCY" || name == "SDL/TYSA_TRANSLUCENCY_2") && !field_ptrs.is_empty() {
+                    for fptr in field_ptrs {
+                        if doc.node_view(fptr) is .Some(rv) {
+                            if rv.doubles("values") is .Some(vals) {
+                                if vals.len() >= 1u64 {
+                                    a = clamp01_f32(1.0f64 - vals[0])
+                                    break
+                                }
                             }
                         }
                     }

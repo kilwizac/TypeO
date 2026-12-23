@@ -128,3 +128,55 @@ test "uoTempFaceTessData_c rejects corrupted Desc4 endpoint cross-invariant" {
     let meshes = decode_face_tess_tables(corrupted.view_of(), "FaceTessellations", mut diag)
     assert meshes.is_empty()
 }
+
+/// Synthesizes a headerless SW 2024 `FaceTessellations/000-000-001` stream (no `uoTempFaceTessData_c`
+/// ASCII class marker) containing two back-to-back 6-descriptor blocks separated by padding bytes.
+priv fn build_headerless_face_tess_stream() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // 13-byte unaligned leading binary header before first 6-descriptor block
+    w.push_bytes([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8])
+    for _block in 0..2u64 {
+        // Desc 0: 1 strip of length 3 (V=3, E=4)
+        w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(1u32)
+        w.push_u32_le(3u32)
+        // Desc 1: 3 vertices
+        w.push_u32_le(12u32); w.push_u32_le(100u32); w.push_u32_le(2u32); w.push_u32_le(3u32)
+        push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32)
+        push_f32_le(mut w, 0.01f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32)
+        push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.01f32); push_f32_le(mut w, 0.0f32)
+        // Desc 2: 3 normals
+        w.push_u32_le(12u32); w.push_u32_le(100u32); w.push_u32_le(2u32); w.push_u32_le(3u32)
+        for _ in 0..3u64 { push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 1.0f32) }
+        // Desc 3: 4 endpoint_params
+        w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(4u32)
+        for _ in 0..4u64 { push_f32_le(mut w, 0.0f32) }
+        // Desc 4: strip_endpoint_counts = [4]
+        w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(1u32)
+        w.push_u32_le(4u32)
+        // Desc 5: 4 endpoint_flags
+        w.push_u32_le(1u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(4u32)
+        for _ in 0..4u64 { w.push_u8(1u8) }
+        // 7-byte gap between blocks
+        w.push_bytes([0u8; 7])
+    }
+    w.into_vec()
+}
+
+test "build_scene decodes headerless SW 2024 FaceTessellations/* streams, skips Directory, and attaches to assembly root" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("FaceTessellations/Directory", b"\x01\x00\x00\x00dir_index", false)
+    a.add_stream("FaceTessellations/000-000-001", build_headerless_face_tess_stream(), false)
+
+    let comp: Vec<u8> = [0x56u8]
+    comp.append_copy(b"<swSolidWorks><swHeader><swFile id=\"f0\" swPath=\"C:\\Asm\\Stage.SLDASM\" /><swFile id=\"f1\" swPath=\"C:\\Asm\\Chip.SLDPRT\" /></swHeader><swModelList><swModel id=\"m0\" swFileRef=\"f0\" swConfigurationId=\"0\" swConfigurationName=\"Default\" swMostRecentConfiguration=\"YES\"><swReference swName=\"Chip-1\" swModelRef=\"m1\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0\" /></swModel><swModel id=\"m1\" swFileRef=\"f1\" swConfigurationId=\"0\" swConfigurationName=\"Default\" /></swModelList></swSolidWorks>")
+    a.add_stream("swXmlContents/COMPINSTANCETREE", move comp, false)
+
+    let empty_ole: [typeo_core.PropertySet; 0] = []
+    let doc = parse_document(a, empty_ole, "Stage.SLDASM")
+    assert doc.scene.meshes.len() == 2u64
+    assert doc.scene.total_vertices() == 6u64
+    assert doc.scene.total_triangles() == 2u64
+    assert doc.scene.root_nodes.len() == 1u64
+    let root = doc.scene.nodes[doc.scene.root_nodes[0].to_u64()].clone()
+    assert root.mesh_indices.len() == 2u64
+}

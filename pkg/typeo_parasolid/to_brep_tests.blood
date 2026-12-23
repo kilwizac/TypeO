@@ -1107,3 +1107,71 @@ test "shared TRIMMED_CURVE preserves combined sense across multiple edges and ne
     assert !val_diag.has_errors()
     assert val_diag.is_empty()
 }
+
+test "planar face picks largest 2D AABB loop as outer when hole loops appear first, and decodes SDL/TYSA_COLOUR_2" {
+    let b = xt_builder_new()
+    // Body (1) -> Region (2) -> Shell (3) -> Face (4) on Plane Z=0 (10)
+    // Face (4) lists Loop (5, small circular hole r=0.002 m at center (0.005,0.005)) FIRST,
+    // followed by Loop (6, 0.01 x 0.01 m rectangular outer boundary) SECOND!
+    // Also attach SDL/TYSA_COLOUR_2 [0.792, 0.820, 0.933] + SDL/TYSA_TRANSLUCENCY_2 [0.25] to Face (4).
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 0u32, 2u32)
+    emit_region(mut b, 2u32, 1u32, 0u32, 3u32, 'S')
+    emit_shell(mut b, 3u32, 1u32, 0u32, 4u32, 2u32)
+    emit_plane(mut b, 10u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_face(mut b, 4u32, 80u32, 0u32, 5u32, 3u32, 10u32, '+')
+
+    // SDL/TYSA_COLOUR_2 (80 -> def 82 -> id 84, vals 86) -> next SDL/TYSA_TRANSLUCENCY_2 (81 -> def 83 -> id 85, vals 87)
+    emit_att_def_id(mut b, 84u32, "SDL/TYSA_COLOUR_2")
+    emit_attrib_def(mut b, 82u32, 84u32, 8002i32)
+    emit_real_values(mut b, 86u32, [0.792f64, 0.820f64, 0.933f64])
+    emit_attribute(mut b, 80u32, 82u32, 4u32, 81u32, 86u32)
+
+    emit_att_def_id(mut b, 85u32, "SDL/TYSA_TRANSLUCENCY_2")
+    emit_attrib_def(mut b, 83u32, 85u32, 8003i32)
+    emit_real_values(mut b, 87u32, [0.25f64])
+    emit_attribute(mut b, 81u32, 83u32, 4u32, 0u32, 87u32)
+
+    // Loop 5 (FIRST in face chain): circular hole at (0.005, 0.005, 0), radius 0.002 m (1 seam vertex)
+    emit_loop(mut b, 5u32, 30u32, 4u32, 6u32)
+    emit_point(mut b, 20u32, 0.007f64, 0.005f64, 0.0f64)
+    emit_vertex(mut b, 21u32, 20u32, 1.0e-7f64)
+    emit_circle(mut b, 22u32, '+', 0.005f64, 0.005f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.002f64)
+    emit_edge(mut b, 23u32, 30u32, 22u32, 1.0e-7f64)
+    emit_fin(mut b, 30u32, 5u32, 30u32, 30u32, 21u32, 0u32, 23u32, 0u32, '-')
+
+    // Loop 6 (SECOND in face chain): 0.01 x 0.01 m outer rectangle
+    emit_loop(mut b, 6u32, 50u32, 4u32, 0u32)
+    emit_point(mut b, 40u32, 0.0f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 41u32, 0.01f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 42u32, 0.01f64, 0.01f64, 0.0f64)
+    emit_point(mut b, 43u32, 0.0f64, 0.01f64, 0.0f64)
+    for i in 0..4u32 { emit_vertex(mut b, 44u32 + i, 40u32 + i, 1.0e-7f64) }
+    emit_line(mut b, 60u32, '+', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_line(mut b, 61u32, '+', 0.01f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_line(mut b, 62u32, '+', 0.01f64, 0.01f64, 0.0f64, -1.0f64, 0.0f64, 0.0f64)
+    emit_line(mut b, 63u32, '+', 0.0f64, 0.01f64, 0.0f64, 0.0f64, -1.0f64, 0.0f64)
+    for i in 0..4u32 {
+        emit_edge(mut b, 70u32 + i, 50u32 + i, 60u32 + i, 1.0e-7f64)
+        let fwd = 50u32 + ((i + 1u32) % 4u32)
+        let bwd = 50u32 + ((i + 3u32) % 4u32)
+        let vtx = 44u32 + ((i + 1u32) % 4u32)
+        emit_fin(mut b, 50u32 + i, 6u32, fwd, bwd, vtx, 0u32, 70u32 + i, 0u32, '+')
+    }
+
+    let raw = xt_finish(move b)
+    let model = decode_xt_to_brep(raw.view_of())?
+    assert model.faces.len() == 1u64
+    assert model.faces[0].loops.len() == 2u64
+    // Loop 0 (small circle hole) MUST be outer == false; Loop 1 (rectangle) MUST be outer == true!
+    let l0 = model.faces[0].loops[0].to_u64()
+    let l1 = model.faces[0].loops[1].to_u64()
+    assert !model.loops[l0].outer
+    assert model.loops[l1].outer
+
+    // Verify SDL/TYSA_COLOUR_2 + SDL/TYSA_TRANSLUCENCY_2 propagation
+    let .Some(c) = model.faces[0].color else { assert false; return }
+    assert (c.r.to_f64() - 0.792f64).abs() < 1.0e-4f64
+    assert (c.g.to_f64() - 0.820f64).abs() < 1.0e-4f64
+    assert (c.b.to_f64() - 0.933f64).abs() < 1.0e-4f64
+    assert (c.a.to_f64() - 0.750f64).abs() < 1.0e-4f64
+}

@@ -465,7 +465,8 @@ pub fn parse_custom_properties_xml(
     for prop_id in doc.find_all_local_ci("property") {
         let .Some(pnode) = doc.node_view(prop_id) else { continue }
         let .Some(name_view) = pnode.attr_local_ci("name") else { continue }
-        let prop_name = name_view.to_owned()
+        let prop_name = name_view.to_owned().trim()
+        if prop_name.is_empty() { continue }
         let val: Option<typeo_core.PropertyValue> = if !pnode.children.is_empty() {
             let cid = pnode.children[0]
             if doc.node_view(cid) is .Some(vnode) {

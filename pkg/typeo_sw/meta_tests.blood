@@ -157,3 +157,12 @@ test "detect_version handles binary Header2 with high bytes straddling offset 48
     assert v.major_year == 2024u32
     assert v.raw_string == "SolidWorks 2024"
 }
+
+test "parse_custom_properties_xml skips blank-name OLE system PIDs from SW 2024 docProps XML" {
+    let xml = "<Properties><property pid=\"1\" name=\"\"><vt:i4>65001</vt:i4></property><property pid=\"22\" name=\"   \"><vt:bool>false</vt:bool></property><property pid=\"2\" name=\"PartNo\"><vt:lpwstr>CHIP-01</vt:lpwstr></property></Properties>"
+    let diag = typeo_core.DiagnosticLog.new()
+    let props = parse_custom_properties_xml("docProps/custom.xml", std.bytes.of_str(xml).view_of(), .None, mut diag)
+    assert props.len() == 1u64
+    assert props[0].name == "PartNo"
+    assert props[0].value.display_text() == "CHIP-01"
+}

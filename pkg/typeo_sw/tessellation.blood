@@ -235,26 +235,28 @@ pub fn decode_face_tess_tables(
         return meshes
     }
 
-    // Also allow direct 6-descriptor table scan without class marker prefix (e.g. sliced stream)
+    // Direct 6-descriptor table scan without class marker prefix (e.g. SW 2024 assembly
+    // headerless `FaceTessellations/*` streams).
     let desc0_sig: [u8; 12] = [
         0x04u8, 0x00u8, 0x00u8, 0x00u8,
         0x08u8, 0x00u8, 0x00u8, 0x00u8,
         0x02u8, 0x00u8, 0x00u8, 0x00u8,
     ]
+    let base_label = path_stem(stream_name)
+    let prefix = if base_label.is_empty() { "tess" } else { base_label }
     let p: u64 = 0u64
     let idx: u64 = 0u64
     while p + 96u64 <= n {
         let cand = data.find(p, n, desc0_sig)
         if cand >= n || cand + 96u64 > n { break }
-        if try_decode_six_desc_table(data, cand, "tess_${idx}") is .Some((mesh, next_off)) {
+        if try_decode_six_desc_table(data, cand, "${prefix}_${idx}") is .Some((mesh, next_off)) {
             meshes.push(move mesh)
             idx += 1u64
             p = next_off
             continue
         }
-        p = cand + 4u64
+        p = cand + 1u64
     }
-    let _ = stream_name
     let _ = diag
     meshes
 }
@@ -568,11 +570,14 @@ pub fn build_scene(
         }
     }
 
-    // Also sweep any config-prefixed FaceTessellations / DisplayLists streams
+    // Also sweep config-prefixed DisplayLists / Tessellation streams and headerless SW 2024
+    // `FaceTessellations/*` streams (excluding `FaceTessellations/Directory`).
     for entry in archive.entries_view() {
         let low = typeo_core.ascii_lower(entry.path)
         if visited_streams.contains_str(low) { continue }
-        if low.ends_with("facetessellations") || low.contains("displaylists") || low.ends_with("tessellation") {
+        let is_face_tess_child = (low.starts_with("facetessellations/") || low.contains("/facetessellations/"))
+            && !low.ends_with("/directory")
+        if is_face_tess_child || low.ends_with("facetessellations") || low.contains("displaylists") || low.ends_with("tessellation") {
             if archive.get_bytes(entry.path) is .Some(raw) {
                 visited_streams.insert(low, 1u8)
                 let meshes = decode_display_list_stream(entry.path, raw, mut diag)
@@ -606,9 +611,27 @@ pub fn build_scene(
             mut visited,
             mut scene,
         )
+        // Attach any anonymous/headerless meshes (such as SW 2024 `FaceTessellations/000-000-001`
+        // blocks that do not carry a per-part filename prefix) onto the assembly root node so
+        // mesh exporters (GLB/STL/OBJ) emit them cleanly alongside the component hierarchy.
+        let attached: Vec<bool> = Vec.filled(scene.meshes.len(), false)
+        for node in scene.nodes {
+            for mi in node.mesh_indices {
+                if mi.to_u64() < attached.len() {
+                    attached[mi.to_u64()] = true
+                }
+            }
+        }
+        let unattached_meshes: Vec<u32> = []
+        for i in 0..attached.len() {
+            if !attached[i] {
+                unattached_meshes.push(i.to_u32())
+            }
+        }
         let top = typeo_core.SceneNode {
             name: root_name.clone(),
             config_name: if tree.active_config_name.is_empty() { .None } else { .Some(tree.active_config_name.clone()) },
+            mesh_indices: move unattached_meshes,
             children: move child_roots,
         }
         let top_id = scene.add_node(move top)
