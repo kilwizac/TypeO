@@ -1,0 +1,81 @@
+# TypeO Compatibility & Support Matrix
+
+This document provides an honest, up-to-date account of what TypeO currently supports, what operates in best-effort / diagnostic mode, and what is intentionally out of scope for a pure-Blood, kernel-free CAD exchange tool.
+
+**Legend**:
+- **Supported** — Implemented, unit-tested, and verified end-to-end.
+- **Partial** — Core structure works; specific edge cases emit structured `DiagnosticLog` warnings.
+- **Planned** — Designed in [`docs/FORMAT_SPEC.md`](docs/FORMAT_SPEC.md), not yet fully implemented.
+- **Out of Scope** — Requires a proprietary feature-history solver or commercial kernel.
+
+---
+
+## 1. SOLIDWORKS File Container Eras
+
+| Era / Format | SOLIDWORKS Versions | Internal Build | Status | Notes |
+|---|---|---|---|---|
+| **Classic MS-CFB v3 (512B sectors)** | SW 2000 – SW 2014 | `1500` – `7000` | **Supported** | Full DIFAT/FAT/MiniFAT/MiniStream, 32-bit size masking, RB-tree traversal + cycle guards, `[MS-OLEPS]` property sets. |
+| **Classic MS-CFB v4 (4096B sectors)** | SW 2008 – SW 2014+ | `3800+` | **Supported** | Full 4096B sector & 64-bit stream size support. |
+| **Hybrid OLE2 + Modern Chunks** | Transition / mixed files | `8000+` | **Supported** | Automatically detects embedded `14 00 06 00 08 00` chunk streams inside OLE2 wrappers and promotes to `HybridOle2Modern`. |
+| **Modern Chunk Container** | **SW 2015 – SW 2026+** | `8000` – `19000+` | **Supported** | Auto-detects 6-byte chunk marker within first 64B, decodes per-file ROL stream names (`buf[7] & 7`), inflates raw DEFLATE, verifies IEEE CRC-32 + exact length, and flags duplicate streams. |
+| **ZIP / OPC Container** | 3DExperience / OPC variants | — | **Partial** | Stored & raw-DEFLATE ZIP entry extraction implemented in `typeo_container`; full 3DExperience schema mapping is evolving. |
+
+---
+
+## 2. Document Types & Extracted Data
+
+| Capability | `.SLDPRT` (Part) | `.SLDASM` (Assembly) | `.SLDDRW` (Drawing) | Notes |
+|---|---|---|---|---|
+| Container & stream listing / dump | **Supported** | **Supported** | **Supported** | Path-sanitized dump prevents `..` traversal. |
+| Version & build code detection | **Supported** | **Supported** | **Supported** | Reads `_MO_VERSION_<N>`, `Header2`, `ISolidWorksInformation`, and `[MS-OLEPS]`. |
+| Summary & custom properties | **Supported** | **Supported** | **Supported** | Merges modern `docProps/{core,custom,Config-N-Properties,Cutlist-Properties}.xml` + classic `[MS-OLEPS]`. |
+| Preview thumbnail (`PreviewPNG` / `Preview`) | **Supported** | **Supported** | **Supported** | Scans for PNG magic (`89 50 4E 47 0D 0A 1A 0A`) to skip leading wrapper bytes; supports `Images/Sheet_<idx>` on drawings. |
+| Configurations & `MATERIALTREE` | **Supported** | **Supported** | **Partial** | Discovers `Config-<N>`, `KeyWords` `SourceIndex`, material density/colors. Inactive configs only contain geometry if saved cached by SOLIDWORKS. |
+| Assembly tree, transforms & BOM | N/A | **Supported** | **Partial** | Parses `swXmlContents/COMPINSTANCETREE` (incl. abbreviated suppressed entries & 16-double `swTransform`), `ExternalReferences`, and Windows→POSIX path resolution. |
+| Cached display meshes | **Supported** | **Supported** | **Partial** | Parses both class-marked `uoTempFaceTessData_c` (`Contents/DisplayLists*`) and headerless SW 2023–2024+ `FaceTessellations/*` streams, plus classic `DisplayLists__ZLB` zlib fallback. |
+| Embedded Parasolid XT extraction | **Supported** | **Partial** | N/A | Extracts GUID-wrapped multi-chunk zlib blobs from `Config-N-Partition` with automatic `FeatureBodies/LocalBodies` fallback (imported parts). Assemblies reference external part files for child B-Rep solids. |
+| 2D drawing sheet vectors → DXF / SVG | N/A | N/A | **Planned** | Sheet names, views, model refs, and sheet preview thumbnails are extracted today; 2D Detailing Mode vector export is planned for Phase 4. |
+| Parametric feature history rebuild | **Out of Scope** | **Out of Scope** | **Out of Scope** | TypeO extracts saved cached B-Rep/mesh states; it does not evaluate sketches, constraints, or mates. |
+
+---
+
+## 3. Parasolid XT & B-Rep Entity Coverage (`typeo_parasolid`)
+
+TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a clean-room `SCH_13006` baseline plus embedded schema delta edit scripts (`0xFF`, `C`/`D`/`I`/`A`/`Z`) and full inline definitions for post-V13 node types.
+
+| Category | Entities | Status | Notes |
+|---|---|---|---|
+| **Topology** | `BODY` (12), `REGION` (19), `SHELL` (13), `FACE` (14), `LOOP` (15), `EDGE` (16), `HALFEDGE`/`FIN` (17), `VERTEX` (18) | **Supported** | Solid bodies (incl. voids via `BREP_WITH_VOIDS`), sheet bodies, multi-loop planar faces (outer loop selected by max 2D projected AABB area), face/surface & fin/edge orientation sense rules, meters → mm scaling. |
+| **Analytic Surfaces** | `PLANE` (50), `CYLINDER` (51), `CONE` (52), `SPHERE` (53), `TORUS` (54) | **Supported** | Exact ISO 10303-42 parameterization; orthonormal `AXIS2_PLACEMENT_3D`. |
+| **Analytic Curves & Points** | `POINT` (29), `LINE` (30), `CIRCLE` (31), `ELLIPSE` (32), `TRIMMED_CURVE` (133), `TRANSFORM` (100) | **Supported** | Shared `TRIMMED_CURVE` sense preserved accurately. |
+| **NURBS (Rational & Non-Rational)** | `B_SURFACE` (124/126), `B_CURVE` (134/136), `BSPLINE_VERTICES` (45), `KNOT_MULT` (127), `KNOT_SET` (128) | **Supported** | Divides homogeneous 4D rational control points `[xw, yw, zw, w]` by `w` before STEP emission. |
+| **Tolerant Edges & P-Curves** | `SP_CURVE` (137) | **Partial** | Lifts 2D UV `SP_CURVE` onto host surface when `edge.curve == 0`, preserves `CoEdge.pcurve`, and propagates edge tolerances into STEP uncertainty. Complex host surfaces may approximate. |
+| **Derived Surfaces** | `OFFSET_SURF` (60), `SWEPT_SURF` (67), `SPUN_SURF` (68) | **Partial** | Decoded with `OFFSET_SURF` distance sign flip on `'-'` basis sense and emitted/flagged cleanly; full seam-splitting of closed revolved/swept faces is still maturing. |
+| **Procedural Blends & Intersections** | `BLENDED_EDGE` (56), `INTERSECTION` (38) + `CHART` (40) + `LIMIT` (41), `PE_SURF` (120), `PE_CURVE` (130) | **Partial (Diagnostic)** | Decoded safely without crashing; mapped to `ProceduralApprox` (or interpolated via `CHART` points) with explicit `PARASOLID_PROCEDURAL_ENTITY` warnings. Exact rolling-ball blend surface fitting is an active roadmap item. |
+| **Attributes / Colors** | `SDL/TYSA_COLOUR` (`_2`), `SDL/TYSA_TRANSPARENCY` / `SDL/TYSA_TRANSLUCENCY_2` | **Supported** | Propagated (both v1 and SW 2024 `_2` attribute names) to face/body colors in `BRepModel` and STEP `STYLED_ITEM`. |
+| **Standalone ASCII `.x_t` / Native-Machine Binary** | `**...` ASCII XT, non-zero `PS` flavour | **Partial** | Header detected cleanly; non-neutral native-machine binary is rejected with an explicit diagnostic. |
+| **Delta Rollback Streams** | `(deltas)` transmits | **Partial** | Detected and classified separately from `partition`/`part` transmits; delta playback is not applied. |
+
+---
+
+## 4. Export Targets (`typeo_export`)
+
+| Target Format | CLI `--to` | Input IR | Status | Details & Caveats |
+|---|---|---|---|---|
+| **ISO 10303-21 STEP AP242** | `step`, `ap242` | `BRepModel` | **Supported** | Deterministic `#1..#N`, mm units, exact analytics & rational/non-rational NURBS (alphabetical complex entities), `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` / `SHELL_BASED_SURFACE_MODEL`, RGB `STYLED_ITEM` colors, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` assembly placement. Periodic seamless surfaces without explicit seam edges may require healing in strict downstream kernels. |
+| **ISO 10303-21 STEP AP214** | `ap214` | `BRepModel` | **Supported** | `AUTOMOTIVE_DESIGN` schema with the same B-Rep, color, and assembly entity support. |
+| **glTF 2.0 Binary (`.glb`)** | `glb` | `SceneIR` | **Supported** | Spec-compliant 12B header, 4-byte-aligned JSON (`0x20` padded) + BIN (`0x00` padded), required `POSITION` min/max, unit `NORMAL`s, `pbrMetallicRoughness` materials, mesh instancing, column-major matrix transpose, optional `--no-yup`. |
+| **Binary STL (`.stl`)** | `stl` | `SceneIR` | **Supported** | 80B header never starting with `"solid "`, flattened world transforms, negative-determinant reflection winding correction, computed unit facet normals, mm default scale. |
+| **Wavefront OBJ + MTL** | `obj` | `SceneIR` | **Supported** | Automatically writes companion `.mtl`, globally cumulative 1-based vertex/normal indices across objects, sanitized tokens, reflection winding correction. |
+| **Raw Parasolid Binary (`.x_b`)** | `x_b` | Extracted blob | **Supported** | Direct passthrough of inflated Parasolid transmit stream (`Config-N-Partition` or `LocalBodies`). |
+| **BOM JSON & RFC 4180 CSV** | `bom` subcommand | `BomReport` | **Supported** | Pretty JSON and strict RFC 4180 CRLF CSV with proper quote escaping. |
+| **IGES / DXF / SVG** | — | — | **Planned** | Deferred to post-v0.1 milestones. |
+
+---
+
+## 5. Known Practical Limitations
+
+1. **Uncached Inactive Configurations**: SOLIDWORKS only guarantees saved Parasolid partitions and display tessellations for the last-saved active configuration unless the author explicitly rebuilt all configurations or enabled Display Data Marks.
+2. **External Assembly Resolution**: `.SLDASM` files reference child `.SLDPRT`/`.SLDASM` files by Windows path rather than inlining full child B-Rep solids. Full assembly B-Rep export requires child part files to be reachable relative to the assembly or via search directories; single-file `.SLDASM` inspection still extracts the complete BOM, transforms, properties, and any cached `FaceTessellations`.
+3. **Virtual / In-Context Components & Pack-and-Go Renames**: Virtual components embedded inside assemblies and deeply procedural surface-surface intersections/variable-radius blends remain active areas of ongoing improvement.
+4. **No B-Rep Kernel Healing**: Because TypeO is 100% pure Blood with zero C++ dependencies, it exports exact topology/geometry directly rather than running heavy geometric healing or B-Rep re-tessellation. When a source part contains procedural Parasolid blends or tolerant gaps, TypeO reports explicit warnings rather than silently producing invalid geometry.

@@ -283,6 +283,7 @@ Parse from **both** modern XML streams (SW 2015+) and classic `[MS-OLEPS]` strea
     - `dc:creator` → `Author`, `dc:lastModifiedBy` → `LastSavedBy`, `dc:title` → `Title`, `dc:subject` → `Subject`, `dc:keywords` → `Keywords`, `dc:description` → `Comments`, `dcterms:created` → `CreateDateTime`, `dcterms:modified` → `LastSaveDateTime`.
   - `docProps/custom.xml` (file-level) and `docProps/Config-<N>-Properties.xml` (config-level):
     - Root contains `<propertySection name="UserDefinedProperties">`, children `<property name="KEY">`, value inside first child among `vt:lpstr`, `vt:lpwstr`, `vt:i4`, `vt:i2`, `vt:ui4`, `vt:ui2`, `vt:r8`, `vt:bool`, `vt:date`, `vt:filetime`.
+    - **SW 2024 system-PID quirk**: Real SW 2024 XML property streams include OLE system PIDs with empty `name=""` (e.g., `pid="1"` CodePage `65001`, `pid="22"` `LinksDirty`). Skip `<property>` elements whose `name` attribute is empty when populating user custom properties.
   - `docProps/ISolidWorksInformation.xml`:
     - Contains `SW-Configuration Name` and mass properties string: **14 comma/space-separated `f64`s** (SI units: meters, m³, m², kg, kg·m²):
       `[cog_x, cog_y, cog_z, volume, surface_area, mass, Ixx, Iyy, Izz, Ixy, Ixz, Iyz, ...]` (minimum 12 parsed doubles).
@@ -405,11 +406,11 @@ Used for fast mesh extraction (`STL`, `OBJ`, `glTF`/`GLB`) without evaluating B-
 
 ### 4.1 Modern `uoTempFaceTessData_c` / `FaceTessellations` Table Layout
 
-Appears inside `FaceTessellations` (SW 2023+ assemblies/parts) and inside modern `Contents/DisplayLists*` / drawing tessellation streams.
+Appears inside `FaceTessellations/*` (SW 2023–2024+ assemblies/parts) and inside modern `Contents/DisplayLists*` / drawing tessellation streams.
 
-1. Scan the inflated stream for the ASCII class marker `"uoTempFaceTessData_c"`.
-2. Optionally collect preceding MFC model-reference strings (`FF FE FF <u8 len> <utf16le>` ending in `.sldprt`/`.sldasm`) to associate each table with its owning part stem.
-3. Within the slice between consecutive `"uoTempFaceTessData_c"` occurrences (or end of stream), scan for a validated **6-descriptor table** (each descriptor is 16 bytes immediately followed by its packed array payload):
+1. **Class-marked streams (`Contents/DisplayLists*`)**: Scan the inflated stream for the ASCII class marker `"uoTempFaceTessData_c"` and optionally collect preceding MFC model-reference strings (`FF FE FF <u8 len> <utf16le>` ending in `.sldprt`/`.sldasm`) to associate each table with its owning part stem.
+2. **Headerless `FaceTessellations/*` streams (SW 2023–2024+ assemblies)**: Real SW 2024 `.SLDASM` files store packed 6-descriptor face-tessellation blocks inside `FaceTessellations/*` sub-streams (e.g., `FaceTessellations/000-000-001`, excluding `FaceTessellations/Directory`) **without** any `"uoTempFaceTessData_c"` ASCII marker! Scan these streams directly for the validated `(4, 8, 2, S) + strip_lengths + (12, 100, 2, V)` 6-descriptor signature (advancing past each matched table end).
+3. Within each candidate region (between consecutive `"uoTempFaceTessData_c"` markers or directly across a headerless `FaceTessellations/*` stream), validate the **6-descriptor table** (each descriptor is 16 bytes immediately followed by its packed array payload):
 
 ```
 Descriptor (16 bytes LE):
@@ -599,7 +600,10 @@ Common geometry prefix `_common` (7 fields):
 
 #### Supporting Lists, Attributes & Schema Nodes (Required to Skip/Walk Cleanly)
 
-`70 LIST`, `74 POINTER_LIS_BLOCK` (`n_entries:d, next_block:p, entries:p[VAR]`), `79 ATT_DEF_ID` (`string:c[VAR]`), `80 ATTRIB_DEF`, `81 ATTRIBUTE`, `82 INT_VALUES` (`d[VAR]`), `83 REAL_VALUES` (`f[VAR]`), `84 CHAR_VALUES` (`c[VAR]`), `85..87, 89` (`v[VAR]`), `88 TAG_VALUES` (`t[VAR]`), `90 FEATURE`, `91 MEMBER_OF_FEATURE`, `98 UNICODE_VALUES` (`w[VAR]`), `99 FIELD_NAMES` (`p[VAR]`), `102 KEY` (`c[VAR]`), `163 HELIX_SU_FORM`, `184 HELIX_CU_FORM`.
+- **`70 LIST` (EXACT 9-field `SCH_13006` layout — verified against real SW 2024 `SCH_3501256_35102_13006` edit script `CIICCCDCCDIICZ`)**:
+  `node_id:d, owner:p, next:p, previous:p, list_type:u, block_length:d, size_of_entry:d, finger:p, list_block:p`
+  *(Note: do NOT include `list_length` or `finger_index` in the `SCH_13006` base; post-V13 files insert/reorder them via embedded edit scripts!)*
+- Other supporting nodes: `74 POINTER_LIS_BLOCK` (`n_entries:d, next_block:p, entries:p[VAR]`), `79 ATT_DEF_ID` (`string:c[VAR]`), `80 ATTRIB_DEF`, `81 ATTRIBUTE`, `82 INT_VALUES` (`d[VAR]`), `83 REAL_VALUES` (`f[VAR]`), `84 CHAR_VALUES` (`c[VAR]`), `85..87, 89` (`v[VAR]`), `88 TAG_VALUES` (`t[VAR]`), `90 FEATURE`, `91 MEMBER_OF_FEATURE`, `98 UNICODE_VALUES` (`w[VAR]`), `99 FIELD_NAMES` (`p[VAR]`), `102 KEY` (`c[VAR]`), `163 HELIX_SU_FORM`, `184 HELIX_CU_FORM`.
 *(Post-V13 node types like `176 PART_XMT_BLOCK`, `189..229` mesh/lattice/schema nodes arrive with full embedded definitions and are automatically decoded by the §5.3 engine!)*
 
 ### 5.5 Topology Orientation, Tolerant Edges & Coordinate Rules
@@ -611,14 +615,19 @@ Common geometry prefix `_common` (7 fields):
   - `CoEdge.forward = (fin.sense == '+')`.
   - `Halfedge (Fin)` points to its **end (head)** vertex in `fin.vertex`; its **start (tail)** vertex is `fin.backward.vertex` (preferred over `fin.other.vertex` because it also works on open laminar sheet edges where `fin.other == 0`!).
   - For an `Edge`, if `f = edge.halfedge`: when `f.sense == '+'`, `(start, end) = (f.backward.vertex, f.vertex)`; when `f.sense == '-'`, `(start, end) = (f.vertex, f.backward.vertex)`.
+- **Planar Face Outer-Loop Detection (CRITICAL!)**:
+  - Parasolid's `FACE.loop` linked list is **NOT guaranteed** to put the outer boundary loop first — real SW 2024 parts routinely list circular hole loops *before* the outer rectangular/polygonal loop!
+  - Never assume loop `0` is `outer = true`. For `Plane` faces with `> 1` loops, project each loop's edge/vertex sample points into the plane's local `(u, v)` frame (`x_axis`, `cross(normal, x_axis)`) and mark the loop with the **largest 2D AABB area** as `outer = true` (`FACE_OUTER_BOUND`), marking all remaining loops as inner holes (`FACE_BOUND`).
 - **Tolerant Edges**:
   - Parasolid allows `edge.curve == 0` while each `fin` carries a `fin.curve` (typically `137 SP_CURVE`).
   - Extract a 3D curve from the first available fin's `SP_CURVE` (evaluating 2D UV curve onto its host surface into a 3D `BSplineCurve` or polyline), record edge tolerance (`max(edge.tolerance, vtx_tol)`), and propagate to STEP `UNCERTAINTY_MEASURE_WITH_UNIT`.
 - **Rational NURBS Weight Unpacking**:
   - In Parasolid `45 BSPLINE_VERTICES`, when `rational == true` (`vertex_dim == 4`), control points are stored in **homogeneous form** `[x*w, y*w, z*w, w]`! Divide `(x*w, y*w, z*w)` by `w` when converting to STEP `CARTESIAN_POINT(x, y, z)` + separate `weights_data: w`!
   - Expand `KNOT_MULT` (`127`) + `KNOT_SET` (`128`) carefully: STEP `B_SPLINE_*_WITH_KNOTS` takes **separate** `(knot_multiplicities, knots)` arrays directly matching Parasolid's storage!
-- **Color Attributes**:
-  - Walk `FACE.attributes_features` / `BODY.attributes_features` → `81 ATTRIBUTE` → `80 ATTRIB_DEF` → `79 ATT_DEF_ID` looking for `"SDL/TYSA_COLOUR"` (`83 REAL_VALUES` containing `[r, g, b]` in `0.0..1.0`) and `"SDL/TYSA_TRANSPARENCY"`.
+- **Color & Translucency Attributes**:
+  - Walk `FACE.attributes_features` / `BODY.attributes_features` → `81 ATTRIBUTE` → `80 ATTRIB_DEF` → `79 ATT_DEF_ID` matching **both** v1 and SW 2024 `_2` attribute names:
+    - Color (`83 REAL_VALUES` `[r, g, b]` in `0.0..1.0`): `"SDL/TYSA_COLOUR"` and `"SDL/TYSA_COLOUR_2"`.
+    - Translucency / transparency (`83 REAL_VALUES` scalar in `0.0..1.0`): `"SDL/TYSA_TRANSPARENCY"` and `"SDL/TYSA_TRANSLUCENCY_2"`.
 
 ---
 
@@ -759,5 +768,6 @@ TypeO's unit tests should synthesize minimal MS-CFB, Modern SW, `uoTempFaceTessD
 6. **v3 32-Bit Size Masking**: MS-CFB v3 files often store uninitialized garbage in the upper 32 bits of `StreamSize`; always mask `& 0xFFFF_FFFF` when `MajorVersion == 3`.
 7. **PreviewPNG Leading Wrapper Bytes**: Scan for `89 50 4E 47 0D 0A 1A 0A` inside `PreviewPNG` rather than slicing from offset 0.
 8. **Abbreviated Suppressed Components & Matrix Layout**: Missing `swSuppressed` in `COMPINSTANCETREE` means *suppressed*; verify `swTransform` translation indices (`9..12` + `scale` at `12`) and transpose row-major `Mat4` to column-major for glTF 2.0!
-9. **Parasolid Schema Drift & Rational NURBS**: Implement full `C`/`D`/`I`/`A`/`Z` edit scripts + unknown-type full definitions relative to `SCH_13006`; divide homogeneous NURBS control points `(xw, yw, zw, w)` by `w` before STEP emission; negate `OFFSET_SURFACE` distance when basis `sense == '-'`.
-10. **STEP Topology Pitfalls**: Split periodic closed faces (`CYLINDER`/`CONE`/`SPHERE` at `u=0,π`, `TORUS` at `u,v=0,π`) when needed by STEP consumers, enforce `X ⟂ Z` on `AXIS2_PLACEMENT_3D`, ensure every Part 21 real has a `.`, and cover tolerant-edge gaps in `UNCERTAINTY_MEASURE_WITH_UNIT`.
+9. **Parasolid Schema Drift, Loop Order & Rational NURBS**: Keep `SCH_13006` base layouts exact (notably 9-field `NT_LIST = 70`), implement full `C`/`D`/`I`/`A`/`Z` edit scripts + unknown-type full definitions, select planar `FACE_OUTER_BOUND` by max 2D projected AABB area (never assume loop 0 is outer!), accept both v1 and `_2` `SDL/TYSA_COLOUR`/`TRANSLUCENCY` attributes, divide homogeneous NURBS control points `(xw, yw, zw, w)` by `w` before STEP emission, and negate `OFFSET_SURFACE` distance when basis `sense == '-'`.
+10. **SW 2024 XML & Headerless Tessellations**: Skip empty-`name` system PIDs (`pid="1"`, `pid="22"`) in `docProps/*Properties.xml`, and scan headerless `FaceTessellations/*` streams (excluding `Directory`) directly for the 6-descriptor signature without requiring `"uoTempFaceTessData_c"`.
+11. **STEP Topology Pitfalls**: Split periodic closed faces (`CYLINDER`/`CONE`/`SPHERE` at `u=0,π`, `TORUS` at `u,v=0,π`) when needed by STEP consumers, enforce `X ⟂ Z` on `AXIS2_PLACEMENT_3D`, ensure every Part 21 real has a `.`, and cover tolerant-edge gaps in `UNCERTAINTY_MEASURE_WITH_UNIT`.
