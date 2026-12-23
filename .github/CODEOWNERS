@@ -1,0 +1,11 @@
+# Default owner for TypeO repository
+* @kilwizac
+
+# Core pure-Blood crates & CLI
+/pkg/ @kilwizac
+/app/ @kilwizac
+/workspace.blood @kilwizac
+
+# Clean-room format specifications & CI/governance
+/docs/FORMAT_SPEC.md @kilwizac
+/.github/ @kilwizac

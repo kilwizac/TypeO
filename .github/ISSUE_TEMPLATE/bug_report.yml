@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug, crash, or incorrect output in TypeO
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Clean-room & IP reminder:** Please **do not** upload proprietary, vendor-restricted, or NDA-covered `.SLDPRT`, `.SLDASM`, or `.SLDDRW` files to public issues. Share `typeo inspect --json` output, diagnostics, or a minimal self-authored/CC0 reproduction instead.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & Output
+      description: Exact `typeo` command, stderr diagnostics, and exit code.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, architecture, and `blood --version` / TypeO commit SHA.
+      placeholder: "e.g. macOS 15 arm64, blood 0.0.19, commit d5a10d1"
+    validations:
+      required: true

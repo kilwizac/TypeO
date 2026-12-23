@@ -1,0 +1,54 @@
+name: SOLIDWORKS Format / Compatibility Gap
+description: Report an unsupported SOLIDWORKS version, stream layout, Parasolid entity, or schema delta
+labels: ["format-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do NOT upload proprietary or NDA `.SLD*` files.**
+        Attach the sanitized JSON output of `typeo inspect <file> --json` and `typeo streams <file> --json`, or link only to a self-authored / Public Domain / MIT / CC0 sample.
+  - type: dropdown
+    id: file_kind
+    attributes:
+      label: File Type
+      options:
+        - ".SLDPRT (Part)"
+        - ".SLDASM (Assembly)"
+        - ".SLDDRW (Drawing)"
+        - "Standalone Parasolid (.x_b / .x_t)"
+    validations:
+      required: true
+  - type: input
+    id: sw_version
+    attributes:
+      label: SOLIDWORKS Version / Build Code
+      placeholder: "e.g. SOLIDWORKS 2025 (build 18000)"
+    validations:
+      required: true
+  - type: dropdown
+    id: target_format
+    attributes:
+      label: Target Export Format
+      options:
+        - "inspect / streams / thumb"
+        - "STEP AP242 / AP214"
+        - "glTF 2.0 / GLB"
+        - "Binary STL"
+        - "Wavefront OBJ + MTL"
+        - "Raw Parasolid (.x_b)"
+        - "BOM (JSON / CSV)"
+    validations:
+      required: true
+  - type: textarea
+    id: inspect_output
+    attributes:
+      label: Diagnostics & `typeo inspect --json` Output
+      description: Paste any `DiagnosticLog` codes/messages and redacted inspect JSON.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Details
+      description: Geometry features present (e.g. rolling-ball blends, offset surfaces, imported LocalBodies, inactive configurations) and expected dimensions/volume if known.

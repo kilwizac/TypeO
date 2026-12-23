@@ -131,6 +131,7 @@ Useful `convert` options:
 - [`docs/FORMAT_SPEC.md`](docs/FORMAT_SPEC.md) — Clean-room byte-level specification for MS-CFB v3/v4, `[MS-OLEPS]`, Modern SW 2015+ containers, SOLIDWORKS streams, `FaceTessellations`/`DisplayLists`, Parasolid XT Neutral Binary (`PS\0\0`), and STEP/GLB/STL/OBJ outputs.
 - [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) — Honest support matrix by SOLIDWORKS version era, document type, B-Rep entity coverage, and exchange target.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Clean-room policy, Blood coding conventions, and how to extend schema/entity support or add synthetic test fixtures.
+- [`SECURITY.md`](SECURITY.md) — Responsible vulnerability disclosure policy for untrusted binary CAD input parsing.
 
 ---
 
@@ -144,4 +145,11 @@ TypeO is an independent, clean-room open-source implementation derived exclusive
 
 ## License
 
-License selection is pending maintainer finalization (planned: permissive **MIT** or **Apache-2.0**). See [`CONTRIBUTING.md`](CONTRIBUTING.md) for clean-room and third-party contribution rules.
+TypeO is dual-licensed under either of:
+
+- **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE))
+- **MIT License** ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in TypeO by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for clean-room and third-party contribution rules.

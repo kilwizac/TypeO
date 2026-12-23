@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new exchange format, B-Rep entity, CLI command, or API enhancement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or CAD exchange need does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Outline the desired CLI flags, IR types, or exporter behavior. Note whether it stays 100% pure Blood (`caps: []`).
+    validations:
+      required: true
