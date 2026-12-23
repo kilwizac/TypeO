@@ -1,0 +1,312 @@
+namespace typeo_container
+
+priv const RAW_FMTID_SUMMARY: [u8; 16] = [
+    0xE0u8, 0x85u8, 0x9Fu8, 0xF2u8, 0xF9u8, 0x4Fu8, 0x68u8, 0x10u8,
+    0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8,
+]
+priv const RAW_FMTID_DOCSUMMARY: [u8; 16] = [
+    0x02u8, 0xD5u8, 0xCDu8, 0xD5u8, 0x9Cu8, 0x2Eu8, 0x1Bu8, 0x10u8,
+    0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8,
+]
+priv const RAW_FMTID_USERDEFINED: [u8; 16] = [
+    0x05u8, 0xD5u8, 0xCDu8, 0xD5u8, 0x9Cu8, 0x2Eu8, 0x1Bu8, 0x10u8,
+    0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8,
+]
+
+priv fn pad_writer_4(mut w: std.bytes.Writer) {
+    while (w.len() & 3u64) != 0u64 {
+        w.push_u8(0u8)
+    }
+}
+
+/// Helper: builds a complete `[MS-OLEPS]` stream from `(fmtid_16, section_bytes)` pairs.
+priv fn build_oleps_stream(fmtids: Vec<[u8; 16]>, sections: Vec<Vec<u8>>) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0xFFFEu16)
+    w.push_u16_le(0u16)
+    w.push_u32_le(0x0002_0005u32)
+    w.push_bytes([0u8; 16])
+    w.push_u32_le(sections.len().to_u32())
+
+    let offset = 28u64 + sections.len() * 20u64
+    for i in 0..sections.len() {
+        w.push_bytes(fmtids[i])
+        w.push_u32_le(offset.to_u32())
+        offset += sections[i].len()
+    }
+    for sec in sections {
+        w.push_bytes(sec.view_of())
+    }
+    w.into_vec()
+}
+
+/// Helper: assembles one OLEPS section from `(pid, encoded_payload)` items.
+priv fn build_oleps_section(pids: Vec<u32>, payloads: Vec<Vec<u8>>) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    let n = pids.len()
+    w.push_u32_le(0u32) // size backpatched at end
+    w.push_u32_le(n.to_u32())
+
+    let rel_off = 8u64 + n * 8u64
+    for i in 0..n {
+        w.push_u32_le(pids[i])
+        w.push_u32_le(rel_off.to_u32())
+        rel_off += align4(payloads[i].len())
+    }
+    for p in payloads {
+        w.push_bytes(p.view_of())
+        pad_writer_4(mut w)
+    }
+    let total = w.len().to_u32()
+    w.put_u32_le(0u64, total)
+    w.into_vec()
+}
+
+priv fn enc_vt_i2(v: i16) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x0002u16); w.push_u16_le(0u16); w.push_u16_le(v.to_u16()); w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+priv fn enc_vt_i4(v: i32) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x0003u16); w.push_u16_le(0u16); w.push_u32_le(v.to_u32())
+    w.into_vec()
+}
+
+priv fn enc_vt_r4(v: f32) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x0004u16); w.push_u16_le(0u16); w.push_u32_le(v.to_bits())
+    w.into_vec()
+}
+
+priv fn enc_vt_r8(v: f64) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x0005u16); w.push_u16_le(0u16); w.push_u64_le(v.to_bits())
+    w.into_vec()
+}
+
+priv fn enc_vt_bool(v: bool) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x000Bu16); w.push_u16_le(0u16)
+    w.push_u16_le(if v { 0xFFFFu16 } else { 0u16 })
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+priv fn enc_vt_filetime(ft: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x0040u16); w.push_u16_le(0u16); w.push_u64_le(ft)
+    w.into_vec()
+}
+
+priv fn enc_vt_lpstr(raw_with_nul: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x001Eu16); w.push_u16_le(0u16)
+    w.push_u32_le(raw_with_nul.len().to_u32())
+    w.push_bytes(raw_with_nul)
+    pad_writer_4(mut w)
+    w.into_vec()
+}
+
+priv fn enc_vt_lpwstr(text: str) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(text)
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x001Fu16); w.push_u16_le(0u16)
+    w.push_u32_le((units.len() + 1u64).to_u32())
+    for u in units { w.push_u16_le(u) }
+    w.push_u16_le(0u16)
+    pad_writer_4(mut w)
+    w.into_vec()
+}
+
+priv fn enc_vt_blob(data: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0x0041u16); w.push_u16_le(0u16)
+    w.push_u32_le(data.len().to_u32())
+    w.push_bytes(data)
+    pad_writer_4(mut w)
+    w.into_vec()
+}
+
+/// Builds a dual-section `\x05DocumentSummaryInformation` stream with DocSummary + UserDefinedProperties.
+priv fn build_dual_doc_summary() -> Vec<u8> {
+    // Section 0: DocumentSummaryInformation (CodePage=1252, PID 2=Category, PID 15=Company)
+    let sec0 = build_oleps_section(
+        [1u32, 2u32, 15u32],
+        [
+            enc_vt_i2(1252i16),
+            enc_vt_lpstr(b"Brackets\x00"),
+            enc_vt_lpstr(b"TypeO Engineering\x00"),
+        ],
+    )
+
+    // Section 1: UserDefinedProperties (PID 0 dict placed BEFORE PID 1 codepage to test two-pass decode!)
+    let dw = std.bytes.Writer.new()
+    dw.push_u32_le(9u32)
+    let dict_names: [str; 9] = [
+        "PartNo", "Finish", "Rev", "Count", "Tolerance", "MassKg", "Approved", "ReleaseDate", "RawTag",
+    ]
+    for i in 0..9u64 {
+        dw.push_u32_le((i + 2u64).to_u32())
+        let n = dict_names[i]
+        dw.push_u32_le((n.len() + 1u64).to_u32())
+        dw.push_bytes(n)
+        dw.push_u8(0u8)
+    }
+    let dict_bytes = dw.into_vec()
+
+    // CP1252 string with engineering symbol `±` (0xB1) and `°` (0xB0): "±0.1°\0"
+    let cp1252_finish: [u8; 6] = [0xB1u8, 0x30u8, 0x2Eu8, 0x31u8, 0xB0u8, 0x00u8]
+
+    let sec1 = build_oleps_section(
+        [0u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 1u32],
+        [
+            move dict_bytes,
+            enc_vt_lpwstr("BRK-2026-A"),
+            enc_vt_lpstr(cp1252_finish),
+            enc_vt_i2(-7i16),
+            enc_vt_i4(42i32),
+            enc_vt_r4(0.25f32),
+            enc_vt_r8(1.875f64),
+            enc_vt_bool(true),
+            enc_vt_filetime(133_500_000_000_000_000u64),
+            enc_vt_blob(b"\xDE\xAD\xBE\xEF"),
+            enc_vt_i2(1252i16),
+        ],
+    )
+
+    build_oleps_stream([RAW_FMTID_DOCSUMMARY, RAW_FMTID_USERDEFINED], [move sec0, move sec1])
+}
+
+test "OLEPS parses dual-section DocumentSummaryInformation and all core VT_* types" {
+    let raw = build_dual_doc_summary()
+    let sets = parse_property_set("\u{0005}DocumentSummaryInformation", raw.view_of())?
+    assert sets.len() == 2u64
+
+    // Section 0: DocSummary
+    assert sets[0].fmtid == FMTID_DOC_SUMMARY_INFO
+    assert sets[0].codepage == 1252u32
+    let .Some(cat) = sets[0].get_by_id(2u32) else { assert false; return }
+    assert cat.value == typeo_core.PropertyValue.Text("Brackets")
+    let .Some(comp) = sets[0].get_by_id(15u32) else { assert false; return }
+    assert comp.value == typeo_core.PropertyValue.Text("TypeO Engineering")
+
+    // Section 1: UserDefinedProperties
+    assert sets[1].fmtid == FMTID_USER_DEFINED_PROPS
+    let .Some(p_no) = sets[1].get_by_name("partno") else { assert false; return }
+    assert p_no.value == typeo_core.PropertyValue.Text("BRK-2026-A")
+
+    let .Some(p_fin) = sets[1].get_by_name("Finish") else { assert false; return }
+    assert p_fin.value == typeo_core.PropertyValue.Text("±0.1°")
+
+    let .Some(p_rev) = sets[1].get_by_name("Rev") else { assert false; return }
+    assert p_rev.value == typeo_core.PropertyValue.Int(-7i64)
+
+    let .Some(p_cnt) = sets[1].get_by_name("Count") else { assert false; return }
+    assert p_cnt.value == typeo_core.PropertyValue.Int(42i64)
+
+    let .Some(p_tol) = sets[1].get_by_name("Tolerance") else { assert false; return }
+    assert p_tol.value == typeo_core.PropertyValue.Float(0.25f64)
+
+    let .Some(p_mass) = sets[1].get_by_name("MassKg") else { assert false; return }
+    assert p_mass.value == typeo_core.PropertyValue.Float(1.875f64)
+
+    let .Some(p_ok) = sets[1].get_by_name("Approved") else { assert false; return }
+    assert p_ok.value == typeo_core.PropertyValue.Bool(true)
+
+    let .Some(p_ft) = sets[1].get_by_name("ReleaseDate") else { assert false; return }
+    assert p_ft.value == typeo_core.PropertyValue.Filetime(133_500_000_000_000_000u64)
+
+    let .Some(p_blob) = sets[1].get_by_name("RawTag") else { assert false; return }
+    assert p_blob.value == typeo_core.PropertyValue.Bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+}
+
+test "OLEPS handles UTF-16LE (1200) padded dictionary and UTF-8 (65001) signed i16 codepage" {
+    // UTF-16LE (codepage 1200) dictionary with 4-byte padding between entries
+    let dw = std.bytes.Writer.new()
+    dw.push_u32_le(2u32)
+    // Entry 0: PID 2 -> "A" (2 code units = 4 bytes, already aligned)
+    dw.push_u32_le(2u32); dw.push_u32_le(2u32)
+    dw.push_u16_le(0x0041u16); dw.push_u16_le(0u16)
+    // Entry 1: PID 3 -> "BC" (3 code units = 6 bytes -> padded to 8 bytes!)
+    dw.push_u32_le(3u32); dw.push_u32_le(3u32)
+    dw.push_u16_le(0x0042u16); dw.push_u16_le(0x0043u16); dw.push_u16_le(0u16)
+    dw.push_u16_le(0u16) // 2B pad to 4B boundary
+    let sec_u16 = build_oleps_section(
+        [1u32, 0u32, 2u32, 3u32],
+        [enc_vt_i2(1200i16), dw.into_vec(), enc_vt_i4(10i32), enc_vt_i4(20i32)],
+    )
+    let raw_u16 = build_oleps_stream([RAW_FMTID_USERDEFINED], [move sec_u16])
+    let parsed_u16 = parse_property_set("u16_props", raw_u16.view_of())?
+    assert parsed_u16[0].codepage == 1200u32
+    let .Some(e_bc) = parsed_u16[0].get_by_name("BC") else { assert false; return }
+    assert e_bc.value == typeo_core.PropertyValue.Int(20i64)
+
+    // UTF-8 codepage 65001 stored as signed i16 (-535)
+    let sec_u8 = build_oleps_section(
+        [1u32, 2u32],
+        [enc_vt_i2(-535i16), enc_vt_lpstr(b"SOLIDWORKS\x00")],
+    )
+    let raw_u8 = build_oleps_stream([RAW_FMTID_SUMMARY], [move sec_u8])
+    let parsed_u8 = parse_property_set("\u{0005}SummaryInformation", raw_u8.view_of())?
+    assert parsed_u8[0].codepage == 65001u32
+    assert parsed_u8[0].fmtid == FMTID_SUMMARY_INFO
+}
+
+test "extract_ole_property_sets reads both SummaryInformation and DocumentSummaryInformation from archive" {
+    let summary_sec = build_oleps_section(
+        [1u32, 2u32, 4u32],
+        [enc_vt_i2(1252i16), enc_vt_lpstr(b"Housing\x00"), enc_vt_lpstr(b"Engineer\x00")],
+    )
+    let summary_raw = build_oleps_stream([RAW_FMTID_SUMMARY], [move summary_sec])
+    let docsum_raw = build_dual_doc_summary()
+
+    let archive = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.Ole2V3)
+    archive.add_stream("\u{0005}SummaryInformation", move summary_raw, false)
+    archive.add_stream("\u{0005}DocumentSummaryInformation", move docsum_raw, false)
+
+    let sets = extract_ole_property_sets(archive)
+    assert sets.len() == 3u64
+    assert sets[0].fmtid == FMTID_SUMMARY_INFO
+    assert sets[1].fmtid == FMTID_DOC_SUMMARY_INFO
+    assert sets[2].fmtid == FMTID_USER_DEFINED_PROPS
+
+    // Malformed property stream yields non-fatal warning rather than crashing
+    let bad_arch = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.Ole2V3)
+    bad_arch.add_stream("\u{0005}SummaryInformation", [0x01u8, 0x02u8, 0x03u8], false)
+    let diag = typeo_core.DiagnosticLog.new()
+    let empty_sets = extract_ole_property_sets_with_diag(bad_arch, mut diag)
+    assert empty_sets.is_empty()
+    assert diag.warning_count() == 1u64
+}
+
+priv fn capture_oleps_err(bytes: [u8]) -> Option<typeo_core.ParseError> {
+    try {
+        let _ = parse_property_set("test", bytes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "OLEPS adversarial: truncated header, bad byte order, invalid section count, and out-of-bounds section" {
+    assert capture_oleps_err([0xFEu8, 0xFFu8, 0u8, 0u8]) is .Some(typeo_core.ParseError.UnexpectedEof { .. })
+
+    let bad_bo: [u8; 28] = [0u8; 28]
+    assert capture_oleps_err(bad_bo) is .Some(typeo_core.ParseError.MalformedStream { .. })
+
+    // Zero sections
+    let zero_sec: [u8; 28] = [0u8; 28]
+    zero_sec[0] = 0xFEu8
+    zero_sec[1] = 0xFFu8
+    assert capture_oleps_err(zero_sec) is .Some(typeo_core.ParseError.MalformedStream { .. })
+
+    // Out-of-bounds section offset
+    let oob_sec: [u8; 48] = [0u8; 48]
+    oob_sec[0] = 0xFEu8
+    oob_sec[1] = 0xFFu8
+    oob_sec[0x18] = 1u8
+    oob_sec[0x2C] = 0xFFu8 // sec_off = 255 > 48
+    assert capture_oleps_err(oob_sec) is .Some(typeo_core.ParseError.UnexpectedEof { .. })
+}

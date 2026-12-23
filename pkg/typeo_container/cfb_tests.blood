@@ -1,0 +1,408 @@
+namespace typeo_container
+
+/// Helper: writes a UTF-16LE NUL-terminated 128-byte MS-CFB directory entry into `buf` at `off`.
+priv fn write_cfb_dir_entry(
+    mut buf: Vec<u8>,
+    off: u64,
+    name: str,
+    obj_type: u8,
+    left_id: u32,
+    right_id: u32,
+    child_id: u32,
+    start_sector: u32,
+    stream_size: u64,
+) {
+    let dst = buf.view_of_mut()
+    let units = std.utf16.utf8_to_utf16(name)
+    let max_units = std.num.min<u64>(units.len(), 31u64)
+    for i in 0..max_units {
+        std.bytes.store_u16_le_slice(mut dst, off + i * 2u64, units[i])
+    }
+    std.bytes.store_u16_le_slice(mut dst, off + max_units * 2u64, 0u16)
+    let name_bytes: u16 = ((max_units + 1u64) * 2u64).to_u16()
+    std.bytes.store_u16_le_slice(mut dst, off + 0x40u64, name_bytes)
+    dst[off + 0x42u64] = obj_type
+    dst[off + 0x43u64] = 1u8
+    std.bytes.store_u32_le_slice(mut dst, off + 0x44u64, left_id)
+    std.bytes.store_u32_le_slice(mut dst, off + 0x48u64, right_id)
+    std.bytes.store_u32_le_slice(mut dst, off + 0x4Cu64, child_id)
+    std.bytes.store_u32_le_slice(mut dst, off + 0x74u64, start_sector)
+    std.bytes.store_u64_le_slice(mut dst, off + 0x78u64, stream_size)
+}
+
+/// Helper: writes a minimal MS-CFB header (v3 512B or v4 4096B) into `buf[0..sector_size]`.
+priv fn write_cfb_header(
+    mut buf: Vec<u8>,
+    major_version: u16,
+    num_dir_sectors: u32,
+    num_fat_sectors: u32,
+    first_dir_sector: u32,
+    first_minifat_sector: u32,
+    num_minifat_sectors: u32,
+    first_difat_sector: u32,
+    num_difat_sectors: u32,
+    inline_difat: [u32],
+) {
+    let dst = buf.view_of_mut()
+    for i in 0..8u64 { dst[i] = CFB_MAGIC[i] }
+    std.bytes.store_u16_le_slice(mut dst, 0x18u64, 0x003Eu16)
+    std.bytes.store_u16_le_slice(mut dst, 0x1Au64, major_version)
+    std.bytes.store_u16_le_slice(mut dst, 0x1Cu64, 0xFFFEu16)
+    let shift: u16 = if major_version == 4u16 { 12u16 } else { 9u16 }
+    std.bytes.store_u16_le_slice(mut dst, 0x1Eu64, shift)
+    std.bytes.store_u16_le_slice(mut dst, 0x20u64, 6u16)
+    std.bytes.store_u32_le_slice(mut dst, 0x28u64, num_dir_sectors)
+    std.bytes.store_u32_le_slice(mut dst, 0x2Cu64, num_fat_sectors)
+    std.bytes.store_u32_le_slice(mut dst, 0x30u64, first_dir_sector)
+    std.bytes.store_u32_le_slice(mut dst, 0x38u64, 4096u32)
+    std.bytes.store_u32_le_slice(mut dst, 0x3Cu64, first_minifat_sector)
+    std.bytes.store_u32_le_slice(mut dst, 0x40u64, num_minifat_sectors)
+    std.bytes.store_u32_le_slice(mut dst, 0x44u64, first_difat_sector)
+    std.bytes.store_u32_le_slice(mut dst, 0x48u64, num_difat_sectors)
+    for i in 0..109u64 {
+        let sid = if i < inline_difat.len() { inline_difat[i] } else { 0xFFFF_FFFFu32 }
+        std.bytes.store_u32_le_slice(mut dst, 0x4Cu64 + i * 4u64, sid)
+    }
+}
+
+/// Helper: writes a FAT/MiniFAT u32 table into `buf` at `sector_off`, filling unused slots with FREESECT.
+priv fn write_u32_sector(mut buf: Vec<u8>, sector_off: u64, sector_size: u64, entries: [u32]) {
+    let dst = buf.view_of_mut()
+    let cap = sector_size / 4u64
+    for i in 0..cap {
+        let v = if i < entries.len() { entries[i] } else { 0xFFFF_FFFFu32 }
+        std.bytes.store_u32_le_slice(mut dst, sector_off + i * 4u64, v)
+    }
+}
+
+/// Builds a synthetic MS-CFB v3 file (512B sectors) containing:
+/// - Regular multi-sector stream `Contents/BigStream` (5000B = 10 sectors, with v3 upper-32-bit garbage)
+/// - MiniStream `Header2` (100B = 2 mini-sectors, chained via MiniFAT)
+/// - Nested storage `Contents` -> `Contents/MiniNote` (12B = 1 mini-sector)
+priv fn build_synthetic_cfb_v3() -> Vec<u8> {
+    // Sectors (512B each):
+    // 0: FAT
+    // 1..=2: Directory (8 entries total: 0=Root, 1=Header2, 2=Contents, 3=BigStream, 4=MiniNote)
+    // 3: MiniFAT
+    // 4: MiniStream (512B = 8 mini-sectors of 64B)
+    // 5..=14: BigStream (10 regular sectors -> 5120B backing, declared 5000B + high-word garbage)
+    let sector_size: u64 = 512u64
+    let total_sectors: u64 = 15u64
+    let buf: Vec<u8> = Vec.filled((total_sectors + 1u64) * sector_size, 0u8)
+
+    write_cfb_header(
+        mut buf,
+        3u16,
+        0u32,
+        1u32,
+        1u32,
+        3u32,
+        1u32,
+        0xFFFF_FFFEu32,
+        0u32,
+        [0u32],
+    )
+
+    // FAT at sector 0 (offset 512):
+    let fat: [u32; 15] = [
+        0xFFFF_FFFDu32, // 0: FATSECT
+        2u32,           // 1: Dir 0 -> Dir 1
+        0xFFFF_FFFEu32, // 2: Dir 1 end
+        0xFFFF_FFFEu32, // 3: MiniFAT end
+        0xFFFF_FFFEu32, // 4: MiniStream end
+        6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 0xFFFF_FFFEu32, // 5..=14: BigStream
+    ]
+    write_u32_sector(mut buf, 1u64 * sector_size, sector_size, fat)
+
+    // Directory at sectors 1 & 2 (offsets 1024..2048):
+    let dir0 = 2u64 * sector_size
+    // Entry 0: Root Entry -> MiniStream at sector 4, size 512B, child = 2 (Contents)
+    write_cfb_dir_entry(mut buf, dir0 + 0u64, "Root Entry", 5u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 2u32, 4u32, 512u64)
+    // Entry 1: Header2 (MiniStream, mini-sector 0 -> 1, size 100B + upper-32-bit garbage 0xCAFEBABE!)
+    let v3_dirty_size_100: u64 = (0xCAFE_BABEu64 << 32u64) | 100u64
+    write_cfb_dir_entry(mut buf, dir0 + 128u64, "Header2", 2u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32, v3_dirty_size_100)
+    // Entry 2: Contents (Storage), left=1 (Header2), child=3 (BigStream)
+    write_cfb_dir_entry(mut buf, dir0 + 256u64, "Contents", 1u8, 1u32, 0xFFFF_FFFFu32, 3u32, 0u32, 0u64)
+    // Entry 3: BigStream (Regular, sector 5, size 5000B + upper-32-bit garbage)
+    let v3_dirty_size_5000: u64 = (0xDEAD_BEEFu64 << 32u64) | 5000u64
+    write_cfb_dir_entry(mut buf, dir0 + 384u64, "BigStream", 2u8, 0xFFFF_FFFFu32, 4u32, 0xFFFF_FFFFu32, 5u32, v3_dirty_size_5000)
+    // Entry 4: MiniNote (MiniStream, mini-sector 2, size 12B)
+    write_cfb_dir_entry(mut buf, dir0 + 512u64, "MiniNote", 2u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 2u32, 12u64)
+
+    // MiniFAT at sector 3 (offset 2048): mini-sector 0 -> 1 -> END, mini-sector 2 -> END
+    let minifat: [u32; 3] = [1u32, 0xFFFF_FFFEu32, 0xFFFF_FFFEu32]
+    write_u32_sector(mut buf, 4u64 * sector_size, sector_size, minifat)
+
+    // MiniStream at sector 4 (offset 2560):
+    let ms_off = 5u64 * sector_size
+    for i in 0..100u64 {
+        buf[ms_off + i] = ((i * 3u64 + 7u64) & 0xFFu64).to_u8()
+    }
+    let note = b"HelloMiniCFB"
+    for i in 0..12u64 {
+        buf[ms_off + 128u64 + i] = note[i]
+    }
+
+    // BigStream at sectors 5..=14 (offset 6 * 512 = 3072):
+    let big_off = 6u64 * sector_size
+    for i in 0..5000u64 {
+        buf[big_off + i] = ((i ^ 0x5Au64) & 0xFFu64).to_u8()
+    }
+    buf
+}
+
+/// Builds a synthetic MS-CFB v4 file (4096B sectors) with a 4500B regular stream and a 16B MiniStream.
+priv fn build_synthetic_cfb_v4() -> Vec<u8> {
+    // Sectors (4096B each):
+    // 0: FAT
+    // 1: Directory (32 entries fit in 1 sector)
+    // 2: MiniFAT
+    // 3: MiniStream
+    // 4..=5: LargeStream (4500B)
+    let sector_size: u64 = 4096u64
+    let buf: Vec<u8> = Vec.filled(7u64 * sector_size, 0u8)
+
+    write_cfb_header(
+        mut buf,
+        4u16,
+        1u32,
+        1u32,
+        1u32,
+        2u32,
+        1u32,
+        0xFFFF_FFFEu32,
+        0u32,
+        [0u32],
+    )
+
+    let fat: [u32; 6] = [
+        0xFFFF_FFFDu32, // 0: FAT
+        0xFFFF_FFFEu32, // 1: Dir
+        0xFFFF_FFFEu32, // 2: MiniFAT
+        0xFFFF_FFFEu32, // 3: MiniStream
+        5u32,           // 4: LargeStream part 0
+        0xFFFF_FFFEu32, // 5: LargeStream part 1
+    ]
+    write_u32_sector(mut buf, 1u64 * sector_size, sector_size, fat)
+
+    let dir0 = 2u64 * sector_size
+    write_cfb_dir_entry(mut buf, dir0 + 0u64, "Root Entry", 5u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 1u32, 3u32, 256u64)
+    write_cfb_dir_entry(mut buf, dir0 + 128u64, "SwXmlContents", 1u8, 0xFFFF_FFFFu32, 2u32, 3u32, 0u32, 0u64)
+    write_cfb_dir_entry(mut buf, dir0 + 256u64, "LargeV4", 2u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 4u32, 4500u64)
+    write_cfb_dir_entry(mut buf, dir0 + 384u64, "MATERIALTREE", 2u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32, 16u64)
+
+    let minifat: [u32; 1] = [0xFFFF_FFFEu32]
+    write_u32_sector(mut buf, 3u64 * sector_size, sector_size, minifat)
+
+    let ms_off = 4u64 * sector_size
+    let xml = b"<material>Steel!"
+    for i in 0..16u64 { buf[ms_off + i] = xml[i] }
+
+    let lg_off = 5u64 * sector_size
+    for i in 0..4500u64 { buf[lg_off + i] = ((i * 7u64) & 0xFFu64).to_u8() }
+    buf
+}
+
+test "MS-CFB v3 parses regular streams, MiniStream, nested storage, and masks upper 32-bit sizes" {
+    let raw = build_synthetic_cfb_v3()
+    assert detect_kind(raw.view_of()) == .Some(typeo_core.ContainerKind.Ole2V3)
+    let archive = open_container(raw.view_of())?
+    assert archive.kind == typeo_core.ContainerKind.Ole2V3
+    assert archive.storage_count() == 1u64
+    assert archive.stream_count() == 3u64
+    assert archive.contains("Contents")
+
+    let .Some(h2) = archive.get_bytes("Header2") else { assert false; return }
+    assert h2.len() == 100u64
+    assert h2[0] == 7u8 && h2[99] == ((99u64 * 3u64 + 7u64) & 0xFFu64).to_u8()
+
+    let .Some(note) = archive.get_bytes_ci("contents/mininote") else { assert false; return }
+    assert note.eq(b"HelloMiniCFB")
+
+    let .Some(big) = archive.get_bytes("Contents/BigStream") else { assert false; return }
+    assert big.len() == 5000u64
+    assert big[0] == 0x5Au8 && big[4999] == ((4999u64 ^ 0x5Au64) & 0xFFu64).to_u8()
+}
+
+test "MS-CFB v4 parses 4096B sectors, 64-bit sizes, and MiniStream" {
+    let raw = build_synthetic_cfb_v4()
+    assert detect_kind(raw.view_of()) == .Some(typeo_core.ContainerKind.Ole2V4)
+    let archive = open_container(raw.view_of())?
+    assert archive.kind == typeo_core.ContainerKind.Ole2V4
+    let .Some(mat) = archive.get_bytes("SwXmlContents/MATERIALTREE") else { assert false; return }
+    assert mat.eq(b"<material>Steel!")
+    let .Some(lg) = archive.get_bytes("LargeV4") else { assert false; return }
+    assert lg.len() == 4500u64
+    assert lg[4499] == ((4499u64 * 7u64) & 0xFFu64).to_u8()
+}
+
+test "MS-CFB overflow DIFAT sector chain resolves FAT sectors beyond header" {
+    // 512B sectors:
+    // 0: Overflow DIFAT sector pointing to FAT sector 1 (and next = ENDOFCHAIN)
+    // 1: FAT sector
+    // 2: Directory sector
+    // 3: Stream sector (4096B? Use 1 sector with mini_stream_cutoff = 0 or 512B stream with cutoff = 0? Let's use 4096B regular stream on sectors 3..=10)
+    let sector_size: u64 = 512u64
+    let buf: Vec<u8> = Vec.filled(12u64 * sector_size, 0u8)
+    // Put NO FAT SIDs in inline DIFAT; place FAT sector 1 in overflow DIFAT sector 0!
+    write_cfb_header(
+        mut buf,
+        3u16,
+        0u32,
+        1u32,
+        2u32,
+        0xFFFF_FFFEu32,
+        0u32,
+        0u32,
+        1u32,
+        [],
+    )
+    // Overflow DIFAT sector 0 (offset 512): entry 0 = FAT sector 1, entries 1..126 = FREESECT, entry 127 = ENDOFCHAIN
+    let difat_off = 1u64 * sector_size
+    write_u32_sector(mut buf, difat_off, sector_size, [1u32])
+    let dst = buf.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst, difat_off + 127u64 * 4u64, 0xFFFF_FFFEu32)
+
+    // FAT sector 1 (offset 1024):
+    let fat: [u32; 11] = [
+        0xFFFF_FFFCu32, // 0: DIFSECT
+        0xFFFF_FFFDu32, // 1: FATSECT
+        0xFFFF_FFFEu32, // 2: Dir
+        4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 0xFFFF_FFFEu32, // 3..=10: 4096B stream
+    ]
+    write_u32_sector(mut buf, 2u64 * sector_size, sector_size, fat)
+
+    // Dir sector 2 (offset 1536):
+    let dir0 = 3u64 * sector_size
+    write_cfb_dir_entry(mut buf, dir0, "Root Entry", 5u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 1u32, 0xFFFF_FFFEu32, 0u64)
+    write_cfb_dir_entry(mut buf, dir0 + 128u64, "DifatPayload", 2u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 3u32, 4096u64)
+    buf[4u64 * sector_size] = 0xABu8
+    buf[4u64 * sector_size + 4095u64] = 0xCDu8
+
+    let archive = open_container(buf.view_of())?
+    let .Some(data) = archive.get_bytes("DifatPayload") else { assert false; return }
+    assert data.len() == 4096u64 && data[0] == 0xABu8 && data[4095] == 0xCDu8
+}
+
+/// Helper: returns the `ContainerError` raised by `open_container_with_limit`, or `.None` on success.
+priv fn capture_open_err(bytes: [u8], max_bytes: u64) -> Option<typeo_core.ContainerError> {
+    try {
+        let _ = open_container_with_limit(bytes, max_bytes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "MS-CFB adversarial: truncated header, FAT cycle, MiniFAT cycle, RB-tree cycle, DIFAT cycle, and size limit" {
+    // 1. Truncated OLE2 header (< 512B)
+    let short_hdr: [u8; 32] = [
+        0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x3Eu8, 0u8, 0x03u8, 0u8, 0xFEu8, 0xFFu8, 0x09u8, 0u8,
+    ]
+    assert capture_open_err(short_hdr, DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.TooShort { .. })
+
+    // 2. FAT cycle loop (sector 5 -> 6 -> 5)
+    let fat_cyc = build_synthetic_cfb_v3()
+    let dst_fc = fat_cyc.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst_fc, 512u64 + 6u64 * 4u64, 5u32)
+    assert capture_open_err(fat_cyc.view_of(), DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.CycleDetected { .. })
+
+    // 3. MiniFAT 2-sector cycle loop (Header2 size 200B, mini-sector 0 -> 1 -> 0)
+    let mf_cyc = build_synthetic_cfb_v3()
+    let dst_mf = mf_cyc.view_of_mut()
+    // Bump Entry 1 (Header2, at dir0=1024 + 128) stream_size at +0x78 from 100B to 200B so it needs 4 mini-sectors
+    std.bytes.store_u64_le_slice(mut dst_mf, 1024u64 + 128u64 + 0x78u64, 200u64)
+    // MiniFAT at sector 3 (offset 4 * 512 = 2048): minifat[1] = 0 -> cycle 0 -> 1 -> 0
+    std.bytes.store_u32_le_slice(mut dst_mf, 4u64 * 512u64 + 4u64, 0u32)
+    assert capture_open_err(mf_cyc.view_of(), DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.CycleDetected { .. })
+
+    // 4. RB-tree directory cycle loop (entry 1 left -> entry 2, while entry 2 left -> entry 1)
+    let rb_cyc = build_synthetic_cfb_v3()
+    let dst_rb = rb_cyc.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst_rb, 1024u64 + 128u64 + 0x44u64, 2u32)
+    assert capture_open_err(rb_cyc.view_of(), DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.CycleDetected { .. })
+
+    // 5. Overflow DIFAT self-cycle (first_difat = 0, num_difat = 2, sector 0 entries FREESECT and tail points back to 0)
+    let difat_cyc = build_synthetic_cfb_v3()
+    write_u32_sector(mut difat_cyc, 512u64, 512u64, [])
+    let dst_dc = difat_cyc.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst_dc, 0x44u64, 0u32)
+    std.bytes.store_u32_le_slice(mut dst_dc, 0x48u64, 2u32)
+    std.bytes.store_u32_le_slice(mut dst_dc, 512u64 + 127u64 * 4u64, 0u32)
+    assert capture_open_err(difat_cyc.view_of(), DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.CycleDetected { .. })
+
+    // 6. Adversarial huge NumberOfFATSectors (0xFFFFFFFF) rejected without OOM
+    let fat_bomb = build_synthetic_cfb_v3()
+    let dst_fb = fat_bomb.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst_fb, 0x2Cu64, 0xFFFF_FFFFu32)
+    assert capture_open_err(fat_bomb.view_of(), DEFAULT_MAX_STREAM_BYTES) is .Some(typeo_core.ContainerError.LimitExceeded { .. })
+
+    // 7. Stream size exceeding max_stream_bytes cap
+    let capped = build_synthetic_cfb_v3()
+    assert capture_open_err(capped.view_of(), 4096u64) is .Some(typeo_core.ContainerError.LimitExceeded { .. })
+}
+
+test "MS-CFB tolerates final sector truncation when declared stream size still fits" {
+    let raw = build_synthetic_cfb_v3()
+    // BigStream ends at offset 3072 + 5000 = 8072 (inside final sector 14 = 7680..8192).
+    // Truncate the last 64 bytes of slack padding -> 8128B still covers all 5000B of BigStream!
+    let truncated = raw.view_of()[0..raw.len() - 64u64]
+    let archive = open_container(truncated)?
+    let .Some(big) = archive.get_bytes("Contents/BigStream") else { assert false; return }
+    assert big.len() == 5000u64
+    let saw_trunc_warn = false
+    for d in archive.diagnostics.entries_view() {
+        if d.code == "cfb.truncated_final_sector" { saw_trunc_warn = true }
+    }
+    assert saw_trunc_warn
+}
+
+test "Hybrid OLE2 container wrapping an inner Modern SW chunk stream promotes to HybridOle2Modern" {
+    // Build a small Modern SW payload (shift = 3)
+    let inner_payload = b"PARASOLID_HYBRID_TEST"
+    let inner_compressed = std.compress.deflate.deflate(inner_payload)
+    let inner_crc = typeo_core.crc32_ieee(inner_payload)
+    let inner_name = "Contents/Config-0-Partition"
+    let mod_buf = std.bytes.Writer.new()
+    // 16-byte header with shift=3 at offset 7
+    mod_buf.push_bytes([0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8])
+    mod_buf.push_bytes([0u8; 8])
+    // Modern chunk at offset 16 (within first 64B!)
+    mod_buf.push_bytes(MODERN_CHUNK_MARKER)
+    mod_buf.push_u32_le(1u32)
+    mod_buf.push_u32_le(inner_crc)
+    mod_buf.push_u32_le(inner_compressed.len().to_u32())
+    mod_buf.push_u32_le(inner_payload.len().to_u32())
+    mod_buf.push_u32_le(inner_name.len().to_u32())
+    for i in 0..inner_name.len() {
+        mod_buf.push_u8(typeo_core.ror_u8(inner_name.byte(i), 3u8))
+    }
+    mod_buf.push_bytes(inner_compressed.view_of())
+    let modern_blob = mod_buf.into_vec()
+
+    // Embed modern_blob inside a v3 CFB MiniStream alongside an outer stream
+    let sector_size: u64 = 512u64
+    let buf: Vec<u8> = Vec.filled(6u64 * sector_size, 0u8)
+    write_cfb_header(mut buf, 3u16, 0u32, 1u32, 1u32, 2u32, 1u32, 0xFFFF_FFFEu32, 0u32, [0u32])
+    write_u32_sector(mut buf, 1u64 * sector_size, sector_size, [0xFFFF_FFFDu32, 0xFFFF_FFFEu32, 0xFFFF_FFFEu32, 0xFFFF_FFFEu32])
+    let dir0 = 2u64 * sector_size
+    write_cfb_dir_entry(mut buf, dir0, "Root Entry", 5u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 1u32, 3u32, 512u64)
+    write_cfb_dir_entry(mut buf, dir0 + 128u64, "ModernInner", 2u8, 0xFFFF_FFFFu32, 2u32, 0xFFFF_FFFFu32, 0u32, modern_blob.len())
+    write_cfb_dir_entry(mut buf, dir0 + 256u64, "PreviewPNG", 2u8, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 4u32, 8u64)
+    write_u32_sector(mut buf, 3u64 * sector_size, sector_size, [1u32, 2u32, 3u32, 0xFFFF_FFFEu32, 0xFFFF_FFFEu32])
+
+    let ms_off = 4u64 * sector_size
+    for i in 0..modern_blob.len() { buf[ms_off + i] = modern_blob[i] }
+    let png_sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for i in 0..8u64 { buf[ms_off + 4u64 * 64u64 + i] = png_sig[i] }
+
+    let archive = open_container(buf.view_of())?
+    assert archive.kind == typeo_core.ContainerKind.HybridOle2Modern
+    let .Some(outer_png) = archive.get_bytes("PreviewPNG") else { assert false; return }
+    assert outer_png.eq(png_sig)
+    let .Some(inner) = archive.get_bytes("Contents/Config-0-Partition") else { assert false; return }
+    assert inner.eq(inner_payload)
+}
