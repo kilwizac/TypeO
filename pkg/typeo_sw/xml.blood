@@ -1,0 +1,536 @@
+/// Clean-room bounded XML 1.0 parser and flat-arena DOM tailored for SOLIDWORKS XML streams
+/// (`docProps/*.xml`, `swXmlContents/*`). Pure Blood (`caps: []`, zero FFI).
+///
+/// Automatically handles:
+/// - Leading non-XML serialization prefix bytes before `<` (e.g., `0x56` in `swXmlContents/KeyWords`)
+/// - UTF-8 BOM, UTF-16LE (BOM or `<` heuristic), and UTF-16BE (BOM)
+/// - XML declarations, processing instructions, comments, DOCTYPE, CDATA, self-closing tags
+/// - Standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) and numeric char refs
+/// - Strict nesting depth and total element caps to guard against untrusted inputs
+namespace typeo_sw
+
+pub const XML_MAX_DEPTH: u64 = 128u64
+pub const XML_MAX_ELEMENTS: u64 = 100_000u64
+
+/// Safety bounds for [[parse_xml_with_options]].
+@derive(Copy, Eq, Show)
+pub struct XmlOptions {
+    pub max_depth: u64 = XML_MAX_DEPTH
+    pub max_elements: u64 = XML_MAX_ELEMENTS
+}
+
+pub fn XmlOptions.default() -> XmlOptions {
+    XmlOptions {}
+}
+
+/// One XML attribute preserving both qualified and local names.
+@derive(Eq, Show)
+pub struct XmlAttr {
+    pub name: str
+    pub local_name: str
+    pub value: str
+}
+
+/// One element node stored inside [[XmlDoc.nodes]].
+@derive(Eq, Show)
+pub struct XmlNode {
+    pub tag: str
+    pub local_tag: str
+    pub attrs: Vec<XmlAttr> = []
+    pub text: str = ""
+    pub children: Vec<u32> = []
+}
+
+/// Arena-owned parsed XML document (`roots` lists top-level element indices into `nodes`).
+@derive(Eq, Show)
+pub struct XmlDoc {
+    pub nodes: Vec<XmlNode> = []
+    pub roots: Vec<u32> = []
+}
+
+/// Strips any namespace prefix (`prefix:local` -> `local`).
+pub fn xml_local_name(qname: str) -> str {
+    let colon_pos: Option<u64> = for i in 0..qname.len() {
+        if qname.byte(i) == ':' { break .Some(i) }
+    } else {
+        .None
+    }
+    if colon_pos is .Some(pos) && pos + 1u64 < qname.len() {
+        let tail: view str = qname[pos + 1u64..]
+        tail.to_owned()
+    } else {
+        qname.clone()
+    }
+}
+
+/// Returns the value of the first attribute matching `local_name` (exact case).
+pub fn XmlNode.attr_local(node: XmlNode, local_name: str) -> Option<view str> {
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].local_name == local_name {
+            return .Some(node.attrs[i].value)
+        }
+    }
+    .None
+}
+
+/// Returns the value of the first attribute matching `local_name` (ASCII case-insensitive).
+pub fn XmlNode.attr_local_ci(node: XmlNode, local_name: str) -> Option<view str> {
+    let want = typeo_core.ascii_lower(local_name)
+    for i in 0..node.attrs.len() {
+        if typeo_core.ascii_lower(node.attrs[i].local_name) == want {
+            return .Some(node.attrs[i].value)
+        }
+    }
+    .None
+}
+
+/// Returns the first root element index, if any.
+pub fn XmlDoc.root(doc: XmlDoc) -> Option<u32> {
+    if doc.roots.is_empty() { .None } else { .Some(doc.roots[0]) }
+}
+
+/// Borrows node `id` without cloning.
+pub fn XmlDoc.node_view(doc: XmlDoc, id: u32) -> Option<view XmlNode> {
+    doc.nodes.get_view(id.to_u64())
+}
+
+/// Returns child element indices of `parent_id` whose `local_tag` matches `local_tag` (exact).
+pub fn XmlDoc.children_named(doc: XmlDoc, parent_id: u32, local_tag: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(parent) = doc.nodes.get_view(parent_id.to_u64()) else { return out }
+    for cid in parent.children {
+        if doc.nodes.get_view(cid.to_u64()) is .Some(child) {
+            if child.local_tag == local_tag {
+                out.push(cid)
+            }
+        }
+    }
+    out
+}
+
+/// Returns child element indices of `parent_id` whose `local_tag` matches `local_tag` (ASCII CI).
+pub fn XmlDoc.children_named_ci(doc: XmlDoc, parent_id: u32, local_tag: str) -> Vec<u32> {
+    let want = typeo_core.ascii_lower(local_tag)
+    let out: Vec<u32> = []
+    let .Some(parent) = doc.nodes.get_view(parent_id.to_u64()) else { return out }
+    for cid in parent.children {
+        if doc.nodes.get_view(cid.to_u64()) is .Some(child) {
+            if typeo_core.ascii_lower(child.local_tag) == want {
+                out.push(cid)
+            }
+        }
+    }
+    out
+}
+
+/// Returns all element indices in document order matching `local_tag` (exact).
+pub fn XmlDoc.find_all_local(doc: XmlDoc, local_tag: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].local_tag == local_tag {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// Returns all element indices in document order matching `local_tag` (ASCII case-insensitive).
+pub fn XmlDoc.find_all_local_ci(doc: XmlDoc, local_tag: str) -> Vec<u32> {
+    let want = typeo_core.ascii_lower(local_tag)
+    let out: Vec<u32> = []
+    for i in 0..doc.nodes.len() {
+        if typeo_core.ascii_lower(doc.nodes[i].local_tag) == want {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// Encodes a valid Unicode scalar (`<= 0x10FFFF`, non-surrogate, non-zero) as UTF-8 bytes into `out`.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp == 0u32 || cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return false
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    true
+}
+
+/// Parses an unsigned decimal or hex numeric reference body into a `u32` scalar.
+priv fn parse_char_ref(body: [u8]) -> Option<u32> {
+    if body.len() == 0u64 { return .None }
+    let is_hex = body[0] == 'x' || body[0] == 'X'
+    let start: u64 = if is_hex { 1u64 } else { 0u64 }
+    if start >= body.len() { return .None }
+    let acc: u32 = 0u32
+    for i in start..body.len() {
+        let b = body[i]
+        let digit: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if is_hex && b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if is_hex && b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        let base: u32 = if is_hex { 16u32 } else { 10u32 }
+        if acc > 0x10_FFFFu32 / base { return .None }
+        let next = acc * base + digit
+        if next > 0x10_FFFFu32 { return .None }
+        acc = next
+    }
+    .Some(acc)
+}
+
+/// Unescapes standard XML 1.0 predefined entities and numeric character references.
+/// Unknown or malformed entity references are preserved verbatim.
+pub fn unescape_xml(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let first_amp = bytes.find_byte(0u64, n, '&')
+    if first_amp == n { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(bytes[0..first_amp])
+    let at: u64 = first_amp
+    while at < n {
+        if bytes[at] != '&' {
+            let next_amp = bytes.find_byte(at, n, '&')
+            out.push_bytes(bytes[at..next_amp])
+            at = next_amp
+            continue
+        }
+        let max_end = if at + 16u64 < n { at + 16u64 } else { n }
+        let semi = bytes.find_byte(at + 1u64, max_end, ';')
+        if semi < max_end {
+            let ent = bytes[at + 1u64..semi]
+            if ent.eq(b"amp") {
+                out.push_byte('&')
+                at = semi + 1u64
+                continue
+            } else if ent.eq(b"lt") {
+                out.push_byte('<')
+                at = semi + 1u64
+                continue
+            } else if ent.eq(b"gt") {
+                out.push_byte('>')
+                at = semi + 1u64
+                continue
+            } else if ent.eq(b"quot") {
+                out.push_byte('"')
+                at = semi + 1u64
+                continue
+            } else if ent.eq(b"apos") {
+                out.push_byte('\'')
+                at = semi + 1u64
+                continue
+            } else if ent.len() >= 2u64 && ent[0] == '#' {
+                if parse_char_ref(ent[1..ent.len()]) is .Some(cp) {
+                    if push_utf8_scalar(mut out, cp) {
+                        at = semi + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte('&')
+        at += 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Normalizes raw XML stream bytes (UTF-16LE/BE BOM or UTF-16LE `<` heuristic or UTF-8 BOM)
+/// into valid UTF-8 text.
+priv fn decode_xml_bytes(bytes: [u8]) -> str {
+    let n = bytes.len()
+    if n >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 {
+        return typeo_core.decode_utf16le_raw(bytes[2..n])
+    }
+    if n >= 2u64 && bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 {
+        let pairs = (n - 2u64) / 2u64
+        let units: Vec<u16> = Vec.with_capacity(pairs)
+        for i in 0..pairs {
+            units.push(std.bytes.load_u16_be(bytes, 2u64 + i * 2u64))
+        }
+        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+    }
+    if n >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        return std.text.from_utf8_lossy(bytes[3..n])
+    }
+    // Heuristic for BOM-less UTF-16LE XML (`<\0?\0` or `<\0[A-Za-z]\0` near start,
+    // including after an odd-length leading prefix such as 1-byte `0x56`).
+    let probe_lim = if n > 32u64 { 32u64 } else { n }
+    if probe_lim >= 4u64 {
+        let u16le_start: Option<u64> = for i in 0..probe_lim - 3u64 {
+            if bytes[i] == '<' && bytes[i + 1u64] == 0u8 && bytes[i + 3u64] == 0u8 {
+                let b2 = bytes[i + 2u64]
+                if b2 == '?' || (b2 >= 'A' && b2 <= 'Z') || (b2 >= 'a' && b2 <= 'z') {
+                    break .Some(i)
+                }
+            }
+        } else {
+            .None
+        }
+        if u16le_start is .Some(start) {
+            return typeo_core.decode_utf16le_raw(bytes[start..n])
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+@inline
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline
+priv fn is_xml_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == ':' || b >= 0x80u8
+}
+
+priv fn skip_ws(src: [u8], mut at: u64) {
+    let n = src.len()
+    while at < n && is_xml_ws(src[at]) {
+        at += 1u64
+    }
+}
+
+priv fn slice_eq(src: [u8], at: u64, lit: [u8]) -> bool {
+    if at > src.len() || src.len() - at < lit.len() { return false }
+    src[at..at + lit.len()].eq(lit)
+}
+
+priv fn read_name(src: [u8], mut at: u64) -> str {
+    let start = at
+    let n = src.len()
+    while at < n && is_xml_name_byte(src[at]) {
+        at += 1u64
+    }
+    std.text.from_utf8_lossy(src[start..at])
+}
+
+/// Parses XML bytes with default safety limits (depth 128, elements 100,000), automatically
+/// skipping any leading non-XML prefix bytes before the first `<`.
+pub fn parse_xml(stream: str, bytes: [u8]) -> XmlDoc fails { typeo_core.ParseError } {
+    parse_xml_with_options(stream, bytes, XmlOptions.default())?
+}
+
+/// Parses XML bytes with explicit depth and element limits.
+pub fn parse_xml_with_options(stream: str, bytes: [u8], options: XmlOptions) -> XmlDoc fails { typeo_core.ParseError } {
+    let text = decode_xml_bytes(bytes)
+    let src: [u8] = text
+    let n = src.len()
+    // §8 quirk: skip leading non-XML bytes (e.g., 0x56 tag byte) before the first `<`.
+    let at: u64 = src.find_byte(0u64, n, '<')
+    if at >= n {
+        fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: 0u64, detail: "no XML tag found" }
+    }
+
+    let doc = XmlDoc {}
+    let stack: Vec<u32> = []
+
+    while at < n {
+        if src[at] != '<' {
+            let next_lt = src.find_byte(at, n, '<')
+            if !stack.is_empty() {
+                let top_idx = stack[stack.len() - 1u64].to_u64()
+                let raw_text = std.text.from_utf8_lossy(src[at..next_lt])
+                let unescaped = unescape_xml(raw_text)
+                doc.nodes[top_idx].text.push(unescaped)
+            }
+            at = next_lt
+            continue
+        }
+
+        // Comment: <!-- ... -->
+        if slice_eq(src, at, b"<!--") {
+            let end_pos = src.find(at + 4u64, n, b"-->")
+            if end_pos >= n {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: at, detail: "unterminated comment" }
+            }
+            at = end_pos + 3u64
+            continue
+        }
+
+        // CDATA: <![CDATA[ ... ]]>
+        if slice_eq(src, at, b"<![CDATA[") {
+            let body_start = at + 9u64
+            let end_pos = src.find(body_start, n, b"]]>")
+            if end_pos >= n {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: at, detail: "unterminated CDATA" }
+            }
+            if !stack.is_empty() {
+                let top_idx = stack[stack.len() - 1u64].to_u64()
+                let raw_cd = std.text.from_utf8_lossy(src[body_start..end_pos])
+                doc.nodes[top_idx].text.push(raw_cd)
+            }
+            at = end_pos + 3u64
+            continue
+        }
+
+        // Processing instruction / XML declaration: <? ... ?>
+        if slice_eq(src, at, b"<?") {
+            let end_pos = src.find(at + 2u64, n, b"?>")
+            if end_pos >= n {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: at, detail: "unterminated processing instruction" }
+            }
+            at = end_pos + 2u64
+            continue
+        }
+
+        // Declaration / DOCTYPE: <! ... >
+        if slice_eq(src, at, b"<!") {
+            let p = at + 2u64
+            let bracket_depth: u64 = 0u64
+            let in_quote: u8 = 0u8
+            let closed = false
+            while p < n {
+                let b = src[p]
+                if in_quote != 0u8 {
+                    if b == in_quote { in_quote = 0u8 }
+                } else if b == '"' || b == '\'' {
+                    in_quote = b
+                } else if b == '[' {
+                    bracket_depth += 1u64
+                } else if b == ']' && bracket_depth > 0u64 {
+                    bracket_depth -= 1u64
+                } else if b == '>' && bracket_depth == 0u64 {
+                    at = p + 1u64
+                    closed = true
+                    break
+                }
+                p += 1u64
+            }
+            if !closed {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: at, detail: "unterminated declaration" }
+            }
+            continue
+        }
+
+        // Closing tag: </name>
+        if slice_eq(src, at, b"</") {
+            let tag_off = at
+            at += 2u64
+            skip_ws(src, mut at)
+            let close_name = read_name(src, mut at)
+            skip_ws(src, mut at)
+            if at >= n || src[at] != '>' {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: tag_off, detail: "expected '>' in closing tag" }
+            }
+            at += 1u64
+            if stack.is_empty() {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: tag_off, detail: "unexpected closing tag '</$close_name>'" }
+            }
+            let top_id = stack[stack.len() - 1u64]
+            let open_tag = doc.nodes[top_id.to_u64()].tag.clone()
+            let close_local = xml_local_name(close_name)
+            if open_tag != close_name && doc.nodes[top_id.to_u64()].local_tag != close_local {
+                fail typeo_core.ParseError.InvalidXml {
+                    stream: stream.clone(),
+                    offset: tag_off,
+                    detail: "mismatched closing tag '</$close_name>' for '<$open_tag>'",
+                }
+            }
+            stack.truncate(stack.len() - 1u64)
+            continue
+        }
+
+        // Opening or self-closing tag: <name attr="val" ... [/]>
+        let tag_off = at
+        at += 1u64
+        let tag_name = read_name(src, mut at)
+        if tag_name.is_empty() {
+            fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: tag_off, detail: "empty tag name" }
+        }
+        if doc.nodes.len() >= options.max_elements {
+            fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: tag_off, detail: "XML element limit exceeded" }
+        }
+        if stack.len() >= options.max_depth {
+            fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: tag_off, detail: "XML nesting depth limit exceeded" }
+        }
+
+        let attrs: Vec<XmlAttr> = []
+        let self_closing = false
+        let tag_done = false
+        while at < n {
+            skip_ws(src, mut at)
+            if at >= n { break }
+            if src[at] == '>' {
+                at += 1u64
+                tag_done = true
+                break
+            }
+            if slice_eq(src, at, b"/>") {
+                at += 2u64
+                self_closing = true
+                tag_done = true
+                break
+            }
+            let attr_off = at
+            let attr_name = read_name(src, mut at)
+            if attr_name.is_empty() {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: attr_off, detail: "expected attribute name" }
+            }
+            skip_ws(src, mut at)
+            if at >= n || src[at] != '=' {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: attr_off, detail: "expected '=' after attribute '$attr_name'" }
+            }
+            at += 1u64
+            skip_ws(src, mut at)
+            if at >= n || (src[at] != '"' && src[at] != '\'') {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: at, detail: "expected quoted value for attribute '$attr_name'" }
+            }
+            let quote = src[at]
+            at += 1u64
+            let val_start = at
+            let val_end = src.find_byte(val_start, n, quote)
+            if val_end >= n {
+                fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: val_start, detail: "unterminated attribute value" }
+            }
+            let raw_val = std.text.from_utf8_lossy(src[val_start..val_end])
+            let val = unescape_xml(raw_val)
+            let local_attr = xml_local_name(attr_name)
+            attrs.push(XmlAttr { name: move attr_name, local_name: move local_attr, value: move val })
+            at = val_end + 1u64
+        }
+        if !tag_done {
+            fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: tag_off, detail: "unterminated start tag '<$tag_name>'" }
+        }
+
+        let local_tag = xml_local_name(tag_name)
+        let node_id: u32 = doc.nodes.len().to_u32()
+        doc.nodes.push(XmlNode { tag: move tag_name, local_tag: move local_tag, attrs: move attrs })
+        if stack.is_empty() {
+            doc.roots.push(node_id)
+        } else {
+            let parent_idx = stack[stack.len() - 1u64].to_u64()
+            doc.nodes[parent_idx].children.push(node_id)
+        }
+        if !self_closing {
+            stack.push(node_id)
+        }
+    }
+
+    if !stack.is_empty() {
+        let open_id = stack[stack.len() - 1u64].to_u64()
+        let open_tag = doc.nodes[open_id].tag.clone()
+        fail typeo_core.ParseError.InvalidXml { stream: stream.clone(), offset: n, detail: "unclosed XML element '<$open_tag>'" }
+    }
+    doc
+}

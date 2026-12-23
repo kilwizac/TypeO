@@ -1,0 +1,159 @@
+namespace typeo_sw
+
+test "detect_version reads _MO_VERSION, Header2 UTF-16LE, and OLE AppName" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("_MO_VERSION_17000/Contents/Config-0", [0u8], false)
+    a.add_stream("_MO_VERSION_8000/Header", [0u8], false)
+    let diag = typeo_core.DiagnosticLog.new()
+    let empty_ole: [typeo_core.PropertySet; 0] = []
+    let v = detect_version(a, empty_ole, mut diag)
+    assert v.build_code == 17000u32
+    assert v.major_year == 2024u32
+
+    // Legacy Header2 with UTF-16LE "SOLIDWORKS 2021 SP3"
+    let legacy = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.Ole2V3)
+    let u16s = std.utf16.utf8_to_utf16("SOLIDWORKS 2021 SP3")
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(0u32)
+    for u in u16s { w.push_u16_le(u) }
+    w.push_u16_le(0u16)
+    legacy.add_stream("Header2", w.into_vec(), false)
+    let v2 = detect_version(legacy, empty_ole, mut diag)
+    assert v2.major_year == 2021u32
+    assert v2.raw_string.starts_with("SOLIDWORKS 2021")
+}
+
+test "extract_thumbnail skips leading wrapper bytes before PNG signature and trims after IEND" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    let raw = std.bytes.Writer.new()
+    // 8 wrapper bytes before PNG header
+    raw.push_bytes([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+    // Minimal PNG signature + fake IHDR bytes + IEND chunk
+    raw.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    raw.push_bytes([0x00u8, 0x00u8, 0x00u8, 0x0Du8])
+    raw.push_bytes([0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8])
+    // 4 trailing garbage bytes
+    raw.push_bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    a.add_stream("PreviewPNG", raw.into_vec(), false)
+
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(thumb) = extract_thumbnail(a, 0u32, mut diag) else { assert false; return }
+    assert thumb.format == typeo_core.ThumbnailFormat.Png
+    assert thumb.bytes.len() == 20u64
+    assert thumb.bytes[0] == 0x89u8 && thumb.bytes[1] == 0x50u8
+    assert thumb.bytes[19] == 0x82u8
+    assert diag.len() == 1u64
+    assert diag.entries[0].code == "sw.preview_wrapper_skipped"
+}
+
+test "parse_material_tree parses leading-byte XML material, RGBA, PBR, and density" {
+    let raw: Vec<u8> = [0x56u8]
+    raw.append_copy(b"<materials><classification name=\"Aluminum Alloys\">")
+    raw.append_copy(b"<material name=\"6061-T6\" database=\"solidworks materials.sldmat\">")
+    raw.append_copy(b"<shaders><pwshader2 rgb=\"192 204 214\" transparency=\"0.1\" reflectivity=\"0.85\" shininess=\"0.75\"/></shaders>")
+    raw.append_copy(b"<physicalproperties><DENS value=\"2700.0\"/></physicalproperties>")
+    raw.append_copy(b"</material></classification></materials>")
+
+    let diag = typeo_core.DiagnosticLog.new()
+    let mats = parse_material_tree(raw.view_of(), mut diag)
+    assert mats.len() == 1u64
+    assert mats[0].name == "6061-T6"
+    assert mats[0].database == "solidworks materials.sldmat"
+    assert mats[0].density_kg_m3 == .Some(2700.0f64)
+    assert (mats[0].color_rgba.a.to_f64() - 0.9f64).abs() < 1.0e-5f64
+    assert (mats[0].metallic.to_f64() - 0.85f64).abs() < 1.0e-5f64
+    assert (mats[0].roughness.to_f64() - 0.25f64).abs() < 1.0e-5f64
+}
+
+test "dual-era XML docProps merge cleanly with OLE PropertySets and mass properties" {
+    let diag = typeo_core.DiagnosticLog.new()
+    let meta = typeo_core.DocumentMeta.new(typeo_core.SwFileKind.Part, typeo_core.ContainerKind.ModernSw)
+
+    let core_xml = "<cp:coreProperties><dc:title>Bracket</dc:title><dc:creator>Ada</dc:creator></cp:coreProperties>"
+    parse_core_xml(core_xml, mut meta, mut diag)
+    assert meta.title == .Some("Bracket")
+    assert meta.author == .Some("Ada")
+
+    let custom_xml = "<Properties><propertySection name=\"UserDefinedProperties\"><property name=\"PartNo\"><vt:lpwstr>BRK-100</vt:lpwstr></property><property name=\"Rev\"><vt:i4>3</vt:i4></property><property name=\"Released\"><vt:bool>true</vt:bool></property></propertySection></Properties>"
+    let cprops = parse_custom_properties_xml("docProps/custom.xml", custom_xml, .None, mut diag)
+    assert cprops.len() == 3u64
+    assert cprops[0].value == typeo_core.PropertyValue.Text("BRK-100")
+    assert cprops[1].value == typeo_core.PropertyValue.Int(3i64)
+    assert cprops[2].value == typeo_core.PropertyValue.Bool(true)
+    for p in move cprops { meta.custom_properties.push(move p) }
+
+    let info_xml = "<Properties><property name=\"SW-Configuration Name\"><vt:lpwstr>Machined</vt:lpwstr></property><property name=\"SW-MassProperties\"><vt:lpwstr>0.01 0.02 0.03 0.0005 0.04 1.35 0.001 0.002 0.003 0 0 0 0 0</vt:lpwstr></property></Properties>"
+    let (cfg_opt, mass_opt, _) = parse_sw_info_xml(info_xml, mut diag)
+    assert cfg_opt == .Some("Machined")
+    let .Some(mp) = mass_opt else { assert false; return }
+    assert mp.cog == typeo_core.Vec3.new(0.01f64, 0.02f64, 0.03f64)
+    assert mp.mass_kg == 1.35f64
+
+    // Merge OLE SummaryInformation + UserDefinedProperties (XML title kept, OLE subject & custom added)
+    let sum_ps = typeo_core.PropertySet.new("{F29F85E0-4FF9-1068-AB91-08002B27B3D9}", 1252u32)
+    sum_ps.push(typeo_core.PropertyEntry { id: 2u32, value: typeo_core.PropertyValue.Text("OldTitle") })
+    sum_ps.push(typeo_core.PropertyEntry { id: 3u32, value: typeo_core.PropertyValue.Text("Chassis") })
+    let usr_ps = typeo_core.PropertySet.new("{D5CDD505-2E9C-101B-9397-08002B2CF9AE}", 1252u32)
+    usr_ps.push(typeo_core.PropertyEntry { id: 2u32, name: .Some("PartNo"), value: typeo_core.PropertyValue.Text("STALE") })
+    usr_ps.push(typeo_core.PropertyEntry { id: 3u32, name: .Some("Vendor"), value: typeo_core.PropertyValue.Text("Acme") })
+
+    let ole_sets: Vec<typeo_core.PropertySet> = [move sum_ps, move usr_ps]
+    merge_ole_properties(ole_sets.view_of(), mut meta)
+    assert meta.title == .Some("Bracket")
+    assert meta.subject == .Some("Chassis")
+    assert meta.custom_properties.len() == 4u64
+    assert meta.custom_properties[0].value == typeo_core.PropertyValue.Text("BRK-100")
+    assert meta.custom_properties[3].name == "Vendor"
+}
+
+test "multi-config discovery, KeyWords SourceIndex, Cutlist XML, and Preview BMP fallback" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.Ole2V3)
+    a.add_stream("Contents/Config-0-Partition", [], false)
+    a.add_stream("Contents/Config-1-Partition", [], false)
+
+    let kw: Vec<u8> = [0x56u8]
+    kw.push_bytes(b"<Keywords><Configuration id=\"0\" SourceIndex=\"0\"/><Configuration id=\"1\" SourceIndex=\"2\"/></Keywords>")
+    a.add_stream("swXmlContents/KeyWords", move kw, false)
+
+    let cl = "<CutList><Configuration Name=\"Weldment-A\"><Feature Name=\"Tube-1\"><CustomProperty Name=\"QUANTITY\">4</CustomProperty></Feature></Configuration></CutList>"
+    a.add_stream("docProps/Config-0-Cutlist-Properties.xml", std.bytes.of_str(cl), false)
+
+    let c1_props = "<Properties><propertySection name=\"UserDefinedProperties\"><property name=\"Configuration\"><vt:lpwstr>HeavyDuty</vt:lpwstr></property><property name=\"Finish\"><vt:lpwstr>Anodized</vt:lpwstr></property></propertySection></Properties>"
+    a.add_stream("docProps/Config-1-Properties.xml", std.bytes.of_str(c1_props), false)
+
+    // Legacy Preview with BMP signature after 2 wrapper bytes
+    let bmp: Vec<u8> = [0x00u8, 0x00u8, 0x42u8, 0x4Du8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    a.add_stream("Preview", move bmp, false)
+
+    let diag = typeo_core.DiagnosticLog.new()
+    let empty_comp: [(u32, str); 0] = []
+    let (cfgs, cprops, active) = discover_configurations(a, empty_comp, .None, mut diag)
+    assert cfgs.len() == 2u64
+    assert cfgs[0].name == "Weldment-A" && cfgs[0].source_index == .Some(0u32)
+    assert cfgs[1].name == "HeavyDuty" && cfgs[1].source_index == .Some(2u32)
+    assert active == .Some("Weldment-A")
+    assert cprops.len() == 2u64
+    assert detect_file_kind(a, "unknown_no_ext") == typeo_core.SwFileKind.Part
+
+    let .Some(thumb) = extract_thumbnail(a, 0u32, mut diag) else { assert false; return }
+    assert thumb.format == typeo_core.ThumbnailFormat.Bmp
+    assert thumb.bytes.len() == 14u64
+    assert thumb.bytes[0] == 'B' && thumb.bytes[1] == 'M'
+}
+
+test "detect_version handles binary Header2 with high bytes straddling offset 48 without utf8_boundary trap" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.Ole2V3)
+    // "SolidWorks 2024 " (16B) + 31 ASCII spaces = 47B, followed by [0xFF, 0xFE] which
+    // expand to 3-byte U+FFFD straddling offset p + 48 in from_utf8_lossy.
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"SolidWorks 2024 ")
+    for _ in 0..31u64 { w.push_u8(' ') }
+    w.push_bytes([0xFFu8, 0xFEu8, 0x80u8, 0x00u8])
+    a.add_stream("Header2", w.into_vec(), false)
+
+    let diag = typeo_core.DiagnosticLog.new()
+    let empty_ole: [typeo_core.PropertySet; 0] = []
+    let v = detect_version(a, empty_ole, mut diag)
+    assert v.major_year == 2024u32
+    assert v.raw_string == "SolidWorks 2024"
+}

@@ -1,0 +1,113 @@
+namespace typeo_sw
+
+test "parse_xml skips leading non-XML prefix bytes and handles entities, comments, and CDATA" {
+    // Prefix with 0x56 tag byte (swXmlContents quirk) + UTF-8 XML
+    let raw: Vec<u8> = [0x56u8, 0x00u8, 0x01u8]
+    raw.append_copy(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    raw.append_copy(b"<!DOCTYPE root [ <!ELEMENT root ANY> ]>\n")
+    raw.append_copy(b"<!-- comment ignored -->\n")
+    raw.append_copy(b"<ns:Root attr=\"A &amp; B &lt;3&gt; &quot;ok&quot; &#65;&#x42;\">")
+    raw.append_copy(b"<Child empty=\"yes\" /><Data><![CDATA[raw <tag> &amp; kept]]></Data>")
+    raw.append_copy(b"</ns:Root>")
+
+    let doc = parse_xml("test.xml", raw.view_of())?
+    let .Some(rid) = doc.root() else { assert false; return }
+    let .Some(rnode) = doc.node_view(rid) else { assert false; return }
+    assert rnode.tag == "ns:Root"
+    assert rnode.local_tag == "Root"
+    assert rnode.attr_local("attr") == .Some("A & B <3> \"ok\" AB")
+
+    let kids = doc.children_named(rid, "Child")
+    assert kids.len() == 1u64
+    let .Some(cnode) = doc.node_view(kids[0]) else { assert false; return }
+    assert cnode.attr_local("empty") == .Some("yes")
+
+    let data_kids = doc.children_named(rid, "Data")
+    assert data_kids.len() == 1u64
+    let .Some(dnode) = doc.node_view(data_kids[0]) else { assert false; return }
+    assert dnode.text == "raw <tag> &amp; kept"
+}
+
+test "parse_xml decodes UTF-16LE BOM and BOM-less UTF-16LE XML" {
+    let xml_str = "<Doc name=\"Bolt\"><Val>42</Val></Doc>"
+    let u16s = std.utf16.utf8_to_utf16(xml_str)
+
+    let with_bom = std.bytes.Writer.new()
+    with_bom.push_u8(0xFFu8)
+    with_bom.push_u8(0xFEu8)
+    for u in u16s {
+        with_bom.push_u16_le(u)
+    }
+    let bom_bytes = with_bom.into_vec()
+    let d1 = parse_xml("bom.xml", bom_bytes.view_of())?
+    let .Some(r1) = d1.root() else { assert false; return }
+    let .Some(n1) = d1.node_view(r1) else { assert false; return }
+    assert n1.local_tag == "Doc"
+    assert n1.attr_local("name") == .Some("Bolt")
+
+    // BOM-less UTF-16LE
+    let d2 = parse_xml("nobom.xml", bom_bytes.view_of()[2..bom_bytes.len()])?
+    let .Some(r2) = d2.root() else { assert false; return }
+    let vals = d2.children_named(r2, "Val")
+    assert vals.len() == 1u64
+    let .Some(vn) = d2.node_view(vals[0]) else { assert false; return }
+    assert vn.text == "42"
+
+    // Odd 1-byte 0x56 leading prefix before BOM-less UTF-16LE XML
+    let odd_prefixed = std.bytes.Writer.new()
+    odd_prefixed.push_u8(0x56u8)
+    odd_prefixed.push_bytes(bom_bytes.view_of()[2..bom_bytes.len()])
+    let d3 = parse_xml("odd_u16le.xml", odd_prefixed.into_vec().view_of())?
+    let .Some(r3) = d3.root() else { assert false; return }
+    let .Some(n3) = d3.node_view(r3) else { assert false; return }
+    assert n3.local_tag == "Doc"
+    assert n3.attr_local("name") == .Some("Bolt")
+}
+
+test "parse_xml enforces depth cap, element cap, and tag matching" {
+    let nested = "<a><b><c><d/></c></b></a>"
+    let depth_err = try {
+        let _ = parse_xml_with_options("d.xml", nested, XmlOptions { max_depth: 2u64, max_elements: 100u64 })?
+        false
+    } catch {
+        typeo_core.ParseError.InvalidXml { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert depth_err
+
+    let elem_err = try {
+        let _ = parse_xml_with_options("e.xml", nested, XmlOptions { max_depth: 16u64, max_elements: 2u64 })?
+        false
+    } catch {
+        typeo_core.ParseError.InvalidXml { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert elem_err
+
+    let mismatch_err = try {
+        let _ = parse_xml("m.xml", "<a></b>")?
+        false
+    } catch {
+        typeo_core.ParseError.InvalidXml { .. } => true,
+        typeo_core.ParseError.UnexpectedEof { .. }
+        | typeo_core.ParseError.MalformedStream { .. }
+        | typeo_core.ParseError.UnsupportedFormat { .. }
+        | typeo_core.ParseError.UnsupportedSchema { .. }
+        | typeo_core.ParseError.InvalidUtf16 { .. }
+        | typeo_core.ParseError.MissingRequiredStream { .. }
+        | typeo_core.ParseError.EntityNotFound { .. } => false,
+    }
+    assert mismatch_err
+}

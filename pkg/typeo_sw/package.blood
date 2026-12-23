@@ -4,6 +4,5 @@ Package {
     caps: []
     deps: [
         Dep { name: "typeo_core" }
-        Dep { name: "typeo_container" }
     ]
 }

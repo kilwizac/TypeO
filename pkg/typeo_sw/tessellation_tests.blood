@@ -1,0 +1,130 @@
+namespace typeo_sw
+
+priv fn push_f32_le(mut w: std.bytes.Writer, v: f32) {
+    w.push_u32_le(v.to_bits())
+}
+
+/// Synthesizes a valid `uoTempFaceTessData_c` 6-descriptor table with 2 strips (L0=3, L1=4 -> V=7, E=10).
+priv fn build_synthetic_face_tess(part_label: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // Preceding MFC length-prefixed part name
+    let u16s = std.utf16.utf8_to_utf16(part_label)
+    w.push_bytes([0xFFu8, 0xFEu8, 0xFFu8, u16s.len().to_u8()])
+    for u in u16s { w.push_u16_le(u) }
+    // Class marker + 4 filler bytes
+    w.push_bytes(b"uoTempFaceTessData_c")
+    w.push_u32_le(0u32)
+
+    // Desc 0: strip_lengths = [3, 4] (V=7, E=(2*3-2)+(2*4-2)=4+6=10)
+    w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(2u32)
+    w.push_u32_le(3u32); w.push_u32_le(4u32)
+
+    // Desc 1: 7 vertices (f32x3 LE)
+    w.push_u32_le(12u32); w.push_u32_le(100u32); w.push_u32_le(2u32); w.push_u32_le(7u32)
+    // Strip 0: triangle (0,0,0), (1,0,0), (0,1,0)
+    push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32)
+    push_f32_le(mut w, 1.0f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32)
+    push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 1.0f32); push_f32_le(mut w, 0.0f32)
+    // Strip 1: quad strip of 4 vertices (2 triangles)
+    push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 1.0f32)
+    push_f32_le(mut w, 1.0f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 1.0f32)
+    push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 1.0f32); push_f32_le(mut w, 1.0f32)
+    push_f32_le(mut w, 1.0f32); push_f32_le(mut w, 1.0f32); push_f32_le(mut w, 1.0f32)
+
+    // Desc 2: 7 normals (+Z)
+    w.push_u32_le(12u32); w.push_u32_le(100u32); w.push_u32_le(2u32); w.push_u32_le(7u32)
+    for _ in 0..7u64 {
+        push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 0.0f32); push_f32_le(mut w, 1.0f32)
+    }
+
+    // Desc 3: 10 endpoint_params
+    w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(10u32)
+    for k in 0..10u64 {
+        push_f32_le(mut w, k.to_f32() * 0.1f32)
+    }
+
+    // Desc 4: strip_endpoint_counts = [4, 6]
+    w.push_u32_le(4u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(2u32)
+    w.push_u32_le(4u32); w.push_u32_le(6u32)
+
+    // Desc 5: 10 endpoint_flags
+    w.push_u32_le(1u32); w.push_u32_le(8u32); w.push_u32_le(2u32); w.push_u32_le(10u32)
+    for _ in 0..10u64 { w.push_u8(1u8) }
+
+    w.into_vec()
+}
+
+test "uoTempFaceTessData_c 6-descriptor table unpacks strips with alternating winding and FaceSpans" {
+    let raw = build_synthetic_face_tess("Bracket.SLDPRT")
+    let diag = typeo_core.DiagnosticLog.new()
+    let meshes = decode_face_tess_tables(raw.view_of(), "FaceTessellations", mut diag)
+    assert meshes.len() == 1u64
+    let m = meshes[0].clone()
+    assert m.name == "Bracket"
+    assert m.vertex_count() == 7u64
+    assert m.triangle_count() == 3u64
+    assert m.validate()
+    assert m.face_spans.len() == 2u64
+    assert m.face_spans[0].start_index == 0u32 && m.face_spans[0].index_count == 3u32
+    assert m.face_spans[1].start_index == 3u32 && m.face_spans[1].index_count == 6u32
+
+    // Strip 0: (0, 1, 2)
+    assert m.indices[0] == 0u32 && m.indices[1] == 1u32 && m.indices[2] == 2u32
+    // Strip 1: even (3, 4, 5), odd swapped (4, 6, 5)
+    assert m.indices[3] == 3u32 && m.indices[4] == 4u32 && m.indices[5] == 5u32
+    assert m.indices[6] == 4u32 && m.indices[7] == 6u32 && m.indices[8] == 5u32
+}
+
+test "DisplayLists__ZLB inflates zlib-framed modern and legacy meshes with diagnostics" {
+    // 1. Zlib-wrapped uoTempFaceTessData_c with 4-byte LE size prefix
+    let inner = build_synthetic_face_tess("Plate.SLDPRT")
+    let z = std.compress.deflate.deflate_zlib(inner.view_of())
+    let prefixed = std.bytes.Writer.new()
+    prefixed.push_u32_le(inner.len().to_u32())
+    prefixed.push_bytes(z.view_of())
+
+    let diag1 = typeo_core.DiagnosticLog.new()
+    let m1 = decode_display_list_stream("Contents/DisplayLists__ZLB", prefixed.into_vec().view_of(), mut diag1)
+    assert m1.len() == 1u64
+    assert m1[0].triangle_count() == 3u64
+
+    // 2. Classic legacy MFC header + indexed block fallback triggers warning diagnostics
+    let leg = std.bytes.Writer.new()
+    // MFC class descriptor: FF FF <ver=7> <len=12> "moBodyDisp_c"
+    leg.push_bytes([0xFFu8, 0xFFu8])
+    leg.push_u16_le(7u16)
+    leg.push_u16_le(12u16)
+    leg.push_bytes(b"moBodyDisp_c")
+    // Align to 4B boundary (18 + 2 = 20)
+    leg.push_u16_le(0u16)
+    // vcount = 3
+    leg.push_u32_le(3u32)
+    push_f32_le(mut leg, 0.0f32); push_f32_le(mut leg, 0.0f32); push_f32_le(mut leg, 0.0f32)
+    push_f32_le(mut leg, 0.1f32); push_f32_le(mut leg, 0.0f32); push_f32_le(mut leg, 0.0f32)
+    push_f32_le(mut leg, 0.0f32); push_f32_le(mut leg, 0.1f32); push_f32_le(mut leg, 0.0f32)
+    // ncount = 3
+    leg.push_u32_le(3u32)
+    for _ in 0..3u64 {
+        push_f32_le(mut leg, 0.0f32); push_f32_le(mut leg, 0.0f32); push_f32_le(mut leg, 1.0f32)
+    }
+    // icount = 3
+    leg.push_u32_le(3u32)
+    leg.push_u32_le(0u32); leg.push_u32_le(1u32); leg.push_u32_le(2u32)
+    let z_leg = std.compress.deflate.deflate_zlib(leg.into_vec().view_of())
+
+    let diag2 = typeo_core.DiagnosticLog.new()
+    let m2 = decode_display_list_stream("Contents/DisplayLists__ZLB", z_leg.view_of(), mut diag2)
+    assert m2.len() == 1u64
+    assert m2[0].triangle_count() == 1u64
+    assert diag2.warning_count() == 2u64
+}
+
+test "uoTempFaceTessData_c rejects corrupted Desc4 endpoint cross-invariant" {
+    let corrupted = build_synthetic_face_tess("Bad.SLDPRT")
+    // Corrupt the last u32 of Desc4 payload (right before Desc5: 16B hdr + 10B payload = 26B from end)
+    let bad_off = corrupted.len() - 30u64
+    corrupted[bad_off] = 99u8
+    let diag = typeo_core.DiagnosticLog.new()
+    let meshes = decode_face_tess_tables(corrupted.view_of(), "FaceTessellations", mut diag)
+    assert meshes.is_empty()
+}

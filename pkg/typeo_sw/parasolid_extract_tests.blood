@@ -1,0 +1,97 @@
+namespace typeo_sw
+
+priv fn build_guid_blob_multi(chunk1: [u8], chunk2: [u8]) -> Vec<u8> {
+    let z1 = std.compress.deflate.deflate_zlib(chunk1)
+    let z2 = std.compress.deflate.deflate_zlib(chunk2)
+    let body_size: u32 = (16u64 + 8u64 + z1.len() + 8u64 + z2.len()).to_u32()
+    let w = std.bytes.Writer.new()
+    // Optional preceding MFC body label + BlobSize u32 LE
+    w.push_bytes([0x00u8, 0x00u8])
+    w.push_u32_le(body_size)
+    w.push_bytes(PARASOLID_BLOB_GUID)
+    w.push_u32_le(chunk1.len().to_u32())
+    w.push_u32_le(z1.len().to_u32())
+    w.push_bytes(z1.view_of())
+    w.push_u32_le(chunk2.len().to_u32())
+    w.push_u32_le(z2.len().to_u32())
+    w.push_bytes(z2.view_of())
+    w.into_vec()
+}
+
+test "GUID multi-chunk zlib Parasolid extraction concatenates chunks and skips deltas" {
+    let part_a = b"PS\x00\x00\x00\x1CParasolid (partition) v36.0 "
+    let part_b = b"SCH_3600000_36000_13006_PAYLOAD_TAIL"
+    let blob1 = build_guid_blob_multi(part_a, part_b)
+
+    // Second GUID blob is a (deltas) stream which must be skipped with info diagnostic
+    let delta_raw = b"PS\x00\x00\x00\x19Parasolid (deltas) v36.0!"
+    let z_delta = std.compress.deflate.deflate_zlib(delta_raw)
+    let w = std.bytes.Writer.new()
+    w.push_bytes(blob1.view_of())
+    w.push_u32_le((16u64 + 8u64 + z_delta.len()).to_u32())
+    w.push_bytes(PARASOLID_BLOB_GUID)
+    w.push_u32_le(delta_raw.len().to_u32())
+    w.push_u32_le(z_delta.len().to_u32())
+    w.push_bytes(z_delta.view_of())
+    let stream_data = w.into_vec()
+
+    let diag = typeo_core.DiagnosticLog.new()
+    let blobs = extract_parasolid_from_stream("Contents/Config-0-Partition", "Default", stream_data.view_of(), PARASOLID_MAX_OUT, mut diag)
+    assert blobs.len() == 1u64
+    assert !blobs[0].is_text
+    assert blobs[0].bytes.len() == part_a.len() + part_b.len()
+    assert blobs[0].bytes.view_of()[0..part_a.len()].eq(part_a)
+    assert blobs[0].bytes.view_of()[part_a.len()..blobs[0].bytes.len()].eq(part_b)
+    assert diag.len() == 1u64 && diag.entries[0].code == "sw.parasolid_deltas_skipped"
+}
+
+test "LocalBodies mandatory fallback triggers when Config-0-Partition is empty" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    // Empty Partition (typical of imported STEP/IGES vendor part)
+    a.add_stream("Contents/Config-0-Partition", [], false)
+    // GhostPartition must be ignored
+    a.add_stream("Contents/Config-0-GhostPartition", b"PS\x00\x00ghost_body_ignore", false)
+    // Real imported part body lives in LocalBodies
+    let body_raw = b"PS\x00\x00\x00\x16TRANSMIT FILE created!"
+    let z_body = std.compress.deflate.deflate_zlib(body_raw)
+    let w = std.bytes.Writer.new()
+    w.push_u32_le((16u64 + 8u64 + z_body.len()).to_u32())
+    w.push_bytes(PARASOLID_BLOB_GUID)
+    w.push_u32_le(body_raw.len().to_u32())
+    w.push_u32_le(z_body.len().to_u32())
+    w.push_bytes(z_body.view_of())
+    a.add_stream("Contents/Config-0-FeatureBodies/LocalBodies", w.into_vec(), false)
+
+    let cfgs: [ConfigInfo; 1] = [ConfigInfo { index: 0u32, name: "Default" }]
+    let diag = typeo_core.DiagnosticLog.new()
+    let blobs = extract_parasolid_blobs(a, cfgs, mut diag)
+    assert blobs.len() == 1u64
+    assert blobs[0].source_stream == "Contents/Config-0-FeatureBodies/LocalBodies"
+    assert blobs[0].bytes.view_of().eq(body_raw)
+}
+
+test "raw uncompressed PS\\0\\0, ASCII ** transmit, and max_out zip-bomb guard" {
+    let diag = typeo_core.DiagnosticLog.new()
+    let raw_bin = b"PS\x00\x00\x00\x05hello"
+    let b1 = extract_parasolid_from_stream("Config-0", "Default", raw_bin, PARASOLID_MAX_OUT, mut diag)
+    assert b1.len() == 1u64 && !b1[0].is_text
+
+    let raw_txt = b"**ABCDEFGHIJKLMNOPQRSTUVWXYZ\nPART1;SCH=SCH_13006;\n**END_OF_HEADER\n"
+    let b2 = extract_parasolid_from_stream("Config-0", "Default", raw_txt, PARASOLID_MAX_OUT, mut diag)
+    assert b2.len() == 1u64 && b2[0].is_text
+
+    // Zip-bomb cap: 200-byte payload rejected when max_out == 32
+    let big_payload: Vec<u8> = Vec.filled(200u64, 0x41u8)
+    big_payload[0] = 'P'
+    big_payload[1] = 'S'
+    let z_big = std.compress.deflate.deflate_zlib(big_payload.view_of())
+    let w = std.bytes.Writer.new()
+    w.push_u32_le((16u64 + 8u64 + z_big.len()).to_u32())
+    w.push_bytes(PARASOLID_BLOB_GUID)
+    w.push_u32_le(200u32)
+    w.push_u32_le(z_big.len().to_u32())
+    w.push_bytes(z_big.view_of())
+    let capped = extract_parasolid_from_stream("bomb", "Default", w.into_vec().view_of(), 32u64, mut diag)
+    assert capped.is_empty()
+    assert diag.warning_count() >= 1u64
+}

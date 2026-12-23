@@ -1,0 +1,95 @@
+namespace typeo_sw
+
+test "COMPINSTANCETREE handles nested sub-assemblies, missing swSuppressed quirk, and 16-double swTransform" {
+    let raw: Vec<u8> = [0x56u8]
+    raw.append_copy(b"<swSolidWorks>")
+    raw.append_copy(b"<swHeader>")
+    raw.append_copy(b"<swFile id=\"f0\" swPath=\"C:\\CAD\\Robot\\TopAsm.SLDASM\" />")
+    raw.append_copy(b"<swFile id=\"f1\" swPath=\"C:\\CAD\\Robot\\Sub\\Arm.SLDASM\" />")
+    raw.append_copy(b"<swFile id=\"f2\" swPath=\"C:\\CAD\\Robot\\Parts\\Bracket.SLDPRT\" />")
+    raw.append_copy(b"<swFile id=\"f3\" swPath=\"C:\\CAD\\Robot\\Parts\\OptionalCap.SLDPRT\" />")
+    raw.append_copy(b"</swHeader>")
+    raw.append_copy(b"<swModelList>")
+    // Sub-assembly listed first with swConfigurationId="0" to test top_file_id disambiguation!
+    raw.append_copy(b"<swModel id=\"m1\" swFileRef=\"f1\" swConfigurationId=\"0\" swConfigurationName=\"Default\">")
+    raw.append_copy(b"<swReference swName=\"Bracket-1\" swModelRef=\"m2\" swConfigurationName=\"Default\" swSuppressed=\"NO\" swHidden=\"NO\" swExcludeFromBOM=\"NO\" swTransform=\"1 0 0 0 1 0 0 0 1 0.1 0.2 0.3 1 0 0 0\" />")
+    raw.append_copy(b"</swModel>")
+    raw.append_copy(b"<swModel id=\"m0\" swFileRef=\"f0\" swConfigurationId=\"0\" swConfigurationName=\"MainCfg\" swMostRecentConfiguration=\"YES\">")
+    raw.append_copy(b"<swReference swName=\"Arm-1\" swModelRef=\"m1\" swSuppressed=\"NO\" swTransform=\"0 1 0 -1 0 0 0 0 1 0.5 0.0 0.0 1 0 0 0\" />")
+    raw.append_copy(b"<swReference swName=\"Bracket-2\" swModelRef=\"m2\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 1 0 0 0 1 0.0 0.0 0.25 1 0 0 0\" />")
+    // Abbreviated suppressed component (NO swSuppressed attribute -> MUST be treated as suppressed!)
+    raw.append_copy(b"<swReference swName=\"OptionalCap-1\" swModelRef=\"m3\" />")
+    raw.append_copy(b"</swModel>")
+    raw.append_copy(b"<swModel id=\"m2\" swFileRef=\"f2\" swConfigurationId=\"0\" swConfigurationName=\"Default\" />")
+    raw.append_copy(b"<swModel id=\"m3\" swFileRef=\"f3\" swConfigurationId=\"0\" swConfigurationName=\"Default\" />")
+    raw.append_copy(b"</swModelList></swSolidWorks>")
+
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = parse_comp_instance_tree(raw.view_of(), .None, mut diag) else { assert false; return }
+    assert tree.active_config_name == "MainCfg"
+    assert tree.root_instances.len() == 3u64
+
+    // First root instance is Arm-1 with 1 nested child (Bracket-1)
+    let arm = tree.instances[tree.root_instances[0].to_u64()].clone()
+    assert arm.name == "Arm-1"
+    assert !arm.suppressed
+    assert arm.children.len() == 1u64
+    let tp = arm.transform.transform_point(typeo_core.Vec3.new(1.0f64, 0.0f64, 0.0f64))
+    assert tp.approx_eq(typeo_core.Vec3.new(0.5f64, 1.0f64, 0.0f64), 1.0e-12f64)
+
+    // Child Bracket-1 translation is (0.1, 0.2, 0.3)
+    let child_brk = tree.instances[arm.children[0].to_u64()].clone()
+    assert child_brk.transform.transform_point(typeo_core.VEC3_ZERO).approx_eq(typeo_core.Vec3.new(0.1f64, 0.2f64, 0.3f64), 1.0e-12f64)
+
+    // Third root instance had NO swSuppressed attribute -> suppressed, hidden, exclude_from_bom
+    let cap = tree.instances[tree.root_instances[2].to_u64()].clone()
+    assert cap.name == "OptionalCap-1"
+    assert cap.suppressed && cap.hidden && cap.exclude_from_bom
+    assert cap.config_name == "Default"
+
+    // Build BOM: Bracket appears twice (once inside Arm-1, once at root), Arm once, OptionalCap 0 active / 1 suppressed
+    let ext: [str; 0] = []
+    let bom = build_bom("TopAsm.SLDASM", .Some(tree), ext, mut diag)
+    assert bom.total_instances == 3u32
+    assert bom.unique_parts == 3u32
+    assert bom.items[0].part_name == "Arm" && bom.items[0].quantity == 1u32
+    assert bom.items[1].part_name == "Bracket" && bom.items[1].quantity == 2u32
+    assert bom.items[2].part_name == "OptionalCap" && bom.items[2].quantity == 0u32 && bom.items[2].suppressed_count == 1u32
+}
+
+test "ExternalReferences binary UTF-16LE scan and Windows-to-POSIX path resolution" {
+    let w = std.bytes.Writer.new()
+    // Junk prefix
+    w.push_bytes([0x00u8, 0x00u8, 0x11u8, 0x22u8])
+    // Raw UTF-16LE drive path: C:\CAD\Parts\Gear.SLDPRT
+    for u in std.utf16.utf8_to_utf16("C:\\CAD\\Parts\\Gear.SLDPRT") {
+        w.push_u16_le(u)
+    }
+    w.push_u16_le(0u16)
+    // MFC length-prefixed UTF-16LE UNC path: \\filesrv\share\Sub\Shaft.SLDPRT
+    let unc = "\\\\filesrv\\share\\Sub\\Shaft.SLDPRT"
+    let unc_u16 = std.utf16.utf8_to_utf16(unc)
+    w.push_bytes([0xFFu8, 0xFEu8, 0xFFu8, unc_u16.len().to_u8()])
+    for u in unc_u16 { w.push_u16_le(u) }
+    let bin = w.into_vec()
+
+    let found = scan_external_refs_binary(bin.view_of())
+    assert found.len() == 2u64
+    assert normalize_windows_path("C:\\CAD\\Parts\\Gear.SLDPRT") == "CAD/Parts/Gear.SLDPRT"
+    assert normalize_windows_path("\\\\filesrv\\share\\Sub\\Shaft.SLDPRT") == "Sub/Shaft.SLDPRT"
+
+    let avail: [str; 2] = ["assembly/parts/gear.sldprt", "shared/Shaft.SLDPRT"]
+    let search: [str; 1] = ["shared"]
+    assert resolve_external_path("assembly", search, "C:\\CAD\\Parts\\Gear.SLDPRT", avail) == .Some("assembly/parts/gear.sldprt")
+    assert resolve_external_path("assembly", search, "\\\\filesrv\\share\\Sub\\Shaft.SLDPRT", avail) == .Some("shared/Shaft.SLDPRT")
+    assert resolve_external_path("assembly", search, "C:\\Missing\\Nope.SLDPRT", avail) is .None
+}
+
+test "COMPINSTANCETREE guards against cyclic swModelRef graphs" {
+    let xml = "<swSolidWorks><swHeader><swFile id=\"f0\" swPath=\"C:\\A.SLDASM\" /><swFile id=\"f1\" swPath=\"C:\\B.SLDASM\" /></swHeader><swModelList><swModel id=\"m0\" swFileRef=\"f0\" swConfigurationId=\"0\" swConfigurationName=\"Default\" swMostRecentConfiguration=\"YES\"><swReference swName=\"B-1\" swModelRef=\"m1\" swSuppressed=\"NO\" /></swModel><swModel id=\"m1\" swFileRef=\"f1\" swConfigurationId=\"0\" swConfigurationName=\"Default\"><swReference swName=\"A-cycle\" swModelRef=\"m0\" swSuppressed=\"NO\" /></swModel></swModelList></swSolidWorks>"
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = parse_comp_instance_tree(xml, .None, mut diag) else { assert false; return }
+    assert tree.root_instances.len() == 1u64
+    assert diag.warning_count() == 1u64
+    assert diag.entries[0].code == "sw.asm_cycle"
+}
