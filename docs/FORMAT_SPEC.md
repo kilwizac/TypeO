@@ -598,7 +598,7 @@ Common geometry prefix `_common` (7 fields):
 
 | Type ID | Name | `SCH_13006` Exact Field Order & Handling |
 |---:|---|---|
-| `38` | `INTERSECTION` | `_common + [surface:p[2], chart:p, start:p, end:p]`. Fit cubic B-spline through `CHART` (`40`) `hvec` points (bounded by `LIMIT` `41`) + emit `Warning`. |
+| `38` | `INTERSECTION` | `_common + [surface:p[2], chart:p, start:p, end:p]`. Incorporate `LIMIT` (`41`) endpoints, trim per edge to `[start_vertex, end_vertex]` honoring `sense` (and closed/looping charts), refine intermediate points onto `surface[0] ∩ surface[1]` via damped Newton projection + adaptive subdivision, emit chord-length-parameterized `B_SPLINE_CURVE` + `Warning`. |
 | `40` | `CHART` | `base_parameter:f, base_scale:f, chart_count:d, chordal_error:f, angular_error:f, parameter_error:f[2], hvec:h[VAR]` |
 | `41` | `LIMIT` | `type:c, hvec:h[VAR]` |
 | `56` | `BLENDED_EDGE` | `_common + [blend_type:c, surface:p[2], spine:p, range:f[2], thumb_weight:f[2], boundary:p[2], start:p, end:p]`. Rolling-ball blend: map to `ProceduralApprox`. STEP export must stop with an error until a fitted B-spline surface is available. |
@@ -631,18 +631,19 @@ Common geometry prefix `_common` (7 fields):
   - For an `Edge`, if `f = edge.halfedge`: when `f.sense == '+'`, `(start, end) = (f.backward.vertex, f.vertex)`; when `f.sense == '-'`, `(start, end) = (f.vertex, f.backward.vertex)`.
 - **Planar Face Outer-Loop Detection (CRITICAL!)**:
   - Parasolid's `FACE.loop` linked list is **NOT guaranteed** to put the outer boundary loop first — real SW 2024 parts routinely list circular hole loops *before* the outer rectangular/polygonal loop!
-  - Never assume loop `0` is `outer = true`. For `Plane` faces with `> 1` loops, project each loop's edge/vertex sample points into the plane's local `(u, v)` frame (`x_axis`, `cross(normal, x_axis)`) and mark the loop with the **largest 2D AABB area** as `outer = true` (`FACE_OUTER_BOUND`), marking all remaining loops as inner holes (`FACE_BOUND`).
+  - Never assume loop `0` is `outer = true`. For `Plane` faces with `> 1` loops, project each loop's edge/vertex sample points (unwrapping `Curve3D.ProceduralApprox` fallbacks) into the plane's local `(u, v)` frame (`x_axis`, `cross(normal, x_axis)`) and mark the loop with the **largest 2D AABB area** as `outer = true` (`FACE_OUTER_BOUND`), marking all remaining loops as inner holes (`FACE_BOUND`).
 - **Tolerant Edges**:
   - Parasolid allows `edge.curve == 0` while each `fin` carries a `fin.curve` (typically `137 SP_CURVE`).
-  - The fin curve is usually a `133 TRIMMED_CURVE` over the `SP_CURVE`, with the used range in `parm_1..parm_2`.
+  - The fin curve is usually a `133 TRIMMED_CURVE` over the `SP_CURVE`, with the used range in `parm_1..parm_2` (which already encodes `SP_CURVE.sense == '-'` as `parm_2 < parm_1`; reverse additionally only when `TRIMMED_CURVE.sense == '-'`; for untrimmed bare `SP_CURVE`, honor combined `SP_CURVE.sense` and `B_CURVE.sense`).
   - The fin curve runs in the direction of its fin, so it runs along the edge iff `fin.sense == '+'`.
   - The 2D curve is often one straight segment that maps to an arc or a helix. Evaluate it at enough parameters; its control points are not points to connect.
   - A curve that closes in 3D can have a range that runs past the end of its knots (e.g. `0.75..1.25` of `0..1`). Wrap the parameter.
   - A closed edge can have no vertices (`fin.vertex == 0`). Take its seam point from the evaluated curve.
-  - On a `CONE`, `v` is the distance along the axis: `r(v) = radius + v * tan(half_angle)`.
-  - Extract a 3D curve from the first fin whose curve can be evaluated (2D UV curve onto its host surface into a 3D polyline), record edge tolerance (`max(edge.tolerance, vtx_tol)`), and propagate to STEP `UNCERTAINTY_MEASURE_WITH_UNIT`.
-- **Rational NURBS Weight Unpacking**:
+  - On a `CONE`, `v` is the distance along the axis: `r(v) = radius + v * tan(half_angle)`. On a `SWEPT_SURF`, `P(u, v) = C(u) + v * sweep` (`SWEPT_SURF.scale` is an internal parametric speed hint, not a multiplier on `v`).
+  - Extract a 3D curve from the first fin whose curve can be evaluated, snap endpoints to `start_vertex`/`end_vertex` when consistent with edge/vertex tolerance (closing 2D UV gaps on sliver faces), emit a chord-length-parameterized `B_SPLINE_CURVE` (avoiding uniform-knot `POLYLINE` parameter drift), record edge tolerance (`max(edge.tolerance, vtx_tol)`), and propagate to STEP `UNCERTAINTY_MEASURE_WITH_UNIT`.
+- **Rational & Periodic NURBS Unpacking & Clamping**:
   - In Parasolid `45 BSPLINE_VERTICES`, when `rational == true` (`vertex_dim == 4`), control points are stored in **homogeneous form** `[x*w, y*w, z*w, w]`! Divide `(x*w, y*w, z*w)` by `w` when converting to STEP `CARTESIAN_POINT(x, y, z)` + separate `weights_data: w`!
+  - Parasolid periodic/unclamped `NURBS_SURF` and `NURBS_CURVE` nodes can carry end knot multiplicities `< degree + 1` and `poles[0] != poles[-1]`. Clamp them to `[t_deg, t_n]` via exact homogeneous-4D Boehm knot insertion (wrapping periodic poles first if unwrapped) so end multiplicities equal `degree + 1` and periodic seams satisfy `poles[0] == poles[-1]` before STEP emission.
   - Expand `KNOT_MULT` (`127`) + `KNOT_SET` (`128`) carefully: STEP `B_SPLINE_*_WITH_KNOTS` takes **separate** `(knot_multiplicities, knots)` arrays directly matching Parasolid's storage!
   - The stored arrays can be longer than needed. Use only the first `n_knots` (`n_u_knots`, `n_v_knots`) entries.
 - **Color & Translucency Attributes**:

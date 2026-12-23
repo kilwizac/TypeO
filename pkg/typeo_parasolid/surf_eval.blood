@@ -1,0 +1,1175 @@
+/// Pure-Blood Parasolid surface evaluation (`point`, `normal`) and closest-point projection
+/// (`project_point`) in millimeters for `PLANE`, `CYLINDER`, `CONE`, `SPHERE`, `TORUS`,
+/// `B_SURFACE`, `SWEPT_SURF`, `SPUN_SURF`, and nested `OFFSET_SURF` chains (`caps: []`, zero FFI).
+///
+/// Shared by tolerant-edge `SP_CURVE` lifting (`fin_curve.blood`), `INTERSECTION` surface-surface
+/// Newton refinement (`intersection.blood`), and downstream procedural surface fitters.
+namespace typeo_parasolid
+
+priv const MAX_FLAT_KNOTS: u64 = 1_000_000u64
+
+/// One parameter direction of a B-spline, with every knot repeated by its multiplicity.
+priv struct SplineBasis {
+    priv degree: u64
+    priv count: u64
+    priv knots: Vec<f64>
+    priv periodic: bool
+}
+
+/// The `2..=degree+1` consecutive basis functions that are non-zero at one parameter.
+priv struct BasisValues {
+    priv first: u64
+    priv values: Vec<f64>
+}
+
+priv fn spline_basis(
+    doc: XtDocument,
+    degree: Option<i32>,
+    count: Option<i32>,
+    periodic: bool,
+    n_knots: Option<i32>,
+    mult_idx: u32,
+    knot_idx: u32,
+) -> Option<SplineBasis> {
+    let deg = non_neg_u64(degree, 0u64)
+    let n = non_neg_u64(count, 0u64)
+    if deg == 0u64 || n <= deg || n > MAX_FLAT_KNOTS { return .None }
+    let mults = read_knot_mults(doc, mult_idx, n_knots)
+    let distinct = read_knot_values(doc, knot_idx, n_knots)
+    if mults.len() != distinct.len() { return .None }
+    let knots: Vec<f64> = Vec.with_capacity(n + deg + 1u64)
+    for i in 0..distinct.len() {
+        if !distinct[i].is_finite() { return .None }
+        if i > 0u64 && distinct[i] < distinct[i - 1u64] { return .None }
+        for _ in 0u32..mults[i] {
+            if knots.len() > n + deg { return .None }
+            knots.push(distinct[i])
+        }
+    }
+    if knots.len() != n + deg + 1u64 || knots[n] <= knots[deg] { return .None }
+    .Some(SplineBasis { degree: deg, count: n, knots, periodic })
+}
+
+/// Moves `t` into the valid range: around the period, or to the nearest end.
+priv fn SplineBasis.wrap(s: SplineBasis, t: f64) -> f64 {
+    let lo = s.knots[s.degree]
+    let hi = s.knots[s.count]
+    if t >= lo && t <= hi { return t }
+    if !s.periodic { return std.f64.clamp(t, lo, hi) }
+    let period = hi - lo
+    if period <= 0.0f64 { return lo }
+    std.f64.clamp(t - ((t - lo) / period).floor() * period, lo, hi)
+}
+
+/// Cox-de Boor evaluation of the non-zero basis functions at `t`.
+priv fn spline_basis_at(s: SplineBasis, t_raw: f64) -> BasisValues {
+    let t = s.wrap(t_raw)
+    let lo: u64 = s.degree
+    let hi: u64 = s.count
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if s.knots[mid] <= t { lo = mid } else { hi = mid }
+    }
+    while lo > s.degree && s.knots[lo] == s.knots[lo + 1u64] { lo -= 1u64 }
+
+    let values: Vec<f64> = [1.0f64]
+    for d in 1u64..s.degree + 1u64 {
+        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
+        for j in 0u64..d {
+            let left = s.knots[lo + 1u64 + j - d]
+            let right = s.knots[lo + 1u64 + j]
+            let share = if right > left { values[j] / (right - left) } else { 0.0f64 }
+            next[j] = next[j] + (right - t) * share
+            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+        }
+        values = move next
+    }
+    BasisValues { first: lo - s.degree, values }
+}
+
+/// Cox-de Boor evaluation of both the non-zero basis functions and their first derivatives at `t`.
+priv fn SplineBasis.at_with_deriv(s: SplineBasis, t_raw: f64) -> (BasisValues, Vec<f64>) {
+    let t = s.wrap(t_raw)
+    let lo: u64 = s.degree
+    let hi: u64 = s.count
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if s.knots[mid] <= t { lo = mid } else { hi = mid }
+    }
+    while lo > s.degree && s.knots[lo] == s.knots[lo + 1u64] { lo -= 1u64 }
+
+    let values: Vec<f64> = [1.0f64]
+    let derivs: Vec<f64> = Vec.filled(s.degree + 1u64, 0.0f64)
+    for d in 1u64..s.degree + 1u64 {
+        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
+        let is_last = d == s.degree
+        let df = d.to_f64()
+        for j in 0u64..d {
+            let left = s.knots[lo + 1u64 + j - d]
+            let right = s.knots[lo + 1u64 + j]
+            let share = if right > left { values[j] / (right - left) } else { 0.0f64 }
+            next[j] = next[j] + (right - t) * share
+            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+            if is_last {
+                derivs[j] = derivs[j] - df * share
+                derivs[j + 1u64] = derivs[j + 1u64] + df * share
+            }
+        }
+        values = move next
+    }
+    (BasisValues { first: lo - s.degree, values }, derivs)
+}
+
+/// A `B_SURFACE` prepared for repeated evaluation in mm.
+priv struct SplineSurface {
+    priv u: SplineBasis
+    priv v: SplineBasis
+    priv poles: Vec<typeo_core.Vec3>
+    priv weights: Vec<f64>
+}
+
+priv fn spline_surface(doc: XtDocument, surf_idx: u32) -> Option<SplineSurface> {
+    let .Some(node) = doc.node_view(surf_idx) else { return .None }
+    if node.node_type != NT_B_SURFACE { return .None }
+    let .Some(ns) = doc.node_view(node.ptr("nurbs")) else { return .None }
+    let .Some(u) = spline_basis(
+        doc, ns.int("u_degree"), ns.int("n_u_vertices"), ns.bool_val("u_periodic"),
+        ns.int("n_u_knots"), ns.ptr("u_knot_mult"), ns.ptr("u_knots"),
+    ) else { return .None }
+    let .Some(v) = spline_basis(
+        doc, ns.int("v_degree"), ns.int("n_v_vertices"), ns.bool_val("v_periodic"),
+        ns.int("n_v_knots"), ns.ptr("v_knot_mult"), ns.ptr("v_knots"),
+    ) else { return .None }
+    let rational = ns.bool_val("rational")
+    let vdim = non_neg_u64(ns.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
+    let ignored = typeo_core.DiagnosticLog.new()
+    let (poles, weights) = unpack_nurbs_3d_vertices(
+        doc, ns.ptr("bspline_vertices"), u.count * v.count, vdim, rational, surf_idx, mut ignored,
+    )
+    if poles.len() != u.count * v.count { return .None }
+    .Some(SplineSurface { u, v, poles, weights })
+}
+
+priv fn SplineSurface.point(s: SplineSurface, u: f64, v: f64) -> typeo_core.Vec3 {
+    let bu = spline_basis_at(s.u, u)
+    let bv = spline_basis_at(s.v, v)
+    let sum = typeo_core.VEC3_ZERO
+    let total: f64 = 0.0f64
+    for i in 0..bu.values.len() {
+        for j in 0..bv.values.len() {
+            let k = (bu.first + i) * s.v.count + bv.first + j
+            let weight = if k < s.weights.len() { s.weights[k] } else { 1.0f64 }
+            let b = bu.values[i] * bv.values[j] * weight
+            sum = sum.add(s.poles[k].scale(b))
+            total += b
+        }
+    }
+    if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+}
+
+priv fn SplineSurface.point_and_partials(s: SplineSurface, u: f64, v: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3)> {
+    let (bu, du) = s.u.at_with_deriv(u)
+    let (bv, dv) = s.v.at_with_deriv(v)
+    let sum = typeo_core.VEC3_ZERO
+    let sum_u = typeo_core.VEC3_ZERO
+    let sum_v = typeo_core.VEC3_ZERO
+    let total: f64 = 0.0f64
+    let total_u: f64 = 0.0f64
+    let total_v: f64 = 0.0f64
+    for i in 0..bu.values.len() {
+        let bi = bu.values[i]
+        let dbi = du[i]
+        for j in 0..bv.values.len() {
+            let bj = bv.values[j]
+            let dbj = dv[j]
+            let k = (bu.first + i) * s.v.count + bv.first + j
+            let weight = if k < s.weights.len() { s.weights[k] } else { 1.0f64 }
+            let p = s.poles[k]
+            let b00 = bi * bj * weight
+            let b10 = dbi * bj * weight
+            let b01 = bi * dbj * weight
+            sum = sum.add(p.scale(b00))
+            sum_u = sum_u.add(p.scale(b10))
+            sum_v = sum_v.add(p.scale(b01))
+            total += b00
+            total_u += b10
+            total_v += b01
+        }
+    }
+    if total == 0.0f64 { return .None }
+    let inv_w = 1.0f64 / total
+    let pt = sum.scale(inv_w)
+    let pu = sum_u.sub(pt.scale(total_u)).scale(inv_w)
+    let pv = sum_v.sub(pt.scale(total_v)).scale(inv_w)
+    .Some((pt, pu, pv))
+}
+
+/// Evaluates point (in mm) and unit natural normal `normalize(P_u x P_v)` on a `B_SURFACE`.
+priv fn SplineSurface.point_and_normal(s: SplineSurface, u: f64, v: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    let (pt, pu, pv) = s.point_and_partials(u, v)?
+    if pu.cross(pv).normalize() is .Some(n) { return .Some((pt, n)) }
+    // At a degenerate boundary/pole, nudge slightly toward the domain center to recover the limiting normal.
+    let u_mid = 0.5f64 * (s.u.knots[s.u.degree] + s.u.knots[s.u.count])
+    let v_mid = 0.5f64 * (s.v.knots[s.v.degree] + s.v.knots[s.v.count])
+    let nu = u + (u_mid - u) * 1.0e-5f64
+    let nv = v + (v_mid - v) * 1.0e-5f64
+    let (_, npu, npv) = s.point_and_partials(nu, nv)?
+    .Some((pt, npu.cross(npv).normalize()?))
+}
+
+/// The section of a `SWEPT_SURF` or the profile of a `SPUN_SURF`, in its own parameter.
+priv struct ProfileCurve {
+    priv curve_idx: u32
+    priv reversed: bool
+    priv spline: Option<(SplineBasis, Vec<typeo_core.Vec3>, Vec<f64>)>
+}
+
+priv fn profile_curve(doc: XtDocument, curve_idx: u32) -> Option<ProfileCurve> {
+    let idx = curve_idx
+    let reversed: bool = false
+    for _step in 0..MAX_RECURSION_DEPTH {
+        let .Some(cur) = doc.node_view(idx) else { return .None }
+        if sense_byte(cur) == '-' { reversed = !reversed }
+        if cur.node_type != NT_TRIMMED_CURVE { break }
+        let next = cur.ptr("basis_curve")
+        if next == 0u32 || next == idx { return .None }
+        idx = next
+    }
+    let .Some(node) = doc.node_view(idx) else { return .None }
+    if node.node_type == NT_LINE || node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
+        return .Some(ProfileCurve { curve_idx: idx, reversed, spline: .None })
+    }
+    if node.node_type != NT_B_CURVE { return .None }
+    let .Some(nc) = doc.node_view(node.ptr("nurbs")) else { return .None }
+    let .Some(basis) = spline_basis(
+        doc, nc.int("degree"), nc.int("n_vertices"), nc.bool_val("periodic"),
+        nc.int("n_knots"), nc.ptr("knot_mult"), nc.ptr("knots"),
+    ) else { return .None }
+    let rational = nc.bool_val("rational")
+    let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
+    let ignored = typeo_core.DiagnosticLog.new()
+    let (poles, weights) = unpack_nurbs_3d_vertices(
+        doc, nc.ptr("bspline_vertices"), basis.count, vdim, rational, idx, mut ignored,
+    )
+    if poles.len() != basis.count { return .None }
+    .Some(ProfileCurve { curve_idx: idx, reversed, spline: .Some((basis, poles, weights)) })
+}
+
+priv fn ProfileCurve.point(c: ProfileCurve, doc: XtDocument, t: f64) -> Option<typeo_core.Vec3> {
+    if c.spline is .Some((basis, poles, weights)) {
+        let b = spline_basis_at(basis, t)
+        let sum = typeo_core.VEC3_ZERO
+        let total: f64 = 0.0f64
+        for i in 0..b.values.len() {
+            let k = b.first + i
+            let share = b.values[i] * (if k < weights.len() { weights[k] } else { 1.0f64 })
+            sum = sum.add(poles[k].scale(share))
+            total += share
+        }
+        return .Some(if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) })
+    }
+    let node = doc.node_view(c.curve_idx)?
+    if node.node_type == NT_LINE {
+        return .Some(node.vec3("pvec")?.add(node.vec3("direction")?.scale(t)).scale(M_TO_MM))
+    }
+    let frame = build_frame_mm(node.vec3("centre")?, node.vec3("normal")?, node.vec3("x_axis")?)
+    let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+    let (a, b) = if node.node_type == NT_CIRCLE {
+        let r = node.double("radius")?
+        (r, r)
+    } else {
+        (node.double("major_radius")?, node.double("minor_radius")?)
+    }
+    let (s, k) = t.sin_cos()
+    .Some(frame.origin.add(frame.ref_direction.scale(k * a * M_TO_MM)).add(y_axis.scale(s * b * M_TO_MM)))
+}
+
+/// Evaluates point (in mm) and oriented tangent (honoring combined curve `sense`) along `c`.
+priv fn ProfileCurve.point_and_tangent(c: ProfileCurve, doc: XtDocument, t: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    let (pt, raw_tan): (typeo_core.Vec3, typeo_core.Vec3) = if c.spline is .Some((basis, poles, weights)) {
+        let (b, db) = basis.at_with_deriv(t)
+        let sum = typeo_core.VEC3_ZERO
+        let sum_t = typeo_core.VEC3_ZERO
+        let total: f64 = 0.0f64
+        let total_t: f64 = 0.0f64
+        for i in 0..b.values.len() {
+            let k = b.first + i
+            let wt = if k < weights.len() { weights[k] } else { 1.0f64 }
+            let b0 = b.values[i] * wt
+            let b1 = db[i] * wt
+            sum = sum.add(poles[k].scale(b0))
+            sum_t = sum_t.add(poles[k].scale(b1))
+            total += b0
+            total_t += b1
+        }
+        if total == 0.0f64 { return .None }
+        let inv_w = 1.0f64 / total
+        let p = sum.scale(inv_w)
+        let dp = sum_t.sub(p.scale(total_t)).scale(inv_w)
+        (p, dp)
+    } else {
+        let node = doc.node_view(c.curve_idx)?
+        if node.node_type == NT_LINE {
+            let dir = node.vec3("direction")?
+            let p = node.vec3("pvec")?.add(dir.scale(t)).scale(M_TO_MM)
+            (p, dir.scale(M_TO_MM))
+        } else {
+            let frame = build_frame_mm(node.vec3("centre")?, node.vec3("normal")?, node.vec3("x_axis")?)
+            let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+            let (a, b) = if node.node_type == NT_CIRCLE {
+                let r = node.double("radius")?
+                (r, r)
+            } else {
+                (node.double("major_radius")?, node.double("minor_radius")?)
+            }
+            let (s, k) = t.sin_cos()
+            let p = frame.origin.add(frame.ref_direction.scale(k * a * M_TO_MM)).add(y_axis.scale(s * b * M_TO_MM))
+            let dp = frame.ref_direction.scale(-s * a * M_TO_MM).add(y_axis.scale(k * b * M_TO_MM))
+            (p, dp)
+        }
+    }
+    .Some((pt, if c.reversed { raw_tan.neg() } else { raw_tan }))
+}
+
+/// A `SWEPT_SURF` (`P(u, v) = C(u) + v * sweep`, note `SWEPT_SURF.scale` is a parametric speed hint,
+/// not a multiplier on `v`) or a `SPUN_SURF` (`C(u)` turned by angle `v`).
+priv struct ProfileSurface {
+    priv profile: ProfileCurve
+    priv spun: bool
+    priv origin: typeo_core.Vec3
+    priv direction: typeo_core.Vec3
+}
+
+priv fn profile_surface(doc: XtDocument, surf_idx: u32) -> Option<ProfileSurface> {
+    let node = doc.node_view(surf_idx)?
+    let spun = node.node_type == NT_SPUN_SURF
+    if !spun && node.node_type != NT_SWEPT_SURF { return .None }
+    let profile = profile_curve(doc, node.ptr(if spun { "profile" } else { "section" }))?
+    let direction = node.vec3(if spun { "axis" } else { "sweep" })?.normalize()?
+    let origin = if spun { node.vec3("base")?.scale(M_TO_MM) } else { typeo_core.VEC3_ZERO }
+    .Some(ProfileSurface { profile, spun, origin, direction })
+}
+
+priv fn ProfileSurface.point(s: ProfileSurface, doc: XtDocument, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    let c = s.profile.point(doc, u)?
+    if !s.spun { return .Some(c.add(s.direction.scale(v * M_TO_MM))) }
+    let from_origin = c.sub(s.origin)
+    let foot = s.origin.add(s.direction.scale(from_origin.dot(s.direction)))
+    let r = c.sub(foot)
+    let (sin_v, cos_v) = v.sin_cos()
+    .Some(foot.add(r.scale(cos_v)).add(s.direction.cross(r).scale(sin_v)))
+}
+
+priv fn ProfileSurface.spun_base_normal(s: ProfileSurface, doc: XtDocument, u: f64) -> Option<typeo_core.Vec3> {
+    let (c, t_u) = s.profile.point_and_tangent(doc, u)?
+    let from_origin = c.sub(s.origin)
+    let foot = s.origin.add(s.direction.scale(from_origin.dot(s.direction)))
+    let r = c.sub(foot)
+    // Parasolid SPUN_SURF natural normal: `oriented_profile' x (axis x r)`.
+    t_u.cross(s.direction.cross(r)).normalize()
+}
+
+/// Evaluates point (in mm) and Parasolid natural unit normal on a `SWEPT_SURF` or `SPUN_SURF`.
+priv fn ProfileSurface.point_and_normal(s: ProfileSurface, doc: XtDocument, u: f64, v: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    let (c, t_u) = s.profile.point_and_tangent(doc, u)?
+    if !s.spun {
+        let pt = c.add(s.direction.scale(v * M_TO_MM))
+        // Parasolid SWEPT_SURF natural normal: `oriented_section' x sweep`.
+        let n = t_u.cross(s.direction).normalize()?
+        return .Some((pt, n))
+    }
+    let from_origin = c.sub(s.origin)
+    let foot = s.origin.add(s.direction.scale(from_origin.dot(s.direction)))
+    let r = c.sub(foot)
+    let (sin_v, cos_v) = v.sin_cos()
+    let pt = foot.add(r.scale(cos_v)).add(s.direction.cross(r).scale(sin_v))
+    let n0_opt = t_u.cross(s.direction.cross(r)).normalize()
+    let n0 = match n0_opt {
+        .Some(v0) => v0,
+        .None => s.spun_base_normal(doc, u + 1.0e-5f64) ?? s.spun_base_normal(doc, u - 1.0e-5f64)?,
+    }
+    let n_par = s.direction.scale(n0.dot(s.direction))
+    let n_perp = n0.sub(n_par)
+    let n = n_par.add(n_perp.scale(cos_v)).add(s.direction.cross(n_perp).scale(sin_v)).normalize()?
+    .Some((pt, n))
+}
+
+/// Unwraps a chain of zero or more `OFFSET_SURF` nodes into `(base_surf_idx, total_signed_offset_mm)`,
+/// honoring each basis surface's `sense` and guarding against cycles and recursion depth.
+priv fn resolve_host_offset_chain(doc: XtDocument, start_surf_idx: u32) -> Option<(u32, f64)> {
+    let visited = make_visited_set()
+    let cur = start_surf_idx
+    let total_offset_mm: f64 = 0.0f64
+    let steps: u64 = 0u64
+    while steps < MAX_RECURSION_DEPTH {
+        let .Some(node) = doc.node_view(cur) else { return .None }
+        if node.node_type != NT_OFFSET_SURF {
+            if !total_offset_mm.is_finite() { return .None }
+            return .Some((cur, total_offset_mm))
+        }
+        if visited.contains(cur) { return .None }
+        visited.insert(cur, ())
+        steps += 1u64
+        let basis_idx = node.ptr("surface")
+        if basis_idx == 0u32 || basis_idx == cur || !doc.contains_node(basis_idx) {
+            return .None
+        }
+        let step_mm = resolve_offset_surface_mm(doc, cur)?
+        total_offset_mm += step_mm
+        if !total_offset_mm.is_finite() { return .None }
+        cur = basis_idx
+    }
+    .None
+}
+
+/// Result of projecting a 3D point (in mm) onto a Parasolid surface.
+@derive(Eq, Show)
+pub struct SurfProjection {
+    /// Closest point on the surface in millimeters.
+    pub point: typeo_core.Vec3
+    /// Unit natural surface normal at `(u, v)` (independent of top-level `sense`).
+    pub natural_normal: typeo_core.Vec3
+    /// Unit effective surface normal at `(u, v)` (negated when the surface carries `sense == '-'`).
+    pub normal: typeo_core.Vec3
+    /// Surface `u` parameter at `point`.
+    pub u: f64
+    /// Surface `v` parameter at `point`.
+    pub v: f64
+    /// Unsigned Euclidean distance `|p - point|` in millimeters.
+    pub distance: f64
+    /// Signed distance `(p - point) . normal` along the effective normal in millimeters.
+    pub signed_distance: f64
+}
+
+priv enum SurfGeom {
+    Plane { frame: typeo_core.Axis2Placement3D, y_axis: typeo_core.Vec3 }
+    Cylinder { frame: typeo_core.Axis2Placement3D, y_axis: typeo_core.Vec3, radius: f64 }
+    Cone {
+        frame: typeo_core.Axis2Placement3D
+        y_axis: typeo_core.Vec3
+        radius: f64
+        sin_a: f64
+        cos_a: f64
+    }
+    Sphere { frame: typeo_core.Axis2Placement3D, y_axis: typeo_core.Vec3, radius: f64 }
+    Torus {
+        frame: typeo_core.Axis2Placement3D
+        y_axis: typeo_core.Vec3
+        major_radius: f64
+        minor_radius: f64
+    }
+    BSpline { surf: SplineSurface }
+    Profile { surf: ProfileSurface }
+}
+
+/// Prepared pure-Blood evaluator and closest-point projector for a Parasolid XT surface (in mm).
+pub struct SurfEval {
+    priv geom: SurfGeom
+    /// Cumulative signed offset in millimeters along the base surface's natural normal.
+    pub offset_mm: f64
+    /// `+1.0` for `sense == '+'`, `-1.0` for `sense == '-'` on the top-level surface node.
+    pub sense_sign: f64
+}
+
+/// Builds a [[SurfEval]] from a Parasolid XT surface node (`PLANE`, `CYLINDER`, `CONE`, `SPHERE`,
+/// `TORUS`, `B_SURFACE`, `SWEPT_SURF`, `SPUN_SURF`, or nested `OFFSET_SURF`). Returns `.None` for
+/// unsupported procedural surfaces (`BLENDED_EDGE`, `PE_SURF`) or malformed/cyclic nodes.
+pub fn SurfEval.from_xt(doc: XtDocument, surf_idx: u32) -> Option<SurfEval> {
+    let .Some(top_node) = doc.node_view(surf_idx) else { return .None }
+    let sense_sign: f64 = if sense_byte(top_node) == '-' { -1.0f64 } else { 1.0f64 }
+    let (base_idx, offset_mm) = resolve_host_offset_chain(doc, surf_idx)?
+    let .Some(node) = doc.node_view(base_idx) else { return .None }
+
+    let geom: SurfGeom = if node.node_type == NT_PLANE {
+        let frame = build_frame_mm(
+            node.vec3("pvec") ?? typeo_core.VEC3_ZERO,
+            node.vec3("normal") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        SurfGeom.Plane { frame, y_axis }
+    } else if node.node_type == NT_CYLINDER {
+        let frame = build_frame_mm(
+            node.vec3("pvec") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let radius = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        if !radius.is_finite() || radius < 0.0f64 { return .None }
+        SurfGeom.Cylinder { frame, y_axis, radius }
+    } else if node.node_type == NT_CONE {
+        let frame = build_frame_mm(
+            node.vec3("pvec") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let radius = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        let raw_sin = node.double("sin_half_angle") ?? 0.0f64
+        let raw_cos = node.double("cos_half_angle") ?? 1.0f64
+        let hyp = std.f64.hypot(raw_sin, raw_cos)
+        if !radius.is_finite() || !hyp.is_finite() || hyp <= 1.0e-12f64 || raw_cos == 0.0f64 { return .None }
+        SurfGeom.Cone { frame, y_axis, radius, sin_a: raw_sin / hyp, cos_a: raw_cos / hyp }
+    } else if node.node_type == NT_SPHERE {
+        let frame = build_frame_mm(
+            node.vec3("centre") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let radius = (node.double("radius") ?? 0.0f64) * M_TO_MM
+        if !radius.is_finite() || radius <= 0.0f64 { return .None }
+        SurfGeom.Sphere { frame, y_axis, radius }
+    } else if node.node_type == NT_TORUS {
+        let frame = build_frame_mm(
+            node.vec3("centre") ?? typeo_core.VEC3_ZERO,
+            node.vec3("axis") ?? typeo_core.VEC3_Z,
+            node.vec3("x_axis") ?? typeo_core.VEC3_X,
+        )
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let major_radius = (node.double("major_radius") ?? 0.0f64) * M_TO_MM
+        let minor_radius = (node.double("minor_radius") ?? 0.0f64) * M_TO_MM
+        if !major_radius.is_finite() || !minor_radius.is_finite() || minor_radius <= 0.0f64 { return .None }
+        SurfGeom.Torus { frame, y_axis, major_radius, minor_radius }
+    } else if node.node_type == NT_B_SURFACE {
+        let surf = spline_surface(doc, base_idx)?
+        SurfGeom.BSpline { surf }
+    } else if node.node_type == NT_SWEPT_SURF || node.node_type == NT_SPUN_SURF {
+        let surf = profile_surface(doc, base_idx)?
+        SurfGeom.Profile { surf }
+    } else {
+        return .None
+    }
+
+    .Some(SurfEval { geom, offset_mm, sense_sign })
+}
+
+/// Evaluates the base (un-offset) surface point (in mm) and unit natural normal at `(u, v)`.
+priv fn SurfEval.base_point_and_natural_normal(
+    s: SurfEval,
+    doc: XtDocument,
+    u: f64,
+    v: f64,
+) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    if !u.is_finite() || !v.is_finite() { return .None }
+    match s.geom {
+        .Plane { frame, y_axis } => {
+            let pt = frame.origin.add(frame.ref_direction.scale(u * M_TO_MM)).add(y_axis.scale(v * M_TO_MM))
+            .Some((pt, frame.axis))
+        },
+        .Cylinder { frame, y_axis, radius } => {
+            let (su, cu) = u.sin_cos()
+            let radial = frame.ref_direction.scale(cu).add(y_axis.scale(su))
+            let n = radial.normalize()?
+            let pt = frame.origin.add(n.scale(radius)).add(frame.axis.scale(v * M_TO_MM))
+            .Some((pt, n))
+        },
+        .Cone { frame, y_axis, radius, sin_a, cos_a } => {
+            let (su, cu) = u.sin_cos()
+            let v_mm = v * M_TO_MM
+            let tan_a = sin_a / cos_a
+            let r_at_v = radius + v_mm * tan_a
+            let radial = frame.ref_direction.scale(cu).add(y_axis.scale(su))
+            let pt = frame.origin.add(radial.scale(r_at_v)).add(frame.axis.scale(v_mm))
+            let normal = radial.scale(cos_a).sub(frame.axis.scale(sin_a)).normalize()?
+            .Some((pt, normal))
+        },
+        .Sphere { frame, y_axis, radius } => {
+            let (su, cu) = u.sin_cos()
+            let (sv, cv) = v.sin_cos()
+            let dir = frame.ref_direction.scale(cv * cu).add(y_axis.scale(cv * su)).add(frame.axis.scale(sv)).normalize()?
+            .Some((frame.origin.add(dir.scale(radius)), dir))
+        },
+        .Torus { frame, y_axis, major_radius, minor_radius } => {
+            let (su, cu) = u.sin_cos()
+            let (sv, cv) = v.sin_cos()
+            let radial = frame.ref_direction.scale(cu).add(y_axis.scale(su))
+            let ring = major_radius + minor_radius * cv
+            let pt = frame.origin.add(radial.scale(ring)).add(frame.axis.scale(minor_radius * sv))
+            let raw_n = radial.scale(cv).add(frame.axis.scale(sv))
+            let normal = (if ring * minor_radius < 0.0f64 { raw_n.neg() } else { raw_n }).normalize()?
+            .Some((pt, normal))
+        },
+        .BSpline { surf } => surf.point_and_normal(u, v),
+        .Profile { surf } => surf.point_and_normal(doc, u, v),
+    }
+}
+
+/// Evaluates the 3D surface point (in mm) and unit natural normal at `(u, v)`, applying any offset.
+pub fn SurfEval.point_and_natural_normal(
+    s: SurfEval,
+    doc: XtDocument,
+    u: f64,
+    v: f64,
+) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    let (base_pt, nat_n) = s.base_point_and_natural_normal(doc, u, v)?
+    let pt = if s.offset_mm == 0.0f64 { base_pt } else { base_pt.add(nat_n.scale(s.offset_mm)) }
+    if !pt.is_finite() || !nat_n.is_finite() { return .None }
+    .Some((pt, nat_n))
+}
+
+/// Evaluates the 3D surface point in millimeters at `(u, v)`.
+pub fn SurfEval.point(s: SurfEval, doc: XtDocument, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    if !u.is_finite() || !v.is_finite() { return .None }
+    if s.offset_mm == 0.0f64 {
+        let p_opt: Option<typeo_core.Vec3> = match s.geom {
+            .BSpline { surf } => .Some(surf.point(u, v)),
+            .Profile { surf } => surf.point(doc, u, v),
+            _ => {
+                let (pt, _) = s.base_point_and_natural_normal(doc, u, v)?
+                .Some(pt)
+            },
+        }
+        let p = p_opt?
+        return if p.is_finite() { .Some(p) } else { .None }
+    }
+    let (pt, _) = s.point_and_natural_normal(doc, u, v)?
+    .Some(pt)
+}
+
+/// Evaluates the unit natural surface normal at `(u, v)` (independent of top-level `sense`).
+pub fn SurfEval.natural_normal(s: SurfEval, doc: XtDocument, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    let (_, nat_n) = s.base_point_and_natural_normal(doc, u, v)?
+    .Some(nat_n)
+}
+
+/// Evaluates the unit effective surface normal at `(u, v)` (honoring top-level `sense`).
+pub fn SurfEval.normal(s: SurfEval, doc: XtDocument, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    let (_, nat_n) = s.base_point_and_natural_normal(doc, u, v)?
+    .Some(nat_n.scale(s.sense_sign))
+}
+
+/// Evaluates the 3D point (in mm) and unit effective surface normal at `(u, v)`.
+pub fn SurfEval.point_and_normal(
+    s: SurfEval,
+    doc: XtDocument,
+    u: f64,
+    v: f64,
+) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    let (pt, nat_n) = s.point_and_natural_normal(doc, u, v)?
+    .Some((pt, nat_n.scale(s.sense_sign)))
+}
+
+priv fn make_projection(
+    p: typeo_core.Vec3,
+    pt: typeo_core.Vec3,
+    nat_n: typeo_core.Vec3,
+    sense_sign: f64,
+    u: f64,
+    v: f64,
+) -> Option<SurfProjection> {
+    if !pt.is_finite() || !nat_n.is_finite() || !u.is_finite() || !v.is_finite() { return .None }
+    let eff_n = nat_n.scale(sense_sign)
+    let diff = p.sub(pt)
+    let distance = diff.norm()
+    let signed_distance = diff.dot(eff_n)
+    if !distance.is_finite() || !signed_distance.is_finite() { return .None }
+    .Some(SurfProjection {
+        point: pt,
+        natural_normal: nat_n,
+        normal: eff_n,
+        u,
+        v,
+        distance,
+        signed_distance,
+    })
+}
+
+/// Evaluates a `ProfileSurface` (including `offset_mm`) at profile parameter `u`, picking the exact
+/// closed-form minimizing `v*(u)` for target point `p`.
+priv fn profile_eval_for_u(
+    surf: ProfileSurface,
+    offset_mm: f64,
+    doc: XtDocument,
+    p: typeo_core.Vec3,
+    u: f64,
+) -> Option<(f64, typeo_core.Vec3, typeo_core.Vec3, f64)> {
+    if !surf.spun {
+        let (base_c, nat_n) = surf.point_and_normal(doc, u, 0.0f64)?
+        let c_off = if offset_mm == 0.0f64 { base_c } else { base_c.add(nat_n.scale(offset_mm)) }
+        let v_mm = p.sub(c_off).dot(surf.direction)
+        let pt = c_off.add(surf.direction.scale(v_mm))
+        let d2 = p.sub(pt).norm_sq()
+        if !d2.is_finite() { return .None }
+        return .Some((v_mm / M_TO_MM, pt, nat_n, d2))
+    }
+    let (base_c, n0) = surf.point_and_normal(doc, u, 0.0f64)?
+    let q0 = if offset_mm == 0.0f64 { base_c } else { base_c.add(n0.scale(offset_mm)) }
+    let d_p = p.sub(surf.origin)
+    let rad_p = d_p.sub(surf.direction.scale(d_p.dot(surf.direction)))
+    let d_q = q0.sub(surf.origin)
+    let r_q = d_q.sub(surf.direction.scale(d_q.dot(surf.direction)))
+    let t_q = surf.direction.cross(r_q)
+    let v: f64 = if r_q.norm_sq() > 1.0e-24f64 && rad_p.norm_sq() > 1.0e-24f64 {
+        std.f64.atan2(rad_p.dot(t_q), rad_p.dot(r_q))
+    } else {
+        0.0f64
+    }
+    let (b_pt, nat_n) = surf.point_and_normal(doc, u, v)?
+    let pt = if offset_mm == 0.0f64 { b_pt } else { b_pt.add(nat_n.scale(offset_mm)) }
+    let d2 = p.sub(pt).norm_sq()
+    if !d2.is_finite() { return .None }
+    .Some((v, pt, nat_n, d2))
+}
+
+/// Computes the 1D search bracket `(u_lo, u_hi, u_periodic, n_samples)` for a `ProfileSurface`.
+priv fn profile_u_domain(
+    surf: ProfileSurface,
+    doc: XtDocument,
+    p: typeo_core.Vec3,
+) -> Option<(f64, f64, bool, u64)> {
+    if surf.profile.spline is .Some((basis, _, _)) {
+        let lo = basis.knots[basis.degree]
+        let hi = basis.knots[basis.count]
+        if hi <= lo { return .None }
+        let spans = if basis.count > basis.degree { basis.count - basis.degree } else { 1u64 }
+        let samples = std.num.clamp<u64>(spans * 4u64, 24u64, 64u64)
+        return .Some((lo, hi, basis.periodic, samples))
+    }
+    let node = doc.node_view(surf.profile.curve_idx)?
+    if node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
+        return .Some((0.0f64, std.f64.TAU, true, 32u64))
+    }
+    if node.node_type == NT_LINE {
+        let p0 = node.vec3("pvec")?.scale(M_TO_MM)
+        let d_mm = node.vec3("direction")?.scale(M_TO_MM)
+        let d2 = d_mm.norm_sq()
+        if d2 <= 1.0e-24f64 { return .None }
+        let u0 = p.sub(p0).dot(d_mm) / d2
+        // For SPUN_SURF(LINE), p could sit on the opposite side of the axis; bracket wide enough to include both.
+        let spread = (p.dist(p0) + p.dist(surf.origin)) / d2.sqrt() + 1.0f64
+        return .Some((u0 - spread, u0 + spread, false, 32u64))
+    }
+    .None
+}
+
+priv fn wrap_or_clamp(x: f64, lo: f64, hi: f64, periodic: bool) -> f64 {
+    if !periodic { return std.f64.clamp(x, lo, hi) }
+    let period = hi - lo
+    if period <= 0.0f64 { return lo }
+    std.f64.clamp(x - ((x - lo) / period).floor() * period, lo, hi)
+}
+
+/// 1D golden-section + parabolic refinement of `u` for a `ProfileSurface` around `(u_a, u_b)`.
+priv fn refine_profile_u(
+    surf: ProfileSurface,
+    offset_mm: f64,
+    doc: XtDocument,
+    p: typeo_core.Vec3,
+    lo: f64,
+    hi: f64,
+    periodic: bool,
+    u_left: f64,
+    u_right: f64,
+) -> Option<(f64, f64, typeo_core.Vec3, typeo_core.Vec3, f64)> {
+    let inv_phi: f64 = 0.6180339887498949f64
+    let a = u_left
+    let b = u_right
+    let c = b - inv_phi * (b - a)
+    let d = a + inv_phi * (b - a)
+    let fc_res = profile_eval_for_u(surf, offset_mm, doc, p, wrap_or_clamp(c, lo, hi, periodic))?
+    let fd_res = profile_eval_for_u(surf, offset_mm, doc, p, wrap_or_clamp(d, lo, hi, periodic))?
+    let fc = fc_res.3
+    let fd = fd_res.3
+    let best_u = if fc <= fd { c } else { d }
+    let best_res = if fc <= fd { fc_res } else { fd_res }
+
+    let tol = 1.0e-12f64 * std.f64.max(1.0f64, (hi - lo).abs())
+    for _iter in 0..48u64 {
+        if (b - a).abs() <= tol { break }
+        if fc < fd {
+            b = d
+            d = c
+            fd = fc
+            fd_res = fc_res
+            c = b - inv_phi * (b - a)
+            if profile_eval_for_u(surf, offset_mm, doc, p, wrap_or_clamp(c, lo, hi, periodic)) is .Some(r) {
+                fc = r.3
+                fc_res = r
+                if r.3 < best_res.3 { best_u = c; best_res = r }
+            } else {
+                break
+            }
+        } else {
+            a = c
+            c = d
+            fc = fd
+            fc_res = fd_res
+            d = a + inv_phi * (b - a)
+            if profile_eval_for_u(surf, offset_mm, doc, p, wrap_or_clamp(d, lo, hi, periodic)) is .Some(r) {
+                fd = r.3
+                fd_res = r
+                if r.3 < best_res.3 { best_u = d; best_res = r }
+            } else {
+                break
+            }
+        }
+    }
+    let final_u = wrap_or_clamp(best_u, lo, hi, periodic)
+    .Some((final_u, best_res.0, best_res.1, best_res.2, best_res.3))
+}
+
+priv fn project_profile_surface(
+    surf: ProfileSurface,
+    offset_mm: f64,
+    sense_sign: f64,
+    doc: XtDocument,
+    p: typeo_core.Vec3,
+    hint: Option<f64>,
+) -> Option<SurfProjection> {
+    // Fast exact path for SWEPT_SURF over a LINE (a flat plane).
+    if !surf.spun && surf.profile.spline is .None {
+        if doc.node_view(surf.profile.curve_idx) is .Some(ln) {
+            if ln.node_type == NT_LINE {
+                let p0 = ln.vec3("pvec")?.scale(M_TO_MM)
+                let d_mm = ln.vec3("direction")?.scale(M_TO_MM)
+                let (_, nat_n) = surf.point_and_normal(doc, 0.0f64, 0.0f64)?
+                let p0_off = p0.add(nat_n.scale(offset_mm))
+                let d_perp = d_mm.sub(surf.direction.scale(d_mm.dot(surf.direction)))
+                let dp2 = d_perp.norm_sq()
+                if dp2 > 1.0e-24f64 {
+                    let u = p.sub(p0_off).dot(d_perp) / dp2
+                    let (v, pt, n, _) = profile_eval_for_u(surf, offset_mm, doc, p, u)?
+                    return make_projection(p, pt, n, sense_sign, u, v)
+                }
+            }
+        }
+    }
+
+    let (lo, hi, periodic, n_samples) = profile_u_domain(surf, doc, p)?
+    let span = hi - lo
+    let step = span / n_samples.to_f64()
+
+    // Try warm-start hint first if provided.
+    let best_u: f64 = lo
+    let best_d2: f64 = std.f64.INFINITY
+    if hint is .Some(uh) {
+        if uh.is_finite() {
+            let u0 = wrap_or_clamp(uh, lo, hi, periodic)
+            let half_w = step
+            let u_l = if periodic { u0 - half_w } else { std.f64.max(lo, u0 - half_w) }
+            let u_r = if periodic { u0 + half_w } else { std.f64.min(hi, u0 + half_w) }
+            if refine_profile_u(surf, offset_mm, doc, p, lo, hi, periodic, u_l, u_r) is .Some((ru, rv, rpt, rn, rd2)) {
+                if rd2 <= 1.0e-10f64 {
+                    return make_projection(p, rpt, rn, sense_sign, ru, rv)
+                }
+                best_u = ru
+                best_d2 = rd2
+            }
+        }
+    }
+
+    // Coarse global scan across [lo, hi].
+    let end_i = if periodic { n_samples } else { n_samples + 1u64 }
+    for i in 0..end_i {
+        let u = lo + step * i.to_f64()
+        if profile_eval_for_u(surf, offset_mm, doc, p, u) is .Some((_, _, _, d2)) {
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_u = u
+            }
+        }
+    }
+    if !best_d2.is_finite() { return .None }
+
+    let u_l = if periodic { best_u - step } else { std.f64.max(lo, best_u - step) }
+    let u_r = if periodic { best_u + step } else { std.f64.min(hi, best_u + step) }
+    let (ru, rv, rpt, rn, _) = refine_profile_u(surf, offset_mm, doc, p, lo, hi, periodic, u_l, u_r)?
+    make_projection(p, rpt, rn, sense_sign, ru, rv)
+}
+
+/// Evaluates point (in mm) and partials `(P_u, P_v)` on a `SplineSurface` (supporting `offset_mm`).
+priv fn bspline_eval_partials_off(
+    surf: SplineSurface,
+    offset_mm: f64,
+    u: f64,
+    v: f64,
+) -> Option<(typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3)> {
+    if offset_mm == 0.0f64 {
+        return surf.point_and_partials(u, v)
+    }
+    let (pt0, n0) = surf.point_and_normal(u, v)?
+    let pt = pt0.add(n0.scale(offset_mm))
+    let u_lo = surf.u.knots[surf.u.degree]
+    let u_hi = surf.u.knots[surf.u.count]
+    let v_lo = surf.v.knots[surf.v.degree]
+    let v_hi = surf.v.knots[surf.v.count]
+    let hu = std.f64.max(1.0e-6f64 * (u_hi - u_lo), 1.0e-8f64)
+    let hv = std.f64.max(1.0e-6f64 * (v_hi - v_lo), 1.0e-8f64)
+
+    let ua = wrap_or_clamp(u - hu, u_lo, u_hi, surf.u.periodic)
+    let ub = wrap_or_clamp(u + hu, u_lo, u_hi, surf.u.periodic)
+    let du = ub - ua
+    let (pa0, na0) = surf.point_and_normal(ua, v)?
+    let (pb0, nb0) = surf.point_and_normal(ub, v)?
+    let pu = if du.abs() > 1.0e-15f64 {
+        pb0.add(nb0.scale(offset_mm)).sub(pa0.add(na0.scale(offset_mm))).scale(1.0f64 / du)
+    } else {
+        typeo_core.VEC3_ZERO
+    }
+
+    let va = wrap_or_clamp(v - hv, v_lo, v_hi, surf.v.periodic)
+    let vb = wrap_or_clamp(v + hv, v_lo, v_hi, surf.v.periodic)
+    let dv = vb - va
+    let (qa0, ma0) = surf.point_and_normal(u, va)?
+    let (qb0, mb0) = surf.point_and_normal(u, vb)?
+    let pv = if dv.abs() > 1.0e-15f64 {
+        qb0.add(mb0.scale(offset_mm)).sub(qa0.add(ma0.scale(offset_mm))).scale(1.0f64 / dv)
+    } else {
+        typeo_core.VEC3_ZERO
+    }
+    .Some((pt, pu, pv))
+}
+
+priv fn bspline_eval_pt_off(surf: SplineSurface, offset_mm: f64, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    if offset_mm == 0.0f64 {
+        return .Some(surf.point(u, v))
+    }
+    let (pt0, n0) = surf.point_and_normal(u, v)?
+    .Some(pt0.add(n0.scale(offset_mm)))
+}
+
+/// Damped 2D Gauss-Newton / Levenberg-Marquardt closest-point refinement on a `B_SURFACE`.
+priv fn refine_bspline_uv(
+    surf: SplineSurface,
+    offset_mm: f64,
+    p: typeo_core.Vec3,
+    u_init: f64,
+    v_init: f64,
+) -> Option<(f64, f64, f64)> {
+    let u_lo = surf.u.knots[surf.u.degree]
+    let u_hi = surf.u.knots[surf.u.count]
+    let v_lo = surf.v.knots[surf.v.degree]
+    let v_hi = surf.v.knots[surf.v.count]
+    let u = wrap_or_clamp(u_init, u_lo, u_hi, surf.u.periodic)
+    let v = wrap_or_clamp(v_init, v_lo, v_hi, surf.v.periodic)
+    let cur_pt = bspline_eval_pt_off(surf, offset_mm, u, v)?
+    let cur_d2 = p.sub(cur_pt).norm_sq()
+    let lambda: f64 = 1.0e-6f64
+
+    for _iter in 0..24u64 {
+        let .Some((pt, pu, pv)) = bspline_eval_partials_off(surf, offset_mm, u, v) else { break }
+        let r = pt.sub(p)
+        let d2 = r.norm_sq()
+        if d2 < cur_d2 { cur_d2 = d2 }
+        let gu = r.dot(pu)
+        let gv = r.dot(pv)
+        let g_norm = std.f64.hypot(gu, gv)
+        if g_norm <= 1.0e-12f64 { break }
+
+        let h00 = pu.dot(pu)
+        let h01 = pu.dot(pv)
+        let h11 = pv.dot(pv)
+        let diag_scale = std.f64.max(1.0e-12f64, std.f64.max(h00, h11))
+
+        let accepted: bool = false
+        for _bt in 0..8u64 {
+            let a00 = h00 + lambda * diag_scale
+            let a11 = h11 + lambda * diag_scale
+            let det = a00 * a11 - h01 * h01
+            if det <= 1.0e-24f64 {
+                lambda *= 10.0f64
+                continue
+            }
+            let du = (-gu * a11 + gv * h01) / det
+            let dv = (gu * h01 - gv * a00) / det
+            let nu = wrap_or_clamp(u + du, u_lo, u_hi, surf.u.periodic)
+            let nv = wrap_or_clamp(v + dv, v_lo, v_hi, surf.v.periodic)
+            if bspline_eval_pt_off(surf, offset_mm, nu, nv) is .Some(npt) {
+                let nd2 = p.sub(npt).norm_sq()
+                if nd2 < cur_d2 {
+                    let step_sz = std.f64.hypot(nu - u, nv - v)
+                    u = nu
+                    v = nv
+                    cur_d2 = nd2
+                    lambda = std.f64.max(1.0e-10f64, lambda * 0.25f64)
+                    accepted = true
+                    if step_sz <= 1.0e-12f64 { return .Some((u, v, cur_d2)) }
+                    break
+                }
+            }
+            lambda *= 4.0f64
+        }
+        if !accepted { break }
+    }
+    .Some((u, v, cur_d2))
+}
+
+priv fn project_bspline_surface(
+    surf: SplineSurface,
+    offset_mm: f64,
+    sense_sign: f64,
+    p: typeo_core.Vec3,
+    hint: Option<(f64, f64)>,
+) -> Option<SurfProjection> {
+    let u_lo = surf.u.knots[surf.u.degree]
+    let u_hi = surf.u.knots[surf.u.count]
+    let v_lo = surf.v.knots[surf.v.degree]
+    let v_hi = surf.v.knots[surf.v.count]
+
+    let best_u = 0.5f64 * (u_lo + u_hi)
+    let best_v = 0.5f64 * (v_lo + v_hi)
+    let best_d2 = std.f64.INFINITY
+
+    if hint is .Some((uh, vh)) {
+        if uh.is_finite() && vh.is_finite() {
+            if refine_bspline_uv(surf, offset_mm, p, uh, vh) is .Some((ru, rv, rd2)) {
+                if rd2 <= 1.0e-10f64 {
+                    let (bpt, bn) = surf.point_and_normal(ru, rv)?
+                    let pt = if offset_mm == 0.0f64 { bpt } else { bpt.add(bn.scale(offset_mm)) }
+                    return make_projection(p, pt, bn, sense_sign, ru, rv)
+                }
+                best_u = ru
+                best_v = rv
+                best_d2 = rd2
+            }
+        }
+    }
+
+    let u_spans = if surf.u.count > surf.u.degree { surf.u.count - surf.u.degree } else { 1u64 }
+    let v_spans = if surf.v.count > surf.v.degree { surf.v.count - surf.v.degree } else { 1u64 }
+    let nu = std.num.clamp<u64>(u_spans * 2u64 + 1u64, 9u64, 25u64)
+    let nv = std.num.clamp<u64>(v_spans * 2u64 + 1u64, 9u64, 25u64)
+
+    for i in 0..nu {
+        let u = u_lo + (u_hi - u_lo) * i.to_f64() / (nu - 1u64).to_f64()
+        for j in 0..nv {
+            let v = v_lo + (v_hi - v_lo) * j.to_f64() / (nv - 1u64).to_f64()
+            if bspline_eval_pt_off(surf, offset_mm, u, v) is .Some(q) {
+                let d2 = p.sub(q).norm_sq()
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_u = u
+                    best_v = v
+                }
+            }
+        }
+    }
+    if !best_d2.is_finite() { return .None }
+    let (ru, rv, _) = refine_bspline_uv(surf, offset_mm, p, best_u, best_v)?
+    let (bpt, bn) = surf.point_and_normal(ru, rv)?
+    let pt = if offset_mm == 0.0f64 { bpt } else { bpt.add(bn.scale(offset_mm)) }
+    make_projection(p, pt, bn, sense_sign, ru, rv)
+}
+
+/// Projects 3D point `p` (in mm) onto the closest point on `s`, optionally warm-starting iterative
+/// surfaces from `(u_hint, v_hint)`.
+pub fn SurfEval.project_point_with_hint(
+    s: SurfEval,
+    doc: XtDocument,
+    p: typeo_core.Vec3,
+    u_hint: f64,
+    v_hint: f64,
+) -> Option<SurfProjection> {
+    if !p.is_finite() { return .None }
+    match s.geom {
+        .Plane { frame, y_axis } => {
+            let origin_off = frame.origin.add(frame.axis.scale(s.offset_mm))
+            let d = p.sub(origin_off)
+            let u_mm = d.dot(frame.ref_direction)
+            let v_mm = d.dot(y_axis)
+            let pt = origin_off.add(frame.ref_direction.scale(u_mm)).add(y_axis.scale(v_mm))
+            make_projection(p, pt, frame.axis, s.sense_sign, u_mm / M_TO_MM, v_mm / M_TO_MM)
+        },
+        .Cylinder { frame, y_axis, radius } => {
+            let r_eff = radius + s.offset_mm
+            let d = p.sub(frame.origin)
+            let v_mm = d.dot(frame.axis)
+            let rad = d.sub(frame.axis.scale(v_mm))
+            let rho = rad.norm()
+            let (u, r_hat): (f64, typeo_core.Vec3) = if rho > 1.0e-12f64 {
+                let rh = rad.scale(1.0f64 / rho)
+                (std.f64.atan2(rh.dot(y_axis), rh.dot(frame.ref_direction)), rh)
+            } else {
+                let uh = if u_hint.is_finite() { u_hint } else { 0.0f64 }
+                let (su, cu) = uh.sin_cos()
+                (uh, frame.ref_direction.scale(cu).add(y_axis.scale(su)))
+            }
+            let pt = frame.origin.add(r_hat.scale(r_eff)).add(frame.axis.scale(v_mm))
+            make_projection(p, pt, r_hat, s.sense_sign, u, v_mm / M_TO_MM)
+        },
+        .Cone { frame, y_axis, radius, sin_a, cos_a } => {
+            let d = p.sub(frame.origin)
+            let z = d.dot(frame.axis)
+            let rad = d.sub(frame.axis.scale(z))
+            let rho = rad.norm()
+            let (u, r_hat): (f64, typeo_core.Vec3) = if rho > 1.0e-12f64 {
+                let rh = rad.scale(1.0f64 / rho)
+                (std.f64.atan2(rh.dot(y_axis), rh.dot(frame.ref_direction)), rh)
+            } else {
+                let uh = if u_hint.is_finite() { u_hint } else { 0.0f64 }
+                let (su, cu) = uh.sin_cos()
+                (uh, frame.ref_direction.scale(cu).add(y_axis.scale(su)))
+            }
+            let r_eff = radius + s.offset_mm / cos_a
+            let s_param = (rho - r_eff) * sin_a + z * cos_a
+            let q_rho = r_eff + s_param * sin_a
+            let s_clamped = if q_rho < 0.0f64 && sin_a.abs() > 1.0e-12f64 { -r_eff / sin_a } else { s_param }
+            let final_rho = std.f64.max(0.0f64, r_eff + s_clamped * sin_a)
+            let final_z = s_clamped * cos_a
+            let v_mm = final_z + s.offset_mm * sin_a
+            let pt = frame.origin.add(r_hat.scale(final_rho)).add(frame.axis.scale(final_z))
+            let nat_n = r_hat.scale(cos_a).sub(frame.axis.scale(sin_a)).normalize()?
+            make_projection(p, pt, nat_n, s.sense_sign, u, v_mm / M_TO_MM)
+        },
+        .Sphere { frame, y_axis, radius } => {
+            let r_eff = radius + s.offset_mm
+            let d = p.sub(frame.origin)
+            let dn = d.norm()
+            let dir = if dn > 1.0e-12f64 { d.scale(1.0f64 / dn) } else { frame.ref_direction }
+            let u = std.f64.atan2(dir.dot(y_axis), dir.dot(frame.ref_direction))
+            let v = std.f64.asin(std.f64.clamp(dir.dot(frame.axis), -1.0f64, 1.0f64))
+            let pt = frame.origin.add(dir.scale(r_eff))
+            make_projection(p, pt, dir, s.sense_sign, u, v)
+        },
+        .Torus { frame, y_axis, major_radius, minor_radius } => {
+            let d = p.sub(frame.origin)
+            let z = d.dot(frame.axis)
+            let rad = d.sub(frame.axis.scale(z))
+            let rho = rad.norm()
+            let u0 = if rho > 1.0e-12f64 {
+                std.f64.atan2(rad.dot(y_axis), rad.dot(frame.ref_direction))
+            } else if u_hint.is_finite() {
+                u_hint
+            } else {
+                0.0f64
+            }
+            let u_cands: [f64; 2] = [u0, u0 + std.f64.PI]
+            let best_opt: Option<SurfProjection> = .None
+            for uc in u_cands {
+                let (su, cu) = uc.sin_cos()
+                let r_hat = frame.ref_direction.scale(cu).add(y_axis.scale(su))
+                let c_minor = frame.origin.add(r_hat.scale(major_radius))
+                let w = p.sub(c_minor)
+                let v0 = std.f64.atan2(w.dot(frame.axis), w.dot(r_hat))
+                let v_cands: [f64; 2] = [v0, v0 + std.f64.PI]
+                for vc in v_cands {
+                    if s.point_and_natural_normal(doc, uc, vc) is .Some((pt, nat_n)) {
+                        if make_projection(p, pt, nat_n, s.sense_sign, uc, vc) is .Some(proj) {
+                            let better = match best_opt {
+                                .None => true,
+                                .Some(prev) => proj.distance < prev.distance,
+                            }
+                            if better { best_opt = .Some(proj) }
+                        }
+                    }
+                }
+            }
+            let _ = minor_radius
+            best_opt
+        },
+        .BSpline { surf } => project_bspline_surface(surf, s.offset_mm, s.sense_sign, p, .Some((u_hint, v_hint))),
+        .Profile { surf } => project_profile_surface(surf, s.offset_mm, s.sense_sign, doc, p, .Some(u_hint)),
+    }
+}
+
+/// Projects 3D point `p` (in mm) onto the closest point on `s`.
+pub fn SurfEval.project_point(s: SurfEval, doc: XtDocument, p: typeo_core.Vec3) -> Option<SurfProjection> {
+    if !p.is_finite() { return .None }
+    match s.geom {
+        .BSpline { surf } => project_bspline_surface(surf, s.offset_mm, s.sense_sign, p, .None),
+        .Profile { surf } => project_profile_surface(surf, s.offset_mm, s.sense_sign, doc, p, .None),
+        _ => s.project_point_with_hint(doc, p, 0.0f64, 0.0f64),
+    }
+}
