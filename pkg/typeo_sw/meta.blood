@@ -96,8 +96,10 @@ priv fn scan_version_from_binary_stream(bytes: [u8]) -> (u32, u32, str) {
     let low_ascii = typeo_core.ascii_lower(ascii_text)
     let sw_pos: Option<u64> = try { .Some(low_ascii.find("solidworks")?) } catch { std.NotFound => .None }
     if sw_pos is .Some(p) {
-        let end = if p + 48u64 < ascii_text.len() { p + 48u64 } else { ascii_text.len() }
-        let snippet: view str = ascii_text[p..end]
+        let start = ascii_text.floor_char_boundary(p)
+        let raw_end = if p + 48u64 < ascii_text.len() { p + 48u64 } else { ascii_text.len() }
+        let end = ascii_text.floor_char_boundary(raw_end)
+        let snippet: view str = ascii_text[start..end]
         if scan_year_in_text(snippet.to_owned()) is .Some(yr) {
             best_year = yr
             raw_str = clean_printable_prefix(snippet.to_owned())

@@ -270,21 +270,22 @@ priv fn decode_xml_bytes(bytes: [u8]) -> str {
     if n >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
         return std.text.from_utf8_lossy(bytes[3..n])
     }
-    // Heuristic for BOM-less UTF-16LE XML (`<\0?\0` or `<\0[A-Za-z]\0` near start)
-    let probe_lim = if n > 16u64 { 16u64 } else { n }
+    // Heuristic for BOM-less UTF-16LE XML (`<\0?\0` or `<\0[A-Za-z]\0` near start,
+    // including after an odd-length leading prefix such as 1-byte `0x56`).
+    let probe_lim = if n > 32u64 { 32u64 } else { n }
     if probe_lim >= 4u64 {
-        let is_u16le = for i in 0..probe_lim - 3u64 {
+        let u16le_start: Option<u64> = for i in 0..probe_lim - 3u64 {
             if bytes[i] == '<' && bytes[i + 1u64] == 0u8 && bytes[i + 3u64] == 0u8 {
                 let b2 = bytes[i + 2u64]
                 if b2 == '?' || (b2 >= 'A' && b2 <= 'Z') || (b2 >= 'a' && b2 <= 'z') {
-                    break true
+                    break .Some(i)
                 }
             }
         } else {
-            false
+            .None
         }
-        if is_u16le {
-            return typeo_core.decode_utf16le_raw(bytes)
+        if u16le_start is .Some(start) {
+            return typeo_core.decode_utf16le_raw(bytes[start..n])
         }
     }
     std.text.from_utf8_lossy(bytes)

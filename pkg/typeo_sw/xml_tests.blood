@@ -52,6 +52,16 @@ test "parse_xml decodes UTF-16LE BOM and BOM-less UTF-16LE XML" {
     assert vals.len() == 1u64
     let .Some(vn) = d2.node_view(vals[0]) else { assert false; return }
     assert vn.text == "42"
+
+    // Odd 1-byte 0x56 leading prefix before BOM-less UTF-16LE XML
+    let odd_prefixed = std.bytes.Writer.new()
+    odd_prefixed.push_u8(0x56u8)
+    odd_prefixed.push_bytes(bom_bytes.view_of()[2..bom_bytes.len()])
+    let d3 = parse_xml("odd_u16le.xml", odd_prefixed.into_vec().view_of())?
+    let .Some(r3) = d3.root() else { assert false; return }
+    let .Some(n3) = d3.node_view(r3) else { assert false; return }
+    assert n3.local_tag == "Doc"
+    assert n3.attr_local("name") == .Some("Bolt")
 }
 
 test "parse_xml enforces depth cap, element cap, and tag matching" {

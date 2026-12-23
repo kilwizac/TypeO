@@ -140,3 +140,20 @@ test "multi-config discovery, KeyWords SourceIndex, Cutlist XML, and Preview BMP
     assert thumb.bytes.len() == 14u64
     assert thumb.bytes[0] == 'B' && thumb.bytes[1] == 'M'
 }
+
+test "detect_version handles binary Header2 with high bytes straddling offset 48 without utf8_boundary trap" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.Ole2V3)
+    // "SolidWorks 2024 " (16B) + 31 ASCII spaces = 47B, followed by [0xFF, 0xFE] which
+    // expand to 3-byte U+FFFD straddling offset p + 48 in from_utf8_lossy.
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"SolidWorks 2024 ")
+    for _ in 0..31u64 { w.push_u8(' ') }
+    w.push_bytes([0xFFu8, 0xFEu8, 0x80u8, 0x00u8])
+    a.add_stream("Header2", w.into_vec(), false)
+
+    let diag = typeo_core.DiagnosticLog.new()
+    let empty_ole: [typeo_core.PropertySet; 0] = []
+    let v = detect_version(a, empty_ole, mut diag)
+    assert v.major_year == 2024u32
+    assert v.raw_string == "SolidWorks 2024"
+}
