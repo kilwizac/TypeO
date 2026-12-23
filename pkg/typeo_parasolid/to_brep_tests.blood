@@ -760,12 +760,21 @@ test "SDL/TYSA_COLOUR propagation, OFFSET_SURF negation on minus sense, ROLLING_
     let .Some(fc) = model.faces[0].color else { assert false; return }
     assert (fc.r - 0.9f32).abs() < 1.0e-5f32
 
-    // Procedural warnings emitted for ROLLING_BALL_BLEND, OFFSET_SURF, and INTERSECTION
+    // Procedural warnings emitted for ROLLING_BALL_BLEND and INTERSECTION (OFFSET_SURF is exact!)
     let proc_warnings: u64 = 0u64
     for d in model.diagnostics.entries {
         if d.code == "PARASOLID_PROCEDURAL_ENTITY" { proc_warnings += 1u64 }
     }
-    assert proc_warnings == 3u64
+    assert proc_warnings == 2u64
+
+    // Face 1 (node 11) uses exact Surface.Offset with negated -5.0 mm distance over basis Plane.
+    let offset_ok = match model.surfaces[model.faces[1].surface.to_u64()] {
+        .Offset { basis, distance } => {
+            (distance - (-5.0f64)).abs() < 1.0e-9f64 && model.surfaces[basis.to_u64()] is .Plane { .. }
+        },
+        _ => false,
+    }
+    assert offset_ok
 
     // Tolerant edge 0 lifted from SP_CURVE into 3D Polyline in mm + CoEdge pcurve attached
     assert model.edges[0].curve is .Some(_)
@@ -1245,8 +1254,8 @@ test "links to body and attribute neighbours outside a part transmit are accepte
     assert !links_accepted(lost_identifier)
 }
 
-test "OFFSET_SURF falls back to its basis only when the two coincide" {
-    for (offset_m, resolved) in [(0.0f64, true), (0.002f64, false)] {
+test "OFFSET_SURF simplifies to its basis at zero offset and emits Surface.Offset otherwise" {
+    for (offset_m, zero) in [(0.0f64, true), (0.002f64, false)] {
         let b = xt_builder_new()
         emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
         emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
@@ -1261,8 +1270,18 @@ test "OFFSET_SURF falls back to its basis only when the two coincide" {
         xt_f64(mut b, 1.0f64)
         let bytes = xt_finish(move b)
         let model = decode_xt_to_brep(bytes.view_of())?
-        let .ProceduralApprox { fallback, .. } = model.surfaces[model.faces[0].surface.to_u64()] else { assert false; return }
-        assert fallback.is_some() == resolved
+        assert model.diagnostics.is_empty()
+        assert model.validate().is_empty()
+        if zero {
+            assert model.surfaces[model.faces[0].surface.to_u64()] is .Plane { .. }
+        } else {
+            let .Offset { basis, distance } = model.surfaces[model.faces[0].surface.to_u64()] else {
+                assert false
+                return
+            }
+            assert (distance - 2.0f64).abs() < 1.0e-9f64
+            assert model.surfaces[basis.to_u64()] is .Plane { .. }
+        }
     }
 }
 
@@ -1538,4 +1557,324 @@ test "torus with a negative major radius becomes a revolved arc on the inner par
     let w = weights[1]
     let mid = control_points[0].add(control_points[2]).add(control_points[1].scale(2.0f64 * w)).scale(1.0f64 / (2.0f64 + 2.0f64 * w))
     assert mid.approx_eq(typeo_core.Vec3.new(2.0f64, 0.0f64, 0.0f64), 1.0e-9f64)
+}
+
+priv fn emit_offset_surf(mut b: XtBuilder, idx: u32, sense: u8, basis_idx: u32, offset_m: f64) {
+    xt_begin_node(mut b, NT_OFFSET_SURF, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    b.w.push_u8('+')
+    b.w.push_u8(1u8)
+    xt_ptr(mut b, basis_idx)
+    xt_f64(mut b, offset_m)
+    xt_f64(mut b, 1.0f64)
+}
+
+test "OFFSET_SURF preserves normal parity across minus-sense basis, SWEPT/SPUN, nested chains, and cycles" {
+    // 1. Nested minus-sense chain: Plane 20 ('-') <- Offset 21 ('-', +0.005m) <- Offset 22 ('-', +0.003m).
+    //    Face 10 ('-') => same_sense = true (+Z); Face 11 ('+') => same_sense = false (-Z).
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 11u32, 0u32, 2u32, 22u32, '-')
+    emit_face(mut b, 11u32, 0u32, 12u32, 0u32, 2u32, 22u32, '+')
+    emit_face(mut b, 12u32, 0u32, 13u32, 0u32, 2u32, 32u32, '-')
+    emit_face(mut b, 13u32, 0u32, 0u32,  0u32, 2u32, 42u32, '-')
+
+    emit_plane(mut b, 20u32, '-', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_offset_surf(mut b, 21u32, '-', 20u32, 0.005f64)
+    emit_offset_surf(mut b, 22u32, '-', 21u32, 0.003f64)
+
+    // SWEPT_SURF 31 (sense '-') over reversed CIRCLE 30 (sense '-'), offset by +0.002m in Offset 32 ('-').
+    emit_circle(mut b, 30u32, '-', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.01f64)
+    xt_begin_node(mut b, NT_SWEPT_SURF, .None, 31u32)
+    xt_common_geom(mut b, 31i32, '-')
+    xt_ptr(mut b, 30u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 1.0f64)
+    emit_offset_surf(mut b, 32u32, '-', 31u32, 0.002f64)
+
+    // SPUN_SURF 41 (sense '-') over LINE 40 (sense '+'), offset by +0.004m in Offset 42 ('-').
+    emit_line(mut b, 40u32, '+', 0.01f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    xt_begin_node(mut b, NT_SPUN_SURF, .None, 41u32)
+    xt_common_geom(mut b, 41i32, '-')
+    xt_ptr(mut b, 40u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut b, 0.01f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.01f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 6.283185307179586f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut b, 1.0f64)
+    emit_offset_surf(mut b, 42u32, '-', 41u32, 0.004f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    assert model.diagnostics.is_empty()
+    assert model.validate().is_empty()
+    assert model.faces[0].same_sense
+    assert !model.faces[1].same_sense
+
+    // Nested offset chain: -3.0 mm over -5.0 mm over Plane.
+    let .Offset { basis: b_mid, distance: d_outer } = model.surfaces[model.faces[0].surface.to_u64()] else {
+        assert false
+        return
+    }
+    assert (d_outer - (-3.0f64)).abs() < 1.0e-9f64
+    let .Offset { basis: b_plane, distance: d_inner } = model.surfaces[b_mid.to_u64()] else {
+        assert false
+        return
+    }
+    assert (d_inner - (-5.0f64)).abs() < 1.0e-9f64
+    assert model.surfaces[b_plane.to_u64()] is .Plane { .. }
+
+    // Offset over SWEPT_SURF('-'): -2.0 mm over LinearExtrusion with flipped direction -Z.
+    let .Offset { basis: b_swept, distance: d_swept } = model.surfaces[model.faces[2].surface.to_u64()] else {
+        assert false
+        return
+    }
+    assert (d_swept - (-2.0f64)).abs() < 1.0e-9f64
+    let .LinearExtrusion { direction: sw_dir, .. } = model.surfaces[b_swept.to_u64()] else {
+        assert false
+        return
+    }
+    assert sw_dir == typeo_core.VEC3_Z.neg()
+
+    // Offset over SPUN_SURF('-'): -4.0 mm over Revolution with flipped axis -Z.
+    let .Offset { basis: b_spun, distance: d_spun } = model.surfaces[model.faces[3].surface.to_u64()] else {
+        assert false
+        return
+    }
+    assert (d_spun - (-4.0f64)).abs() < 1.0e-9f64
+    let .Revolution { axis: sp_axis, .. } = model.surfaces[b_spun.to_u64()] else {
+        assert false
+        return
+    }
+    assert sp_axis == typeo_core.VEC3_Z.neg()
+
+    // 2. Adversarial self-cycle (20 -> 20) and mutual cycle (21 -> 22 -> 21) terminate safely.
+    let c = xt_builder_new()
+    emit_body(mut c, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut c, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut c, 10u32, 0u32, 11u32, 0u32, 2u32, 20u32, '+')
+    emit_face(mut c, 11u32, 0u32, 0u32,  0u32, 2u32, 21u32, '+')
+    emit_offset_surf(mut c, 20u32, '+', 20u32, 0.001f64)
+    emit_offset_surf(mut c, 21u32, '+', 22u32, 0.001f64)
+    emit_offset_surf(mut c, 22u32, '+', 21u32, 0.001f64)
+    let cyc_model = decode_xt_to_brep(xt_finish(move c).view_of())?
+    assert cyc_model.diagnostics.warning_count() >= 2u64
+    assert cyc_model.validate().is_empty()
+
+    // 3. Multi-loop planar face on OFFSET_SURF(PLANE) with inner hole loop listed first picks outer rectangle.
+    let bp = xt_builder_new()
+    emit_body(mut bp, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut bp, 2u32, 1u32, 0u32, 4u32, 0u32)
+    emit_plane(mut bp, 11u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_offset_surf(mut bp, 10u32, '+', 11u32, 0.005f64)
+    emit_face(mut bp, 4u32, 0u32, 0u32, 5u32, 2u32, 10u32, '+')
+
+    // Loop 5 (listed first): inner circular hole r=0.002 m at z=0.005 m
+    emit_loop(mut bp, 5u32, 30u32, 4u32, 6u32)
+    emit_point(mut bp, 20u32, 0.007f64, 0.005f64, 0.005f64)
+    emit_vertex(mut bp, 21u32, 20u32, 1.0e-7f64)
+    emit_circle(mut bp, 22u32, '+', 0.005f64, 0.005f64, 0.005f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.002f64)
+    emit_edge(mut bp, 23u32, 30u32, 22u32, 1.0e-7f64)
+    emit_fin(mut bp, 30u32, 5u32, 30u32, 30u32, 21u32, 0u32, 23u32, 0u32, '-')
+
+    // Loop 6 (listed second): outer 0.01 x 0.01 m square at z=0.005 m
+    emit_loop(mut bp, 6u32, 50u32, 4u32, 0u32)
+    emit_point(mut bp, 40u32, 0.0f64, 0.0f64, 0.005f64)
+    emit_point(mut bp, 41u32, 0.01f64, 0.0f64, 0.005f64)
+    emit_point(mut bp, 42u32, 0.01f64, 0.01f64, 0.005f64)
+    emit_point(mut bp, 43u32, 0.0f64, 0.01f64, 0.005f64)
+    for i in 0..4u32 { emit_vertex(mut bp, 44u32 + i, 40u32 + i, 1.0e-7f64) }
+    emit_line(mut bp, 60u32, '+', 0.0f64, 0.0f64, 0.005f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_line(mut bp, 61u32, '+', 0.01f64, 0.0f64, 0.005f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_line(mut bp, 62u32, '+', 0.01f64, 0.01f64, 0.005f64, -1.0f64, 0.0f64, 0.0f64)
+    emit_line(mut bp, 63u32, '+', 0.0f64, 0.01f64, 0.005f64, 0.0f64, -1.0f64, 0.0f64)
+    for i in 0..4u32 {
+        emit_edge(mut bp, 70u32 + i, 50u32 + i, 60u32 + i, 1.0e-7f64)
+        let fwd = 50u32 + ((i + 1u32) % 4u32)
+        let bwd = 50u32 + ((i + 3u32) % 4u32)
+        let vtx = 44u32 + ((i + 1u32) % 4u32)
+        emit_fin(mut bp, 50u32 + i, 6u32, fwd, bwd, vtx, 0u32, 70u32 + i, 0u32, '+')
+    }
+    let pl_off_model = decode_xt_to_brep(xt_finish(move bp).view_of())?
+    assert pl_off_model.validate().is_empty()
+    assert !pl_off_model.loops[pl_off_model.faces[0].loops[0].to_u64()].outer
+    assert pl_off_model.loops[pl_off_model.faces[0].loops[1].to_u64()].outer
+}
+
+test "SP_CURVE hosted on OFFSET_SURF evaluates accurately across analytic, B_SURFACE, SWEPT/SPUN, and nested offsets" {
+    let tau = 2.0f64 * std.f64.PI
+
+    // 1. OFFSET_SURF over CYLINDER (both '+' and '-' basis sense -> R = 13 mm and R = 7 mm).
+    let cyl_cases: [(u8, f64); 2] = [('+', 13.0f64), ('-', 7.0f64)]
+    for (basis_sense, expected_r) in cyl_cases {
+        let b = xt_builder_new()
+        emit_tolerant_edge(
+            mut b, true, '+', (typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO),
+            typeo_core.Vec2.new(0.0f64, 0.02f64), typeo_core.Vec2.new(tau, 0.02f64), (0.0f64, 1.0f64),
+        )
+        emit_cylinder(mut b, 51u32, basis_sense, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+        emit_offset_surf(mut b, 50u32, basis_sense, 51u32, 0.003f64)
+        let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+        let pts = edge_polyline(model)
+        assert pts.len() > 40u64
+        let centre = typeo_core.Vec3.new(0.0f64, 0.0f64, 20.0f64)
+        for p in pts {
+            assert (p.dist(centre) - expected_r).abs() < 1.0e-6f64
+            assert (p.z - 20.0f64).abs() < 1.0e-6f64
+        }
+        assert model.validate().is_empty()
+    }
+
+    // 2. OFFSET_SURF (+0.004 m) over CONE (R=10 mm, half_angle=30 deg) at v = 0.02 m.
+    let half_a = std.f64.PI / 6.0f64
+    let cos_a = half_a.cos()
+    let sin_a = half_a.sin()
+    let v_m: f64 = 0.02f64
+    let r_base_mm = 10.0f64 + 20.0f64 * sin_a / cos_a
+    let expected_cone_r = r_base_mm + 4.0f64 * cos_a
+    let expected_cone_z = 20.0f64 - 4.0f64 * sin_a
+    let bc = xt_builder_new()
+    emit_tolerant_edge(
+        mut bc, true, '+', (typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO),
+        typeo_core.Vec2.new(0.0f64, v_m), typeo_core.Vec2.new(tau, v_m), (0.0f64, 1.0f64),
+    )
+    xt_begin_node(mut bc, NT_CONE, .None, 51u32)
+    xt_common_geom(mut bc, 51i32, '+')
+    xt_vec3(mut bc, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut bc, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut bc, 0.010f64)
+    xt_f64(mut bc, sin_a)
+    xt_f64(mut bc, cos_a)
+    xt_vec3(mut bc, 1.0f64, 0.0f64, 0.0f64)
+    emit_offset_surf(mut bc, 50u32, '+', 51u32, 0.004f64)
+    let cone_model = decode_xt_to_brep(xt_finish(move bc).view_of())?
+    let cone_pts = edge_polyline(cone_model)
+    assert cone_pts.len() > 40u64
+    for p in cone_pts {
+        let rr = (p.x * p.x + p.y * p.y).sqrt()
+        assert (rr - expected_cone_r).abs() < 1.0e-6f64
+        assert (p.z - expected_cone_z).abs() < 1.0e-6f64
+    }
+
+    // 3. OFFSET_SURF (+0.002 m) over parabolic B_SURFACE: P(u,v) = (50u, 20v, 40v(1-v)).
+    //    P_u = (50, 0, 0), P_v = (0, 20, 40(1-2v)) => N = (0, -2(1-2v), 1) / sqrt(1 + 4(1-2v)^2).
+    //    At v = 0.5: P = (0, 10, 10), N = (0, 0, 1) => P_offset = (0, 10, 12)!
+    let bn = xt_builder_new()
+    emit_tolerant_edge(
+        mut bn, false, '+',
+        (typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64), typeo_core.Vec3.new(0.0f64, 0.02f64, 0.0f64)),
+        typeo_core.Vec2.new(0.0f64, 0.0f64), typeo_core.Vec2.new(0.0f64, 1.0f64), (0.0f64, 1.0f64),
+    )
+    xt_begin_node(mut bn, NT_B_SURFACE, .None, 51u32)
+    xt_common_geom(mut bn, 51i32, '+')
+    xt_ptr(mut bn, 52u32)
+    xt_ptr(mut bn, 0u32)
+    xt_begin_node(mut bn, NT_NURBS_SURF, .None, 52u32)
+    bn.w.push_u8(0u8); bn.w.push_u8(0u8)
+    bn.w.push_u16_be(1u16); bn.w.push_u16_be(2u16)
+    bn.w.push_u32_be(2u32); bn.w.push_u32_be(3u32)
+    bn.w.push_u8(0u8); bn.w.push_u8(0u8)
+    bn.w.push_u32_be(2u32); bn.w.push_u32_be(2u32)
+    for _ in 0..4u64 { bn.w.push_u8(0u8) }
+    bn.w.push_u16_be(3u16)
+    xt_ptr(mut bn, 53u32); xt_ptr(mut bn, 54u32); xt_ptr(mut bn, 55u32); xt_ptr(mut bn, 56u32); xt_ptr(mut bn, 56u32)
+    emit_bspline_vertices(mut bn, 53u32, [
+        0.0f64, 0.0f64, 0.0f64,  0.0f64, 0.01f64, 0.02f64,  0.0f64, 0.02f64, 0.0f64,
+        0.05f64, 0.0f64, 0.0f64, 0.05f64, 0.01f64, 0.02f64, 0.05f64, 0.02f64, 0.0f64,
+    ])
+    emit_knot_mult(mut bn, 54u32, [2i16, 2i16])
+    emit_knot_mult(mut bn, 55u32, [3i16, 3i16])
+    emit_knot_set(mut bn, 56u32, [0.0f64, 1.0f64])
+    emit_offset_surf(mut bn, 50u32, '+', 51u32, 0.002f64)
+    let nurbs_model = decode_xt_to_brep(xt_finish(move bn).view_of())?
+    let nurbs_pts = edge_polyline(nurbs_model)
+    assert nurbs_pts.len() > 20u64
+    let peak_z: f64 = 0.0f64
+    for p in nurbs_pts {
+        assert p.x.abs() < 1.0e-9f64
+        peak_z = std.f64.max(peak_z, p.z)
+    }
+    // Original parabola peak at v=0.5 is z=10 mm; +2 mm offset lifts peak to exact z=12 mm!
+    assert (peak_z - 12.0f64).abs() < 1.0e-4f64
+    // At v=0: N = (0, -2, 1)/sqrt(5), so P_offset(0,0) = (0, -4/sqrt(5), 2/sqrt(5)).
+    let inv_s5 = 1.0f64 / 5.0f64.sqrt()
+    assert nurbs_pts[0].approx_eq(typeo_core.Vec3.new(0.0f64, -4.0f64 * inv_s5, 2.0f64 * inv_s5), 1.0e-6f64)
+
+    // 4. OFFSET_SURF (+0.003 m) over SWEPT_SURF with reversed CIRCLE section ('-') => inward normal, R = 7 mm.
+    let bsw = xt_builder_new()
+    emit_tolerant_edge(
+        mut bsw, true, '+', (typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO),
+        typeo_core.Vec2.new(0.0f64, 0.01f64), typeo_core.Vec2.new(tau, 0.01f64), (0.0f64, 1.0f64),
+    )
+    emit_circle(mut bsw, 52u32, '-', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.010f64)
+    xt_begin_node(mut bsw, NT_SWEPT_SURF, .None, 51u32)
+    xt_common_geom(mut bsw, 51i32, '+')
+    xt_ptr(mut bsw, 52u32)
+    xt_vec3(mut bsw, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut bsw, 1.0f64)
+    emit_offset_surf(mut bsw, 50u32, '+', 51u32, 0.003f64)
+    let swept_pts = edge_polyline(decode_xt_to_brep(xt_finish(move bsw).view_of())?)
+    assert swept_pts.len() > 40u64
+    for p in swept_pts {
+        assert ((p.x * p.x + p.y * p.y).sqrt() - 7.0f64).abs() < 1.0e-6f64
+        assert (p.z - 10.0f64).abs() < 1.0e-6f64
+    }
+
+    // 5. OFFSET_SURF (+0.003 m) over SPUN_SURF ('+') with vertical LINE ('+') at x=10 mm:
+    //    Parasolid SPUN_SURF natural normal = Z x (Z x X) = -X (inward), so +3 mm offset => R = 7 mm.
+    let bsp = xt_builder_new()
+    emit_tolerant_edge(
+        mut bsp, true, '+', (typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO),
+        typeo_core.Vec2.new(0.01f64, 0.0f64), typeo_core.Vec2.new(0.01f64, tau), (0.0f64, 1.0f64),
+    )
+    emit_line(mut bsp, 52u32, '+', 0.010f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    xt_begin_node(mut bsp, NT_SPUN_SURF, .None, 51u32)
+    xt_common_geom(mut bsp, 51i32, '+')
+    xt_ptr(mut bsp, 52u32)
+    xt_vec3(mut bsp, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut bsp, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut bsp, 0.010f64, 0.0f64, 0.0f64)
+    xt_vec3(mut bsp, 0.010f64, 0.0f64, 0.0f64)
+    xt_f64(mut bsp, 0.0f64)
+    xt_f64(mut bsp, tau)
+    xt_vec3(mut bsp, 1.0f64, 0.0f64, 0.0f64)
+    xt_f64(mut bsp, 1.0f64)
+    emit_offset_surf(mut bsp, 50u32, '+', 51u32, 0.003f64)
+    let spun_pts = edge_polyline(decode_xt_to_brep(xt_finish(move bsp).view_of())?)
+    assert spun_pts.len() > 40u64
+    for p in spun_pts {
+        assert ((p.x * p.x + p.y * p.y).sqrt() - 7.0f64).abs() < 1.0e-6f64
+        assert (p.z - 10.0f64).abs() < 1.0e-6f64
+    }
+
+    // 6. Nested minus-sense OFFSET_SURF (+0.002 m, '-') -> OFFSET_SURF (+0.003 m, '-') -> CYLINDER (R=15 mm, '-'):
+    //    Total offset = -5.0 mm => R = 10.0 mm!
+    let bnest = xt_builder_new()
+    emit_tolerant_edge(
+        mut bnest, true, '+', (typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO),
+        typeo_core.Vec2.new(0.0f64, 0.005f64), typeo_core.Vec2.new(tau, 0.005f64), (0.0f64, 1.0f64),
+    )
+    emit_cylinder(mut bnest, 52u32, '-', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.015f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_offset_surf(mut bnest, 51u32, '-', 52u32, 0.003f64)
+    emit_offset_surf(mut bnest, 50u32, '-', 51u32, 0.002f64)
+    let nest_pts = edge_polyline(decode_xt_to_brep(xt_finish(move bnest).view_of())?)
+    assert nest_pts.len() > 40u64
+    for p in nest_pts {
+        assert ((p.x * p.x + p.y * p.y).sqrt() - 10.0f64).abs() < 1.0e-6f64
+        assert (p.z - 5.0f64).abs() < 1.0e-6f64
+    }
+
+    // 7. Cyclic OFFSET_SURF hosting SP_CURVE degrades cleanly to unresolved ProceduralApprox.
+    let bcyc = xt_builder_new()
+    emit_tolerant_edge(
+        mut bcyc, true, '+', (typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO),
+        typeo_core.Vec2.new(0.0f64, 0.0f64), typeo_core.Vec2.new(1.0f64, 0.0f64), (0.0f64, 1.0f64),
+    )
+    emit_offset_surf(mut bcyc, 50u32, '+', 50u32, 0.002f64)
+    let cyc_model = decode_xt_to_brep(xt_finish(move bcyc).view_of())?
+    let .Some(cid) = cyc_model.edges[0].curve else { assert false; return }
+    assert cyc_model.curves_3d[cid.to_u64()] is .ProceduralApprox { kind: "SP_CURVE", fallback: .None }
 }

@@ -1019,3 +1019,33 @@ test "convert writes nothing when part of the geometry cannot be decoded" {
         assert !std.sys.Fs.exists("part.step")?
     }
 }
+
+test "scale_brep_model scales Surface.Offset distance and merge_brep_models shifts Surface.Offset basis" {
+    let dst = typeo_core.BRepModel.new(true)
+    let _ = dst.add_surface(typeo_core.Surface.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+    let _ = dst.add_surface(typeo_core.Surface.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+
+    let src = typeo_core.BRepModel.new(true)
+    let v0 = src.add_vertex(typeo_core.Vertex { point: typeo_core.VEC3_ZERO })
+    let v1 = src.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64) })
+    let e0 = src.add_edge(typeo_core.Edge { curve: .None, start_vertex: v0, end_vertex: v1 })
+    let lp = src.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e0, forward: true }] })
+    let base = src.add_surface(typeo_core.Surface.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+    let off = src.add_surface(typeo_core.Surface.Offset { basis: base, distance: 3.5f64 })
+    let f = src.add_face(typeo_core.Face { surface: off, loops: [lp] })
+    let sh = src.add_shell(typeo_core.Shell { closed: false, faces: [f] })
+    let _ = src.add_body(typeo_core.BRepBody { kind: typeo_core.BodyKind.Sheet, shells: [sh] })
+
+    scale_brep_model(mut src, 2.0f64)
+    let .Offset { distance: scaled_dist, .. } = src.surfaces[off.to_u64()] else { assert false; return }
+    assert (scaled_dist - 7.0f64).abs() < 1.0e-9f64
+
+    merge_brep_models(mut dst, move src)
+    assert dst.validate().is_empty()
+    let .Offset { basis: shifted_basis, distance: merged_dist } = dst.surfaces[3] else { assert false; return }
+    assert shifted_basis.index == 2u32
+    assert (merged_dist - 7.0f64).abs() < 1.0e-9f64
+
+    let step = typeo_export.export_step(dst, typeo_export.StepOptions.default())?
+    assert step.contains("OFFSET_SURFACE('',#") && step.contains(",7.0,.F.)")
+}

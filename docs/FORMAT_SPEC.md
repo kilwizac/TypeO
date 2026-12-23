@@ -603,7 +603,7 @@ Common geometry prefix `_common` (7 fields):
 | `41` | `LIMIT` | `type:c, hvec:h[VAR]` |
 | `56` | `BLENDED_EDGE` | `_common + [blend_type:c, surface:p[2], spine:p, range:f[2], thumb_weight:f[2], boundary:p[2], start:p, end:p]`. Rolling-ball blend: map to `ProceduralApprox`. STEP export must stop with an error until a fitted B-spline surface is available. |
 | `59` | `BLEND_BOUND` | `_common + [boundary:n, blend:p]` |
-| `60` | `OFFSET_SURF` | `_common + [check:c, true_offset:l, surface:p, offset:f, scale:f]`. Maps to STEP `OFFSET_SURFACE` (negate `offset` if basis surface has `sense == '-'`!). Never export the basis surface in its place unless the offset is `0`. |
+| `60` | `OFFSET_SURF` | `_common + [check:c, true_offset:l, surface:p, offset:f, scale:f]`. Maps to STEP `OFFSET_SURFACE` (negate `offset` if basis surface has `sense == '-'`!). Zero offsets simplify directly to their basis surface; inherits its basis surface `(u, v)` parameterization for `SP_CURVE` evaluation (`P_offset(u, v) = P_basis(u, v) + signed_offset * N_basis(u, v)`). |
 | `67` | `SWEPT_SURF` | `_common + [section:p, sweep:v, scale:f]`. Maps to STEP `SURFACE_OF_LINEAR_EXTRUSION`. |
 | `68` | `SPUN_SURF` | `_common + [profile:p, base:v, axis:v, start:v, end:v, start_param:f, end_param:f, x_axis:v, scale:f]`. Maps to STEP `SURFACE_OF_REVOLUTION`. |
 | `120` / `130` | `PE_SURF` / `PE_CURVE` | `_common + [type:c, data:p, tf:p, internal_geom:p[VAR]]` (`121 INT_PE_DATA`, `122 EXT_PE_DATA`). Flag as `ProceduralApprox` + emit `Warning`. |

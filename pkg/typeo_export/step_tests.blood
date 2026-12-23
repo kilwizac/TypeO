@@ -591,3 +591,132 @@ test "STEP writes extruded and revolved surfaces with their section curve" {
     assert step.contains("SURFACE_OF_REVOLUTION('',#")
     assert step.contains("AXIS1_PLACEMENT('',#")
 }
+
+test "STEP exports OFFSET_SURFACE for planes, cylinders, B-splines, nested offsets, scaling, and reflections" {
+    // 1. Watertight box where the top face (z=25) is an Offset (+5 mm) from Plane z=20.
+    let box_off = make_box_100x50x25()
+    let base_top = box_off.add_surface(typeo_core.Surface.Plane {
+        frame: typeo_core.Axis2Placement3D.new(
+            typeo_core.Vec3.new(0.0f64, 0.0f64, 20.0f64),
+            typeo_core.VEC3_Z,
+            typeo_core.VEC3_X,
+        ),
+    })
+    let off_top = box_off.add_surface(typeo_core.Surface.Offset { basis: base_top, distance: 5.0f64 })
+    box_off.faces[1].surface = off_top
+    let step_box = export_step(box_off, StepOptions { schema: StepSchema.Ap242, product_name: "OffsetBox" })?
+    let _ = check_step_structure(step_box)
+    assert step_box.contains("OFFSET_SURFACE('',#")
+    assert step_box.contains(",5.0,.F.)")
+
+    // 2. Watertight cylinder where wall (R=20) is an Offset (+5 mm) from Cylinder R=15.
+    let cyl_off = make_cylinder_r20_h60()
+    let base_cyl = cyl_off.add_surface(typeo_core.Surface.Cylinder {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.VEC3_ZERO, typeo_core.VEC3_Z, typeo_core.VEC3_X),
+        radius: 15.0f64,
+    })
+    let off_cyl = cyl_off.add_surface(typeo_core.Surface.Offset { basis: base_cyl, distance: 5.0f64 })
+    cyl_off.faces[0].surface = off_cyl
+    let step_cyl = export_step(cyl_off, StepOptions { schema: StepSchema.Ap242, product_name: "OffsetCyl" })?
+    let _ = check_step_structure(step_cyl)
+    assert step_cyl.contains("CYLINDRICAL_SURFACE('',#")
+    assert step_cyl.contains(",15.0)")
+    assert step_cyl.contains("OFFSET_SURFACE('',#")
+    assert step_cyl.contains(",5.0,.F.)")
+
+    // 3. Meter-unit scaling + nested Offset + body_mat uniform scaling & reflection on Plane vs BSplineSurface.
+    let m = typeo_core.BRepModel.new(false)
+    let v0 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64) })
+    let v1 = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(0.01f64, 0.0f64, 0.0f64) })
+    let e0 = m.add_edge(typeo_core.Edge { curve: .None, start_vertex: v0, end_vertex: v1 })
+    let lp = m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e0, forward: true }] })
+    let s_pl = m.add_surface(typeo_core.Surface.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+    let s_o1 = m.add_surface(typeo_core.Surface.Offset { basis: s_pl, distance: 0.005f64 })
+    let s_o2 = m.add_surface(typeo_core.Surface.Offset { basis: s_o1, distance: -0.002f64 })
+    let s_bs = m.add_surface(typeo_core.Surface.BSplineSurface {
+        u_degree: 1u32,
+        v_degree: 1u32,
+        u_count: 2u32,
+        v_count: 2u32,
+        control_points: [
+            typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64),
+            typeo_core.Vec3.new(0.0f64, 0.01f64, 0.0f64),
+            typeo_core.Vec3.new(0.01f64, 0.0f64, 0.0f64),
+            typeo_core.Vec3.new(0.01f64, 0.01f64, 0.0f64),
+        ],
+        weights: [],
+        u_knots: [0.0f64, 1.0f64],
+        v_knots: [0.0f64, 1.0f64],
+        u_mults: [2u32, 2u32],
+        v_mults: [2u32, 2u32],
+        u_closed: false,
+        v_closed: false,
+        rational: false,
+    })
+    let s_bs_off = m.add_surface(typeo_core.Surface.Offset { basis: s_bs, distance: 0.003f64 })
+    let f0 = m.add_face(typeo_core.Face { surface: s_o2, loops: [lp] })
+    let f1 = m.add_face(typeo_core.Face { surface: s_bs_off, loops: [lp] })
+    let sh = m.add_shell(typeo_core.Shell { closed: false, faces: [f0, f1] })
+    let _b = m.add_body(typeo_core.BRepBody {
+        name: "ScaledOffset",
+        kind: typeo_core.BodyKind.Sheet,
+        shells: [sh],
+        transform: typeo_core.Mat4.scale_uniform(2.0f64),
+    })
+    // 0.005 m * 1000 * 2 = 10.0, -0.002 m * 1000 * 2 = -4.0, 0.003 m * 1000 * 2 = 6.0.
+    let step_scaled = export_step(m, StepOptions.default())?
+    let _ = check_step_structure(step_scaled)
+    assert step_scaled.contains(",10.0,.F.)")
+    assert step_scaled.contains(",-4.0,.F.)")
+    assert step_scaled.contains(",6.0,.F.)")
+
+    // Reflection transform diag(-1, 1, 1): Plane offset stays +5.0/-2.0, BSplineSurface offset negates +3.0 -> -3.0!
+    m.bodies[0].transform = typeo_core.Mat4.scale_xyz(-1.0f64, 1.0f64, 1.0f64)
+    let step_refl = export_step(m, StepOptions.default())?
+    let _ = check_step_structure(step_refl)
+    assert step_refl.contains(",5.0,.F.)")
+    assert step_refl.contains(",-2.0,.F.)")
+    assert step_refl.contains(",-3.0,.F.)")
+
+    // 4. Non-finite distance and cyclic Offset chain are rejected cleanly.
+    let bad = typeo_core.BRepModel.new(true)
+    let bv = bad.add_vertex(typeo_core.Vertex { point: typeo_core.VEC3_ZERO })
+    let be = bad.add_edge(typeo_core.Edge { curve: .None, start_vertex: bv, end_vertex: bv })
+    let bl = bad.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: be, forward: true }] })
+    let bs = bad.add_surface(typeo_core.Surface.Offset { basis: typeo_core.SurfaceId { index: 0u32 }, distance: 1.0f64 })
+    let bf = bad.add_face(typeo_core.Face { surface: bs, loops: [bl] })
+    let bsh = bad.add_shell(typeo_core.Shell { closed: false, faces: [bf] })
+    let _bb = bad.add_body(typeo_core.BRepBody { kind: typeo_core.BodyKind.Sheet, shells: [bsh] })
+    let cyc_rejected = try {
+        let _ = export_step(bad, StepOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.InvalidTopology { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert cyc_rejected
+
+    let bad_nan = typeo_core.BRepModel.new(true)
+    let nv = bad_nan.add_vertex(typeo_core.Vertex { point: typeo_core.VEC3_ZERO })
+    let ne = bad_nan.add_edge(typeo_core.Edge { curve: .None, start_vertex: nv, end_vertex: nv })
+    let nl = bad_nan.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: ne, forward: true }] })
+    let np = bad_nan.add_surface(typeo_core.Surface.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+    let no = bad_nan.add_surface(typeo_core.Surface.Offset { basis: np, distance: std.f64.NAN })
+    let nf = bad_nan.add_face(typeo_core.Face { surface: no, loops: [nl] })
+    let nsh = bad_nan.add_shell(typeo_core.Shell { closed: false, faces: [nf] })
+    let _nb = bad_nan.add_body(typeo_core.BRepBody { kind: typeo_core.BodyKind.Sheet, shells: [nsh] })
+    let nan_rejected = try {
+        let _ = export_step(bad_nan, StepOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidMesh { .. } => false,
+    }
+    assert nan_rejected
+}

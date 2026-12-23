@@ -103,7 +103,10 @@ pub enum Surface {
     /// `profile` turned about the axis through `origin`. With `r` pointing from the axis to the profile,
     /// the natural normal is `(axis x r) x profile'`, as for STEP `SURFACE_OF_REVOLUTION`.
     Revolution { profile: Curve3DId, origin: Vec3, axis: Vec3 }
-    /// Procedural Parasolid surface (e.g. `ROLLING_BALL_BLEND`, `OFFSET_SURF`) optionally referencing a fitted `BSplineSurface` in the surface arena.
+    /// Constant-distance offset along the natural normal of `basis` (`distance` in model units, i.e., mm
+    /// when `units_mm == true`), matching ISO 10303-42 `OFFSET_SURFACE`.
+    Offset { basis: SurfaceId, distance: f64 }
+    /// Procedural Parasolid surface (e.g. `ROLLING_BALL_BLEND`, `PE_SURF`) optionally referencing a fitted `BSplineSurface` in the surface arena.
     ProceduralApprox {
         kind: str
         fallback: Option<SurfaceId> = .None
@@ -402,6 +405,38 @@ pub fn BRepModel.validate(m: BRepModel) -> DiagnosticLog {
             .LinearExtrusion { section: curve, .. } | .Revolution { profile: curve, .. } => {
                 if curve.to_u64() >= nc3 {
                     log.push(Diagnostic.error("brep.bad_surface_curve", "surface section or profile curve out of bounds").with_entity(si))
+                }
+            },
+            .Offset { basis, distance } => {
+                if !distance.is_finite() {
+                    log.push(Diagnostic.error("brep.bad_offset_distance", "offset surface distance must be finite").with_entity(si))
+                }
+                if basis.to_u64() >= nsurf {
+                    log.push(Diagnostic.error("brep.bad_offset_surface", "offset surface basis ${basis.index} out of bounds").with_entity(si))
+                } else {
+                    let cur = basis.to_u64()
+                    let max_hops = std.num.min<u64>(nsurf, 32u64)
+                    let terminated: bool = false
+                    for _hop in 0..max_hops {
+                        if cur >= nsurf {
+                            terminated = true
+                            break
+                        }
+                        if cur == si {
+                            break
+                        }
+                        match m.surfaces[cur] {
+                            .Offset { basis: next, .. } => { cur = next.to_u64() },
+                            .ProceduralApprox { fallback: .Some(next), .. } => { cur = next.to_u64() },
+                            _ => {
+                                terminated = true
+                                break
+                            },
+                        }
+                    }
+                    if !terminated {
+                        log.push(Diagnostic.error("brep.cyclic_offset_surface", "offset surface basis chain is cyclic or exceeds depth limit").with_entity(si))
+                    }
                 }
             },
             .ProceduralApprox { fallback, .. } => {

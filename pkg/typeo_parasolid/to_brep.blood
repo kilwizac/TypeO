@@ -20,6 +20,7 @@ priv struct BrepCtx {
     vertex_map: std.SecureMap<u32, typeo_core.VertexId>
     edge_map: std.SecureMap<u32, typeo_core.EdgeId>
     surface_map: std.SecureMap<u32, typeo_core.SurfaceId>
+    active_surfaces: std.SecureMap<u32, ()>
     curve3d_map: std.SecureMap<u32, (typeo_core.Curve3DId, u8)>
     curve2d_map: std.SecureMap<u32, typeo_core.Curve2DId>
 }
@@ -45,6 +46,7 @@ priv fn brep_ctx_new() -> BrepCtx {
         vertex_map: std.SecureMap.with_key(key),
         edge_map: std.SecureMap.with_key(key),
         surface_map: std.SecureMap.with_key(key),
+        active_surfaces: std.SecureMap.with_key(key),
         curve3d_map: std.SecureMap.with_key(key),
         curve2d_map: std.SecureMap.with_key(key),
     }
@@ -86,7 +88,9 @@ pub fn resolve_offset_surface_mm(doc: XtDocument, offset_node_idx: u32) -> Optio
         false
     }
     let signed_m = if negated { -raw_dist } else { raw_dist }
-    .Some(signed_m * M_TO_MM)
+    let dist_mm = signed_m * M_TO_MM
+    if !dist_mm.is_finite() { return .None }
+    .Some(dist_mm)
 }
 
 priv fn used_knots(n_knots: Option<i32>, stored: u64) -> u64 {
@@ -224,9 +228,14 @@ priv fn unpack_nurbs_2d_vertices(
     (pts, weights)
 }
 
-/// Evaluates an analytic Parasolid surface at UV parameters `(u, v)` into a 3D point in mm,
-/// used to lift tolerant-edge `SP_CURVE` UV points into 3D space.
-priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+/// Evaluates an analytic Parasolid surface at UV parameters `(u, v)` into `(point_mm, unit_natural_normal)`,
+/// used to lift tolerant-edge `SP_CURVE` UV points into 3D space (including `OFFSET_SURF` hosts).
+priv fn eval_xt_surface_uv_point_normal_mm(
+    doc: XtDocument,
+    surf_idx: u32,
+    u: f64,
+    v: f64,
+) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
     let .Some(node) = doc.node_view(surf_idx) else { return .None }
     if node.node_type == NT_PLANE {
         let p0 = node.vec3("pvec") ?? typeo_core.VEC3_ZERO
@@ -234,7 +243,8 @@ priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) ->
         let xref = node.vec3("x_axis") ?? typeo_core.VEC3_X
         let frame = build_frame_mm(p0, nrm, xref)
         let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
-        return .Some(frame.origin.add(frame.ref_direction.scale(u * M_TO_MM)).add(y_axis.scale(v * M_TO_MM)))
+        let pt = frame.origin.add(frame.ref_direction.scale(u * M_TO_MM)).add(y_axis.scale(v * M_TO_MM))
+        return .Some((pt, frame.axis))
     }
     if node.node_type == NT_CYLINDER {
         let p0 = node.vec3("pvec") ?? typeo_core.VEC3_ZERO
@@ -244,8 +254,9 @@ priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) ->
         let frame = build_frame_mm(p0, axis, xref)
         let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
         let (su, cu) = u.sin_cos()
-        let radial = frame.ref_direction.scale(cu * rad).add(y_axis.scale(su * rad))
-        return .Some(frame.origin.add(radial).add(frame.axis.scale(v * M_TO_MM)))
+        let radial_unit = frame.ref_direction.scale(cu).add(y_axis.scale(su))
+        let pt = frame.origin.add(radial_unit.scale(rad)).add(frame.axis.scale(v * M_TO_MM))
+        return .Some((pt, radial_unit.normalize()?))
     }
     if node.node_type == NT_CONE {
         let p0 = node.vec3("pvec") ?? typeo_core.VEC3_ZERO
@@ -260,9 +271,12 @@ priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) ->
         if cos_a == 0.0f64 { return .None }
         // `v` is the distance along the axis, not along the slant.
         let v_mm = v * M_TO_MM
-        let r_at_v = rad + v_mm * sin_a / cos_a
-        let radial = frame.ref_direction.scale(cu * r_at_v).add(y_axis.scale(su * r_at_v))
-        return .Some(frame.origin.add(radial).add(frame.axis.scale(v_mm)))
+        let tan_a = sin_a / cos_a
+        let r_at_v = rad + v_mm * tan_a
+        let radial_unit = frame.ref_direction.scale(cu).add(y_axis.scale(su))
+        let pt = frame.origin.add(radial_unit.scale(r_at_v)).add(frame.axis.scale(v_mm))
+        let normal = radial_unit.sub(frame.axis.scale(tan_a)).normalize()?
+        return .Some((pt, normal))
     }
     if node.node_type == NT_SPHERE {
         let c = node.vec3("centre") ?? typeo_core.VEC3_ZERO
@@ -274,7 +288,7 @@ priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) ->
         let (su, cu) = u.sin_cos()
         let (sv, cv) = v.sin_cos()
         let dir = frame.ref_direction.scale(cv * cu).add(y_axis.scale(cv * su)).add(frame.axis.scale(sv))
-        return .Some(frame.origin.add(dir.scale(rad)))
+        return .Some((frame.origin.add(dir.scale(rad)), dir.normalize()?))
     }
     if node.node_type == NT_TORUS {
         let c = node.vec3("centre") ?? typeo_core.VEC3_ZERO
@@ -286,11 +300,21 @@ priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) ->
         let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
         let (su, cu) = u.sin_cos()
         let (sv, cv) = v.sin_cos()
+        let radial_unit = frame.ref_direction.scale(cu).add(y_axis.scale(su))
         let ring = r_maj + r_min * cv
-        let pos = frame.ref_direction.scale(ring * cu).add(y_axis.scale(ring * su)).add(frame.axis.scale(r_min * sv))
-        return .Some(frame.origin.add(pos))
+        let pt = frame.origin.add(radial_unit.scale(ring)).add(frame.axis.scale(r_min * sv))
+        let raw_n = radial_unit.scale(cv).add(frame.axis.scale(sv))
+        let normal = (if ring * r_min < 0.0f64 { raw_n.neg() } else { raw_n }).normalize()?
+        return .Some((pt, normal))
     }
     .None
+}
+
+/// Evaluates an analytic Parasolid surface at UV parameters `(u, v)` into a 3D point in mm,
+/// used to lift tolerant-edge `SP_CURVE` UV points into 3D space.
+priv fn eval_xt_surface_uv_mm(doc: XtDocument, surf_idx: u32, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    let (pt, _) = eval_xt_surface_uv_point_normal_mm(doc, surf_idx, u, v)?
+    .Some(pt)
 }
 
 /// Converts a Parasolid surface node into `BRepModel.surfaces` (deduplicated & recursion-capped).
@@ -435,26 +459,27 @@ priv fn convert_surface(
     } else if node.node_type == NT_OFFSET_SURF {
         let basis_idx = node.ptr("surface")
         let eff_opt = resolve_offset_surface_mm(doc, surf_idx)
-        let eff_mm = eff_opt ?? 0.0f64
-        // The basis stands in for the offset surface only when the two coincide.
-        let coincident = eff_opt is .Some(_) && eff_mm == 0.0f64
-        let fallback: Option<typeo_core.SurfaceId> = if coincident && basis_idx != 0u32 && basis_idx != surf_idx {
-            let (bid, _) = convert_surface(doc, basis_idx, depth + 1u64, mut ctx)?
-            .Some(bid)
+        if basis_idx != 0u32 && basis_idx != surf_idx && !ctx.active_surfaces.contains(basis_idx) && doc.contains_node(basis_idx) && eff_opt is .Some(eff_mm) && eff_mm.is_finite() {
+            ctx.active_surfaces.insert(surf_idx, ())
+            let basis_res = try convert_surface(doc, basis_idx, depth + 1u64, mut ctx)
+            let _ = ctx.active_surfaces.remove(surf_idx)
+            let (basis_id, _) = basis_res?
+            if eff_mm == 0.0f64 {
+                ctx.surface_map.insert(surf_idx, basis_id)
+                return (basis_id, surf_sense)
+            }
+            typeo_core.Surface.Offset { basis: basis_id, distance: eff_mm }
         } else {
-            .None
-        }
-        let dist_text: str = ""
-        std.text.push_f64_shortest(mut dist_text, eff_mm)
-        ctx.model.diagnostics.push(
-            typeo_core.Diagnostic.warn(
-                "PARASOLID_PROCEDURAL_ENTITY",
-                "OFFSET_SURF mapped to ProceduralApprox (effective offset_mm=${dist_text})",
-            ).with_entity(surf_idx.to_u64()),
-        )
-        typeo_core.Surface.ProceduralApprox {
-            kind: "OFFSET_SURF(offset_mm=${dist_text})",
-            fallback,
+            let reason: str = if basis_idx == surf_idx || ctx.active_surfaces.contains(basis_idx) {
+                "cyclic OFFSET_SURF basis reference"
+            } else {
+                "invalid or unresolved OFFSET_SURF basis/distance"
+            }
+            ctx.model.diagnostics.push(
+                typeo_core.Diagnostic.warn("PARASOLID_PROCEDURAL_ENTITY", reason)
+                    .with_entity(surf_idx.to_u64()),
+            )
+            typeo_core.Surface.ProceduralApprox { kind: "OFFSET_SURF", fallback: .None }
         }
     } else if node.node_type == NT_SWEPT_SURF && doc.contains_node(node.ptr("section")) {
         let (section, csense) = convert_curve_3d(doc, node.ptr("section"), depth + 1u64, mut ctx)?
@@ -1051,10 +1076,21 @@ priv fn assign_planar_outer_loop(
 ) {
     if loops.len() <= 1u64 { return }
     let si = surf_id.to_u64()
-    if si >= model.surfaces.len() { return }
-    let frame_opt: Option<typeo_core.Axis2Placement3D> = match model.surfaces[si] {
-        .Plane { frame } => .Some(frame.clone()),
-        _ => .None,
+    let frame_opt: Option<typeo_core.Axis2Placement3D> = {
+        let cur = si
+        let found: Option<typeo_core.Axis2Placement3D> = .None
+        for _hop in 0..MAX_RECURSION_DEPTH {
+            if cur >= model.surfaces.len() { break }
+            match model.surfaces[cur] {
+                .Plane { frame } => {
+                    found = .Some(frame.clone())
+                    break
+                },
+                .Offset { basis, .. } => { cur = basis.to_u64() },
+                _ => break,
+            }
+        }
+        found
     }
     let .Some(frame) = frame_opt else { return }
 
