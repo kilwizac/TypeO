@@ -382,6 +382,12 @@ pub fn scale_brep_model(mut model: typeo_core.BRepModel, factor: f64) {
                     u_closed, v_closed, rational,
                 }
             },
+            .LinearExtrusion { section, direction } => typeo_core.Surface.LinearExtrusion { section, direction },
+            .Revolution { profile, origin, axis } => typeo_core.Surface.Revolution {
+                profile,
+                origin: origin.scale(factor),
+                axis,
+            },
             .ProceduralApprox { kind, fallback } => typeo_core.Surface.ProceduralApprox { kind, fallback },
         }
         let _ = std.mem.replace(mut s_slot, move scaled)
@@ -461,6 +467,15 @@ pub fn merge_brep_models(mut dst: typeo_core.BRepModel, move src: typeo_core.BRe
     }
     for s in move surfaces {
         let adj = match move s {
+            .LinearExtrusion { section, direction } => typeo_core.Surface.LinearExtrusion {
+                section: typeo_core.Curve3DId { index: section.index + c3_off },
+                direction,
+            },
+            .Revolution { profile, origin, axis } => typeo_core.Surface.Revolution {
+                profile: typeo_core.Curve3DId { index: profile.index + c3_off },
+                origin,
+                axis,
+            },
             .ProceduralApprox { kind, fallback } => typeo_core.Surface.ProceduralApprox {
                 kind,
                 fallback: match fallback {

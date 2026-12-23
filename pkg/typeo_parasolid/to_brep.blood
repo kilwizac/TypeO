@@ -365,7 +365,26 @@ priv fn convert_surface(
         )
         let major_radius = (node.double("major_radius") ?? 0.0f64) * M_TO_MM
         let minor_radius = (node.double("minor_radius") ?? 0.0f64) * M_TO_MM
-        typeo_core.Surface.Torus { frame, major_radius, minor_radius }
+        if major_radius < 0.0f64 && -major_radius < minor_radius {
+            // A negative major radius means the lemon-shaped inner part of a self-crossing torus. STEP has
+            // no plain torus for that, so it becomes a revolved arc that starts and ends on the axis.
+            let cos_half = -major_radius / minor_radius
+            let half_height = minor_radius * (1.0f64 - cos_half * cos_half).sqrt()
+            let up = frame.axis.scale(half_height)
+            let bulge = frame.ref_direction.scale(major_radius + minor_radius / cos_half)
+            let profile = ctx.model.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+                degree: 2u32,
+                control_points: [frame.origin.sub(up), frame.origin.add(bulge), frame.origin.add(up)],
+                weights: [1.0f64, cos_half, 1.0f64],
+                knots: [0.0f64, 1.0f64],
+                mults: [3u32, 3u32],
+                closed: false,
+                rational: true,
+            })
+            typeo_core.Surface.Revolution { profile, origin: frame.origin, axis: frame.axis }
+        } else {
+            typeo_core.Surface.Torus { frame, major_radius, minor_radius }
+        }
     } else if node.node_type == NT_B_SURFACE {
         let nurbs_idx = node.ptr("nurbs")
         if doc.node_view(nurbs_idx) is .Some(ns) {
@@ -437,13 +456,23 @@ priv fn convert_surface(
             kind: "OFFSET_SURF(offset_mm=${dist_text})",
             fallback,
         }
+    } else if node.node_type == NT_SWEPT_SURF && doc.contains_node(node.ptr("section")) {
+        let (section, csense) = convert_curve_3d(doc, node.ptr("section"), depth + 1u64, mut ctx)?
+        let sweep = node.vec3("sweep") ?? typeo_core.VEC3_Z
+        // A reversed section turns the natural normal over, and so does a reversed direction.
+        typeo_core.Surface.LinearExtrusion { section, direction: if csense == '-' { sweep.neg() } else { sweep } }
+    } else if node.node_type == NT_SPUN_SURF && doc.contains_node(node.ptr("profile")) {
+        let (profile, csense) = convert_curve_3d(doc, node.ptr("profile"), depth + 1u64, mut ctx)?
+        let axis = node.vec3("axis") ?? typeo_core.VEC3_Z
+        // Parasolid's normal is `profile' x (axis x r)`, the opposite of `Surface.Revolution`.
+        typeo_core.Surface.Revolution {
+            profile,
+            origin: (node.vec3("base") ?? typeo_core.VEC3_ZERO).scale(M_TO_MM),
+            axis: if csense == '-' { axis } else { axis.neg() },
+        }
     } else {
         let proc_kind: str = if node.node_type == NT_BLENDED_EDGE {
             "ROLLING_BALL_BLEND"
-        } else if node.node_type == NT_SWEPT_SURF {
-            "SWEPT_SURF"
-        } else if node.node_type == NT_SPUN_SURF {
-            "SPUN_SURF"
         } else if node.node_type == NT_PE_SURF {
             "PE_SURF"
         } else {

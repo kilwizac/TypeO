@@ -50,8 +50,9 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 | **Analytic Curves & Points** | `POINT` (29), `LINE` (30), `CIRCLE` (31), `ELLIPSE` (32), `TRIMMED_CURVE` (133), `TRANSFORM` (100) | **Supported** | Shared `TRIMMED_CURVE` sense preserved accurately. |
 | **NURBS (Rational & Non-Rational)** | `B_SURFACE` (124/126), `B_CURVE` (134/136), `BSPLINE_VERTICES` (45), `KNOT_MULT` (127), `KNOT_SET` (128) | **Supported** | Divides homogeneous 4D rational control points `[xw, yw, zw, w]` by `w` before STEP emission. |
 | **Tolerant Edges & P-Curves** | `SP_CURVE` (137) | **Partial** | Evaluates 2D UV `SP_CURVE` on analytic and NURBS host surfaces when `edge.curve == 0` (polyline aimed at 0.0005 mm), preserves `CoEdge.pcurve`, and propagates edge tolerances into STEP uncertainty. STEP export stops with an error if the host surface cannot be evaluated. |
-| **Derived Surfaces** | `OFFSET_SURF` (60), `SWEPT_SURF` (67), `SPUN_SURF` (68) | **Partial** | Decoded with `OFFSET_SURF` distance sign flip on `'-'` basis sense and flagged. STEP export stops with an error for swept and revolved surfaces and for non-zero offsets; it does not write a stand-in surface. |
-| **Procedural Blends & Intersections** | `BLENDED_EDGE` (56), `INTERSECTION` (38) + `CHART` (40) + `LIMIT` (41), `PE_SURF` (120), `PE_CURVE` (130) | **Partial (Diagnostic)** | Decoded safely without crashing; mapped to `ProceduralApprox` (or interpolated via `CHART` points) with explicit `PARASOLID_PROCEDURAL_ENTITY` warnings. Exact rolling-ball blend surface fitting is an active roadmap item. |
+| **Swept & Revolved Surfaces** | `SWEPT_SURF` (67), `SPUN_SURF` (68) | **Supported** | Exported exactly as STEP `SURFACE_OF_LINEAR_EXTRUSION` and `SURFACE_OF_REVOLUTION`. |
+| **Offset Surfaces** | `OFFSET_SURF` (60) | **Partial** | Decoded with a distance sign flip on `'-'` basis sense. A zero offset exports as its basis surface. STEP export stops with an error for any other offset; it does not write a stand-in surface ([#4](https://github.com/kilwizac/TypeO/issues/4)). |
+| **Rolling-Ball Blends & Intersections** | `BLENDED_EDGE` (56), `INTERSECTION` (38) + `CHART` (40) + `LIMIT` (41), `PE_SURF` (120), `PE_CURVE` (130) | **Partial (Diagnostic)** | Decoded safely without crashing; intersection curves are interpolated through their `CHART` points with a `PARASOLID_PROCEDURAL_ENTITY` warning. STEP export stops with an error for `BLENDED_EDGE` surfaces, because fitting them is not implemented yet ([#4](https://github.com/kilwizac/TypeO/issues/4)). |
 | **Attributes / Colors** | `SDL/TYSA_COLOUR` (`_2`), `SDL/TYSA_TRANSPARENCY` / `SDL/TYSA_TRANSLUCENCY_2` | **Supported** | Propagated (both v1 and SW 2024 `_2` attribute names) to face/body colors in `BRepModel` and STEP `STYLED_ITEM`. |
 | **Standalone ASCII `.x_t` / Native-Machine Binary** | `**...` ASCII XT, non-zero `PS` flavour | **Partial** | Header detected cleanly; non-neutral native-machine binary is rejected with an explicit diagnostic. |
 | **Delta Rollback Streams** | `(deltas)` transmits | **Partial** | Detected and classified separately from `partition`/`part` transmits; delta playback is not applied. |
@@ -62,7 +63,7 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 
 | Target Format | CLI `--to` | Input IR | Status | Details & Caveats |
 |---|---|---|---|---|
-| **ISO 10303-21 STEP AP242** | `step`, `ap242` | `BRepModel` | **Supported** | Deterministic `#1..#N`, mm units, exact analytics & rational/non-rational NURBS (alphabetical complex entities), `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` / `SHELL_BASED_SURFACE_MODEL`, RGB `STYLED_ITEM` colors, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` assembly placement. Periodic seamless surfaces without explicit seam edges may require healing in strict downstream kernels. |
+| **ISO 10303-21 STEP AP242** | `step`, `ap242` | `BRepModel` | **Supported** | Deterministic `#1..#N`, mm units, exact analytics & rational/non-rational NURBS (alphabetical complex entities), `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` / `SHELL_BASED_SURFACE_MODEL`, RGB `STYLED_ITEM` colors, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` assembly placement. Periodic seamless surfaces without explicit seam edges may require healing in strict downstream kernels. Some threaded and conical faces fail Open CASCADE's shape check ([#5](https://github.com/kilwizac/TypeO/issues/5)). |
 | **ISO 10303-21 STEP AP214** | `ap214` | `BRepModel` | **Supported** | `AUTOMOTIVE_DESIGN` schema with the same B-Rep, color, and assembly entity support. |
 | **glTF 2.0 Binary (`.glb`)** | `glb` | `SceneIR` | **Supported** | Spec-compliant 12B header, 4-byte-aligned JSON (`0x20` padded) + BIN (`0x00` padded), required `POSITION` min/max, unit `NORMAL`s, `pbrMetallicRoughness` materials, mesh instancing, column-major matrix transpose, optional `--no-yup`. |
 | **Binary STL (`.stl`)** | `stl` | `SceneIR` | **Supported** | 80B header never starting with `"solid "`, flattened world transforms, negative-determinant reflection winding correction, computed unit facet normals, mm default scale. |
@@ -78,4 +79,21 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 1. **Uncached Inactive Configurations**: SOLIDWORKS only guarantees saved Parasolid partitions and display tessellations for the last-saved active configuration unless the author explicitly rebuilt all configurations or enabled Display Data Marks.
 2. **External Assembly Resolution**: `.SLDASM` files reference child `.SLDPRT`/`.SLDASM` files by Windows path rather than inlining full child B-Rep solids. Full assembly B-Rep export requires child part files to be reachable relative to the assembly or via search directories; single-file `.SLDASM` inspection still extracts the complete BOM, transforms, properties, and any cached `FaceTessellations`.
 3. **Virtual / In-Context Components & Pack-and-Go Renames**: Virtual components embedded inside assemblies and deeply procedural surface-surface intersections/variable-radius blends remain active areas of ongoing improvement.
-4. **No B-Rep Kernel Healing**: Because TypeO is 100% pure Blood with zero C++ dependencies, it exports exact topology/geometry directly rather than running heavy geometric healing or B-Rep re-tessellation. When a source part contains procedural Parasolid blends or tolerant gaps, TypeO reports explicit warnings rather than silently producing invalid geometry.
+4. **No B-Rep Kernel Healing**: Because TypeO is 100% pure Blood with zero C++ dependencies, it exports exact topology/geometry directly rather than running heavy geometric healing or B-Rep re-tessellation. If any surface in a part cannot be converted, STEP export stops with an error and writes no file.
+5. **Files Without Saved Geometry**: Some parts hold neither a Parasolid body nor a display mesh, for example sketch-only parts. There is nothing to convert until they are rebuilt and saved in SOLIDWORKS.
+6. **Outdated Display Meshes**: GLB, STL and OBJ use the display mesh as SOLIDWORKS saved it. It can differ from the exact geometry in the same file, and TypeO does not check for this. STEP is not affected.
+
+---
+
+## 6. Real-File Test Results
+
+STEP export was run on 105 public SOLIDWORKS parts, and each result was opened in Open CASCADE 7.8.1. The parts are not stored in this repository.
+
+| Result | Parts |
+|---|---|
+| Exported and passed Open CASCADE's shape check | 86 |
+| Exported, but failed the shape check ([#5](https://github.com/kilwizac/TypeO/issues/5)) | 4 |
+| Stopped with an error: rolling-ball fillets ([#4](https://github.com/kilwizac/TypeO/issues/4)) | 2 |
+| Stopped with an error: no geometry saved in the file | 13 |
+
+Of the 90 exported parts, 62 also had a display mesh to compare with. Volume, surface area and overall size agreed for 54 of them (within 2%, 2% and 0.1 mm).

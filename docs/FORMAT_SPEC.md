@@ -574,7 +574,7 @@ Common geometry prefix `_common` (7 fields):
 | `51` | `CYLINDER` | `_common + [pvec:v, axis:v, radius:f, x_axis:v]` |
 | `52` | `CONE` | `_common + [pvec:v, axis:v, radius:f, sin_half_angle:f, cos_half_angle:f, x_axis:v]` |
 | `53` | `SPHERE` | `_common + [centre:v, radius:f, axis:v, x_axis:v]` |
-| `54` | `TORUS` | `_common + [centre:v, axis:v, major_radius:f, minor_radius:f, x_axis:v]` |
+| `54` | `TORUS` | `_common + [centre:v, axis:v, major_radius:f, minor_radius:f, x_axis:v]`. `major_radius` can be negative with `abs(major_radius) < minor_radius`: the surface is then the inner, lens-shaped part of a self-intersecting torus. STEP requires a positive major radius, so export it as a revolved arc. |
 | `100` | `TRANSFORM` | `node_id:d, owner:p, next:p, previous:p, rotation_matrix:f[9], translation_vector:v, scale:f, flag:d, perspective_vector:v` |
 
 #### NURBS, Trimmed & Surface-Parameter Geometry
@@ -601,7 +601,7 @@ Common geometry prefix `_common` (7 fields):
 | `38` | `INTERSECTION` | `_common + [surface:p[2], chart:p, start:p, end:p]`. Fit cubic B-spline through `CHART` (`40`) `hvec` points (bounded by `LIMIT` `41`) + emit `Warning`. |
 | `40` | `CHART` | `base_parameter:f, base_scale:f, chart_count:d, chordal_error:f, angular_error:f, parameter_error:f[2], hvec:h[VAR]` |
 | `41` | `LIMIT` | `type:c, hvec:h[VAR]` |
-| `56` | `BLENDED_EDGE` | `_common + [blend_type:c, surface:p[2], spine:p, range:f[2], thumb_weight:f[2], boundary:p[2], start:p, end:p]`. Rolling-ball blend: map to `ProceduralApprox` or fit B-spline surface + emit `Warning`. |
+| `56` | `BLENDED_EDGE` | `_common + [blend_type:c, surface:p[2], spine:p, range:f[2], thumb_weight:f[2], boundary:p[2], start:p, end:p]`. Rolling-ball blend: map to `ProceduralApprox`. STEP export must stop with an error until a fitted B-spline surface is available. |
 | `59` | `BLEND_BOUND` | `_common + [boundary:n, blend:p]` |
 | `60` | `OFFSET_SURF` | `_common + [check:c, true_offset:l, surface:p, offset:f, scale:f]`. Maps to STEP `OFFSET_SURFACE` (negate `offset` if basis surface has `sense == '-'`!). Never export the basis surface in its place unless the offset is `0`. |
 | `67` | `SWEPT_SURF` | `_common + [section:p, sweep:v, scale:f]`. Maps to STEP `SURFACE_OF_LINEAR_EXTRUSION`. |

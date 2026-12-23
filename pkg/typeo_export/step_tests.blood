@@ -571,3 +571,23 @@ test "STEP REAL formatting guarantees decimal point, uppercase E, and rejects no
     assert step.contains(",25.0,5.0)")
     assert step.contains("POLYLINE('',")
 }
+
+test "STEP writes extruded and revolved surfaces with their section curve" {
+    let m = typeo_core.BRepModel.new(true)
+    let v = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(5.0f64, 0.0f64, 0.0f64) })
+    let c = m.add_curve_3d(typeo_core.Curve3D.Circle { frame: typeo_core.Axis2Placement3D.standard(), radius: 5.0f64 })
+    let line = m.add_curve_3d(typeo_core.Curve3D.Line { origin: typeo_core.Vec3.new(5.0f64, 0.0f64, 0.0f64), direction: typeo_core.VEC3_Z })
+    let e = m.add_edge(typeo_core.Edge { curve: .Some(c), start_vertex: v, end_vertex: v })
+    let lp = m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: e, forward: true }] })
+    let extruded = m.add_surface(typeo_core.Surface.LinearExtrusion { section: c, direction: typeo_core.VEC3_Z })
+    let revolved = m.add_surface(typeo_core.Surface.Revolution { profile: line, origin: typeo_core.VEC3_ZERO, axis: typeo_core.VEC3_Z })
+    let f0 = m.add_face(typeo_core.Face { surface: extruded, loops: [lp] })
+    let f1 = m.add_face(typeo_core.Face { surface: revolved, loops: [lp] })
+    let sh = m.add_shell(typeo_core.Shell { closed: false, faces: [f0, f1] })
+    let _ = m.add_body(typeo_core.BRepBody { kind: typeo_core.BodyKind.Sheet, shells: [sh] })
+    let step = export_step(m, StepOptions.default())?
+    let _ = check_step_structure(step)
+    assert step.contains("SURFACE_OF_LINEAR_EXTRUSION('',#")
+    assert step.contains("SURFACE_OF_REVOLUTION('',#")
+    assert step.contains("AXIS1_PLACEMENT('',#")
+}

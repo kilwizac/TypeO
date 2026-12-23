@@ -98,8 +98,12 @@ pub enum Surface {
         v_closed: bool
         rational: bool
     }
-    /// Procedural Parasolid surface (e.g. `ROLLING_BALL_BLEND`, `OFFSET_SURF`, `SWEPT_SURF`,
-    /// `SPUN_SURF`) optionally referencing a fitted `BSplineSurface` in the surface arena.
+    /// `section` moved along `direction`. The natural normal is `section' x direction`.
+    LinearExtrusion { section: Curve3DId, direction: Vec3 }
+    /// `profile` turned about the axis through `origin`. With `r` pointing from the axis to the profile,
+    /// the natural normal is `(axis x r) x profile'`, as for STEP `SURFACE_OF_REVOLUTION`.
+    Revolution { profile: Curve3DId, origin: Vec3, axis: Vec3 }
+    /// Procedural Parasolid surface (e.g. `ROLLING_BALL_BLEND`, `OFFSET_SURF`) optionally referencing a fitted `BSplineSurface` in the surface arena.
     ProceduralApprox {
         kind: str
         fallback: Option<SurfaceId> = .None
@@ -393,6 +397,11 @@ pub fn BRepModel.validate(m: BRepModel) -> DiagnosticLog {
                 }
                 if u_knots.len() != u_mults.len() || v_knots.len() != v_mults.len() {
                     log.push(Diagnostic.error("brep.bad_bspline_knots", "surface knot/multiplicity length mismatch").with_entity(si))
+                }
+            },
+            .LinearExtrusion { section: curve, .. } | .Revolution { profile: curve, .. } => {
+                if curve.to_u64() >= nc3 {
+                    log.push(Diagnostic.error("brep.bad_surface_curve", "surface section or profile curve out of bounds").with_entity(si))
                 }
             },
             .ProceduralApprox { fallback, .. } => {

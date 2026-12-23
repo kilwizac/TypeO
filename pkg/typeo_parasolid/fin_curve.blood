@@ -134,6 +134,92 @@ priv fn SplineSurface.point(s: SplineSurface, u: f64, v: f64) -> typeo_core.Vec3
     if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
 }
 
+/// The section of a `SWEPT_SURF` or the profile of a `SPUN_SURF`, in its own parameter.
+priv struct ProfileCurve {
+    curve_idx: u32
+    spline: Option<(SplineBasis, Vec<typeo_core.Vec3>, Vec<f64>)>
+}
+
+priv fn profile_curve(doc: XtDocument, curve_idx: u32) -> Option<ProfileCurve> {
+    let .Some(outer) = doc.node_view(curve_idx) else { return .None }
+    let idx = if outer.node_type == NT_TRIMMED_CURVE { outer.ptr("basis_curve") } else { curve_idx }
+    let .Some(node) = doc.node_view(idx) else { return .None }
+    if node.node_type == NT_LINE || node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
+        return .Some(ProfileCurve { curve_idx: idx, spline: .None })
+    }
+    if node.node_type != NT_B_CURVE { return .None }
+    let .Some(nc) = doc.node_view(node.ptr("nurbs")) else { return .None }
+    let .Some(basis) = spline_basis(
+        doc, nc.int("degree"), nc.int("n_vertices"), nc.bool_val("periodic"),
+        nc.int("n_knots"), nc.ptr("knot_mult"), nc.ptr("knots"),
+    ) else { return .None }
+    let rational = nc.bool_val("rational")
+    let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
+    let ignored = typeo_core.DiagnosticLog.new()
+    let (poles, weights) = unpack_nurbs_3d_vertices(
+        doc, nc.ptr("bspline_vertices"), basis.count, vdim, rational, idx, mut ignored,
+    )
+    if poles.len() != basis.count { return .None }
+    .Some(ProfileCurve { curve_idx: idx, spline: .Some((basis, poles, weights)) })
+}
+
+priv fn ProfileCurve.point(c: ProfileCurve, doc: XtDocument, t: f64) -> Option<typeo_core.Vec3> {
+    if c.spline is .Some((basis, poles, weights)) {
+        let b = basis.at(t)
+        let sum = typeo_core.VEC3_ZERO
+        let total: f64 = 0.0f64
+        for i in 0..b.values.len() {
+            let k = b.first + i
+            let share = b.values[i] * (if k < weights.len() { weights[k] } else { 1.0f64 })
+            sum = sum.add(poles[k].scale(share))
+            total += share
+        }
+        return .Some(if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) })
+    }
+    let node = doc.node_view(c.curve_idx)?
+    if node.node_type == NT_LINE {
+        return .Some(node.vec3("pvec")?.add(node.vec3("direction")?.scale(t)).scale(M_TO_MM))
+    }
+    let frame = build_frame_mm(node.vec3("centre")?, node.vec3("normal")?, node.vec3("x_axis")?)
+    let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+    let (a, b) = if node.node_type == NT_CIRCLE {
+        let r = node.double("radius")?
+        (r, r)
+    } else {
+        (node.double("major_radius")?, node.double("minor_radius")?)
+    }
+    let (s, k) = t.sin_cos()
+    .Some(frame.origin.add(frame.ref_direction.scale(k * a * M_TO_MM)).add(y_axis.scale(s * b * M_TO_MM)))
+}
+
+/// A `SWEPT_SURF` (`P(u, v) = C(u) + v * direction`) or a `SPUN_SURF` (`C(u)` turned by the angle `v`).
+priv struct ProfileSurface {
+    profile: ProfileCurve
+    spun: bool
+    origin: typeo_core.Vec3
+    direction: typeo_core.Vec3
+}
+
+priv fn profile_surface(doc: XtDocument, surf_idx: u32) -> Option<ProfileSurface> {
+    let node = doc.node_view(surf_idx)?
+    let spun = node.node_type == NT_SPUN_SURF
+    if !spun && node.node_type != NT_SWEPT_SURF { return .None }
+    let profile = profile_curve(doc, node.ptr(if spun { "profile" } else { "section" }))?
+    let direction = node.vec3(if spun { "axis" } else { "sweep" })?.normalize()?
+    let origin = if spun { node.vec3("base")?.scale(M_TO_MM) } else { typeo_core.VEC3_ZERO }
+    .Some(ProfileSurface { profile, spun, origin, direction })
+}
+
+priv fn ProfileSurface.point(s: ProfileSurface, doc: XtDocument, u: f64, v: f64) -> Option<typeo_core.Vec3> {
+    let c = s.profile.point(doc, u)?
+    if !s.spun { return .Some(c.add(s.direction.scale(v * M_TO_MM))) }
+    let from_origin = c.sub(s.origin)
+    let foot = s.origin.add(s.direction.scale(from_origin.dot(s.direction)))
+    let r = c.sub(foot)
+    let (sin_v, cos_v) = v.sin_cos()
+    .Some(foot.add(r.scale(cos_v)).add(s.direction.cross(r).scale(sin_v)))
+}
+
 /// An `SP_CURVE` prepared for evaluation as 3D points in mm.
 priv struct SurfaceCurve {
     basis: SplineBasis
@@ -141,6 +227,7 @@ priv struct SurfaceCurve {
     weights: Vec<f64>
     surf_idx: u32
     spline: Option<SplineSurface>
+    swept: Option<ProfileSurface>
 }
 
 priv fn surface_curve(doc: XtDocument, sp_idx: u32) -> Option<SurfaceCurve> {
@@ -157,7 +244,7 @@ priv fn surface_curve(doc: XtDocument, sp_idx: u32) -> Option<SurfaceCurve> {
     let (poles, weights) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), basis.count, vdim, rational)
     if poles.len() != basis.count { return .None }
     let surf_idx = sp.ptr("surface")
-    .Some(SurfaceCurve { basis, poles, weights, surf_idx, spline: spline_surface(doc, surf_idx) })
+    .Some(SurfaceCurve { basis, poles, weights, surf_idx, spline: spline_surface(doc, surf_idx), swept: profile_surface(doc, surf_idx) })
 }
 
 priv fn SurfaceCurve.point(c: SurfaceCurve, doc: XtDocument, t: f64) -> Option<typeo_core.Vec3> {
@@ -171,7 +258,13 @@ priv fn SurfaceCurve.point(c: SurfaceCurve, doc: XtDocument, t: f64) -> Option<t
         total += share
     }
     let uv = if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
-    let p = if c.spline is .Some(s) { s.point(uv.x, uv.y) } else { eval_xt_surface_uv_mm(doc, c.surf_idx, uv.x, uv.y)? }
+    let p = if c.spline is .Some(s) {
+        s.point(uv.x, uv.y)
+    } else if c.swept is .Some(s) {
+        s.point(doc, uv.x, uv.y)?
+    } else {
+        eval_xt_surface_uv_mm(doc, c.surf_idx, uv.x, uv.y)?
+    }
     if p.is_finite() { .Some(p) } else { .None }
 }
 
