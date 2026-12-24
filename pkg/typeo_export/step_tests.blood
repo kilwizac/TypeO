@@ -785,3 +785,148 @@ test "STEP emits VERTEX_LOOP polar cap on Surface.Revolution and applies mat_sca
     assert step_ref.contains("CARTESIAN_POINT('',(-20.0,0.0,60.0))")
     assert step_ref.contains("EDGE_CURVE('',#")
 }
+
+test "STEP handles non-uniform body transforms per-frame and rejects distorted analytics" {
+    // 1. Axial stretch scale_xyz(1, 1, 2) on a Z-axis cylinder must keep CYLINDRICAL_SURFACE and
+    //    CIRCLE radii exact (20.0 mm, NOT 20 * cbrt(2)) while scaling top vertex Z 60 -> 120 mm.
+    let cyl_z = make_cylinder_r20_h60()
+    cyl_z.bodies[0].transform = typeo_core.Mat4.scale_xyz(1.0f64, 1.0f64, 2.0f64)
+    let step_cyl_z = export_step(cyl_z, StepOptions.default())?
+    let _ = check_step_structure(step_cyl_z)
+    assert step_cyl_z.contains("CYLINDRICAL_SURFACE('',#")
+    assert step_cyl_z.contains(",20.0)")
+    assert step_cyl_z.contains("CARTESIAN_POINT('',(20.0,0.0,120.0))")
+    assert !step_cyl_z.contains("25.198")
+
+    // Axial stretch + reflection scale_xyz(1, 1, -2) also preserves exact radius 20.0 mm.
+    cyl_z.bodies[0].transform = typeo_core.Mat4.scale_xyz(1.0f64, 1.0f64, -2.0f64)
+    let step_cyl_z_ref = export_step(cyl_z, StepOptions.default())?
+    let _ = check_step_structure(step_cyl_z_ref)
+    assert step_cyl_z_ref.contains(",20.0)")
+    assert step_cyl_z_ref.contains("CARTESIAN_POINT('',(20.0,0.0,-120.0))")
+
+    // 2. Anisotropic radial stretch scale_xyz(2, 1, 1) on a Z-axis cylinder must fail with UnsupportedGeometry.
+    cyl_z.bodies[0].transform = typeo_core.Mat4.scale_xyz(2.0f64, 1.0f64, 1.0f64)
+    let cyl_x_rejected = try {
+        let _ = export_step(cyl_z, StepOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.UnsupportedGeometry { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert cyl_x_rejected
+
+    // 3. Axial stretch scale_xyz(1, 1, 2) on a Z-axis cone keeps R=10.0 and updates semi_angle
+    //    from pi/4 to atan2(1.0, 2.0) (~0.4636476090008061 rad).
+    let cone_m = typeo_core.BRepModel.new(true)
+    let cv0 = cone_m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64) })
+    let cv1 = cone_m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(20.0f64, 0.0f64, 10.0f64) })
+    let cc0 = cone_m.add_curve_3d(typeo_core.Curve3D.Circle {
+        frame: typeo_core.Axis2Placement3D.standard(),
+        radius: 10.0f64,
+    })
+    let cc1 = cone_m.add_curve_3d(typeo_core.Curve3D.Circle {
+        frame: typeo_core.Axis2Placement3D.new(typeo_core.Vec3.new(0.0f64, 0.0f64, 10.0f64), typeo_core.VEC3_Z, typeo_core.VEC3_X),
+        radius: 20.0f64,
+    })
+    let ce0 = cone_m.add_edge(typeo_core.Edge { curve: .Some(cc0), start_vertex: cv0, end_vertex: cv0 })
+    let ce1 = cone_m.add_edge(typeo_core.Edge { curve: .Some(cc1), start_vertex: cv1, end_vertex: cv1 })
+    let cl0 = cone_m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: ce0, forward: true }] })
+    let cl1 = cone_m.add_loop(typeo_core.Loop { outer: false, coedges: [typeo_core.CoEdge { edge: ce1, forward: false }] })
+    let cs = cone_m.add_surface(typeo_core.Surface.Cone {
+        frame: typeo_core.Axis2Placement3D.standard(),
+        radius: 10.0f64,
+        semi_angle_rad: 0.25f64 * std.f64.PI,
+    })
+    let cf = cone_m.add_face(typeo_core.Face { surface: cs, loops: [cl0, cl1] })
+    let csh = cone_m.add_shell(typeo_core.Shell { closed: false, faces: [cf] })
+    let _cb = cone_m.add_body(typeo_core.BRepBody {
+        name: "ConeZ",
+        kind: typeo_core.BodyKind.Sheet,
+        shells: [csh],
+        transform: typeo_core.Mat4.scale_xyz(1.0f64, 1.0f64, 2.0f64),
+    })
+    let step_cone = export_step(cone_m, StepOptions.default())?
+    let _ = check_step_structure(step_cone)
+    assert step_cone.contains("CONICAL_SURFACE('',#")
+    assert step_cone.contains(",10.0,0.463647609000806")
+    assert step_cone.contains("CARTESIAN_POINT('',(20.0,0.0,20.0))")
+
+    // 4. Non-uniform transform on Sphere and Torus must fail cleanly with UnsupportedGeometry.
+    let sph_m = typeo_core.BRepModel.new(true)
+    let sv = sph_m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64) })
+    let se = sph_m.add_edge(typeo_core.Edge { curve: .None, start_vertex: sv, end_vertex: sv })
+    let sl = sph_m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: se, forward: true }] })
+    let ss = sph_m.add_surface(typeo_core.Surface.Sphere {
+        frame: typeo_core.Axis2Placement3D.standard(),
+        radius: 10.0f64,
+    })
+    let sf = sph_m.add_face(typeo_core.Face { surface: ss, loops: [sl] })
+    let ssh = sph_m.add_shell(typeo_core.Shell { closed: false, faces: [sf] })
+    let _sb = sph_m.add_body(typeo_core.BRepBody {
+        name: "SphereNonUniform",
+        kind: typeo_core.BodyKind.Sheet,
+        shells: [ssh],
+        transform: typeo_core.Mat4.scale_xyz(1.0f64, 1.0f64, 2.0f64),
+    })
+    let sph_rejected = try {
+        let _ = export_step(sph_m, StepOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.UnsupportedGeometry { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert sph_rejected
+
+    sph_m.surfaces[0] = typeo_core.Surface.Torus {
+        frame: typeo_core.Axis2Placement3D.standard(),
+        major_radius: 20.0f64,
+        minor_radius: 5.0f64,
+    }
+    let tor_rejected = try {
+        let _ = export_step(sph_m, StepOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.UnsupportedGeometry { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert tor_rejected
+
+    // 5. Axis-aligned Ellipse swaps semi-axes when scaled minor > scaled major, and Offset over Plane/Cylinder
+    //    uses exact normal scale (not cbrt(det)).
+    let el_m = typeo_core.BRepModel.new(true)
+    let ev = el_m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64) })
+    let ec = el_m.add_curve_3d(typeo_core.Curve3D.Ellipse {
+        frame: typeo_core.Axis2Placement3D.standard(),
+        semi_major: 10.0f64,
+        semi_minor: 5.0f64,
+    })
+    let ee = el_m.add_edge(typeo_core.Edge { curve: .Some(ec), start_vertex: ev, end_vertex: ev })
+    let el = el_m.add_loop(typeo_core.Loop { outer: true, coedges: [typeo_core.CoEdge { edge: ee, forward: true }] })
+    let ep = el_m.add_surface(typeo_core.Surface.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+    let eo = el_m.add_surface(typeo_core.Surface.Offset { basis: ep, distance: 5.0f64 })
+    let ef = el_m.add_face(typeo_core.Face { surface: eo, loops: [el] })
+    let esh = el_m.add_shell(typeo_core.Shell { closed: false, faces: [ef] })
+    let _eb = el_m.add_body(typeo_core.BRepBody {
+        name: "EllipseAndPlaneOffset",
+        kind: typeo_core.BodyKind.Sheet,
+        shells: [esh],
+        transform: typeo_core.Mat4.scale_xyz(1.0f64, 4.0f64, 3.0f64),
+    })
+    let step_el = export_step(el_m, StepOptions.default())?
+    let _ = check_step_structure(step_el)
+    assert step_el.contains("ELLIPSE('',#")
+    assert step_el.contains(",20.0,10.0)")
+    assert step_el.contains("OFFSET_SURFACE('',#")
+    assert step_el.contains(",15.0,.F.)")
+}
+

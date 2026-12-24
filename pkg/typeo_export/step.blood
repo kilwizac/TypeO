@@ -473,14 +473,150 @@ priv fn surface_normal_flipped_by_reflection(model: typeo_core.BRepModel, start_
     false
 }
 
-/// Computes `(uniform_linear_scale, is_reflection)` from `body_mat`'s upper-left 3x3 submatrix.
-priv fn body_mat_scale_and_reflection(m: typeo_core.Mat4, is_id: bool) -> (f64, bool) fails { typeo_core.ExportError } {
-    if is_id { return (1.0f64, false) }
+@derive(Copy)
+priv struct FrameScaleInfo {
+    priv sx: f64
+    priv sy: f64
+    priv sz: f64
+    priv xy_ortho: bool
+    priv axis_ortho: bool
+}
+
+/// Validates `body_mat`'s upper-left 3x3 linear part and returns `(uniform_scale_opt, is_reflection)`.
+/// `uniform_scale_opt` is `.Some(s)` iff the 3x3 linear part is an orthogonal similarity `s * Q`
+/// (`s > 0`, mutually orthogonal columns with equal norms within relative tolerance `1e-6`).
+priv fn body_mat_check(m: typeo_core.Mat4, is_id: bool) -> (Option<f64>, bool) fails { typeo_core.ExportError } {
+    if is_id { return (.Some(1.0f64), false) }
     let det = m.determinant_3x3()
     if !det.is_finite() || det == 0.0f64 {
         fail typeo_core.ExportError.InvalidTopology { detail: "body transform matrix is singular or non-finite" }
     }
-    (std.f64.cbrt(det.abs()), det < 0.0f64)
+    let c0 = typeo_core.Vec3.new(m.m[0], m.m[4], m.m[8])
+    let c1 = typeo_core.Vec3.new(m.m[1], m.m[5], m.m[9])
+    let c2 = typeo_core.Vec3.new(m.m[2], m.m[6], m.m[10])
+    let n0 = c0.norm()
+    let n1 = c1.norm()
+    let n2 = c2.norm()
+    if !n0.is_finite() || !n1.is_finite() || !n2.is_finite() || n0 == 0.0f64 || n1 == 0.0f64 || n2 == 0.0f64 {
+        fail typeo_core.ExportError.InvalidTopology { detail: "body transform matrix is singular or non-finite" }
+    }
+    let max_n = std.f64.max(n0, std.f64.max(n1, n2))
+    let min_n = std.f64.min(n0, std.f64.min(n1, n2))
+    let ortho_tol = 1.0e-6f64 * max_n * max_n
+    let is_uniform = (max_n - min_n) <= 1.0e-6f64 * max_n
+        && c0.dot(c1).abs() <= ortho_tol
+        && c0.dot(c2).abs() <= ortho_tol
+        && c1.dot(c2).abs() <= ortho_tol
+    let uniform_opt: Option<f64> = if is_uniform { .Some((n0 + n1 + n2) / 3.0f64) } else { .None }
+    (uniform_opt, det < 0.0f64)
+}
+
+/// Measures the lengths and orthogonality of a local orthonormal frame `(x0, y0, z0)` after
+/// applying `m`'s linear part.
+priv fn frame_transform_scales(
+    m: typeo_core.Mat4,
+    is_id: bool,
+    frame: typeo_core.Axis2Placement3D,
+) -> FrameScaleInfo fails { typeo_core.ExportError } {
+    if is_id {
+        return FrameScaleInfo { sx: 1.0f64, sy: 1.0f64, sz: 1.0f64, xy_ortho: true, axis_ortho: true }
+    }
+    let (z0, x0) = orthogonalize_axes(frame.axis, frame.ref_direction)
+    let y0 = z0.cross(x0)
+    let mx = m.transform_dir(x0)
+    let my = m.transform_dir(y0)
+    let mz = m.transform_dir(z0)
+    let sx = mx.norm()
+    let sy = my.norm()
+    let sz = mz.norm()
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx == 0.0f64 || sy == 0.0f64 || sz == 0.0f64 {
+        fail typeo_core.ExportError.InvalidTopology { detail: "body transform degenerates geometry frame" }
+    }
+    let xy_ortho = mx.dot(my).abs() <= 1.0e-6f64 * sx * sy
+    let axis_ortho = mx.dot(mz).abs() <= 1.0e-6f64 * sx * sz && my.dot(mz).abs() <= 1.0e-6f64 * sy * sz
+    FrameScaleInfo { sx, sy, sz, xy_ortho, axis_ortho }
+}
+
+/// Emits `AXIS2_PLACEMENT_3D` for a planar entity (`Plane`, `Circle`, `Ellipse`) transformed by `m`.
+/// Under non-uniform or sheared transforms, derives the plane normal via the covariant cross product
+/// `(M*x0) x (M*y0)` (negated when `reflected` so the axis matches `M^{-T} * z0`, keeping
+/// `surface_normal_flipped_by_reflection` and `curve_uses_axis2` exact).
+priv fn emit_axis2_planar_frame(
+    mut w: StepWriter,
+    m: typeo_core.Mat4,
+    is_id: bool,
+    uniform_scale: Option<f64>,
+    reflected: bool,
+    scale: f64,
+    frame: typeo_core.Axis2Placement3D,
+    swap_xy: bool,
+) -> u64 fails { typeo_core.ExportError } {
+    if is_id || (uniform_scale is .Some(_) && !swap_xy) {
+        return emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+    }
+    let (z0, x0) = orthogonalize_axes(frame.axis, frame.ref_direction)
+    let y0 = z0.cross(x0)
+    let mx = m.transform_dir(x0)
+    let my = m.transform_dir(y0)
+    let n_cov = mx.cross(my)
+    let z_dir = if reflected { n_cov.neg() } else { n_cov }
+    let .Some(z) = z_dir.normalize() else {
+        fail typeo_core.ExportError.InvalidTopology { detail: "body transform degenerates planar frame normal" }
+    }
+    let x_raw = if swap_xy { my } else { mx }
+    let .Some(x) = x_raw.normalize() else {
+        fail typeo_core.ExportError.InvalidTopology { detail: "body transform degenerates planar frame ref direction" }
+    }
+    let origin = transform_point_mm(m, is_id, scale, frame.origin)
+    emit_axis2(mut w, "", origin, z, x)?
+}
+
+/// Computes the exact linear scale factor along the surface normal of `basis_idx` under `m`,
+/// or fails with `UnsupportedGeometry` when a non-uniform transform breaks constant-distance offset.
+priv fn offset_normal_scale(
+    model: typeo_core.BRepModel,
+    m: typeo_core.Mat4,
+    is_id: bool,
+    uniform_scale: Option<f64>,
+    basis_idx: u64,
+) -> f64 fails { typeo_core.ExportError } {
+    if uniform_scale is .Some(us) {
+        return us
+    }
+    let cur = basis_idx
+    for _step in 0..MAX_SURFACE_CHAIN_DEPTH {
+        if cur >= model.surfaces.len() {
+            fail typeo_core.ExportError.InvalidTopology { detail: "surface index out of bounds" }
+        }
+        match model.surfaces[cur] {
+            .ProceduralApprox { fallback: .Some(fid), .. } => { cur = fid.to_u64() },
+            .Offset { basis, .. } => { cur = basis.to_u64() },
+            .Plane { frame } => {
+                let (z0, x0) = orthogonalize_axes(frame.axis, frame.ref_direction)
+                let y0 = z0.cross(x0)
+                let area = m.transform_dir(x0).cross(m.transform_dir(y0)).norm()
+                let det_abs = m.determinant_3x3().abs()
+                if !area.is_finite() || area == 0.0f64 || !det_abs.is_finite() {
+                    fail typeo_core.ExportError.InvalidTopology { detail: "body transform degenerates offset plane normal" }
+                }
+                return det_abs / area
+            },
+            .Cylinder { frame, .. } => {
+                let fs = frame_transform_scales(m, is_id, frame)?
+                let max_r = std.f64.max(fs.sx, fs.sy)
+                if !fs.xy_ortho || !fs.axis_ortho || (fs.sx - fs.sy).abs() > 1.0e-6f64 * max_r {
+                    fail typeo_core.ExportError.UnsupportedGeometry {
+                        detail: "non-uniform body transform is not supported on offset cylindrical surface",
+                    }
+                }
+                return 0.5f64 * (fs.sx + fs.sy)
+            },
+            _ => fail typeo_core.ExportError.UnsupportedGeometry {
+                detail: "non-uniform body transform is not supported on offset surface",
+            },
+        }
+    }
+    fail typeo_core.ExportError.InvalidTopology { detail: "cyclic or overly deep offset surface chain" }
 }
 
 priv fn emit_surface(
@@ -489,14 +625,14 @@ priv fn emit_surface(
     m: typeo_core.Mat4,
     is_id: bool,
     scale: f64,
-    mat_scale: f64,
+    uniform_scale: Option<f64>,
     reflected: bool,
     surf_id: typeo_core.SurfaceId,
     body_gen: u32,
     mut surf_step: Vec<u64>,
     mut surf_gen: Vec<u32>,
 ) -> u64 fails { typeo_core.ExportError } {
-    emit_surface_depth(mut w, model, m, is_id, scale, mat_scale, reflected, surf_id, 0u64, body_gen, mut surf_step, mut surf_gen)?
+    emit_surface_depth(mut w, model, m, is_id, scale, uniform_scale, reflected, surf_id, 0u64, body_gen, mut surf_step, mut surf_gen)?
 }
 
 priv fn emit_surface_depth(
@@ -505,7 +641,7 @@ priv fn emit_surface_depth(
     m: typeo_core.Mat4,
     is_id: bool,
     scale: f64,
-    mat_scale: f64,
+    uniform_scale: Option<f64>,
     reflected: bool,
     surf_id: typeo_core.SurfaceId,
     depth: u64,
@@ -520,10 +656,9 @@ priv fn emit_surface_depth(
     if surf_gen[idx] == body_gen {
         return surf_step[idx]
     }
-    let r_scale = scale * mat_scale
     let sid = match model.surfaces[idx] {
         .Plane { frame } => {
-            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+            let ax = emit_axis2_planar_frame(mut w, m, is_id, uniform_scale, reflected, scale, frame, false)?
             let id = w.begin_entity("PLANE('',")
             w.push_ref(ax)
             w.buf.push_byte(')')
@@ -534,7 +669,20 @@ priv fn emit_surface_depth(
             if radius <= 0.0f64 || !radius.is_finite() {
                 fail typeo_core.ExportError.InvalidTopology { detail: "cylinder radius must be positive finite" }
             }
-            let r_val = radius * r_scale
+            let rad_scale = match uniform_scale {
+                .Some(us) => us,
+                .None => {
+                    let fs = frame_transform_scales(m, is_id, frame)?
+                    let max_r = std.f64.max(fs.sx, fs.sy)
+                    if !fs.xy_ortho || !fs.axis_ortho || (fs.sx - fs.sy).abs() > 1.0e-6f64 * max_r {
+                        fail typeo_core.ExportError.UnsupportedGeometry {
+                            detail: "non-uniform body transform distorts cylindrical surface cross-section",
+                        }
+                    }
+                    0.5f64 * (fs.sx + fs.sy)
+                },
+            }
+            let r_val = radius * scale * rad_scale
             if !r_val.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
@@ -551,8 +699,23 @@ priv fn emit_surface_depth(
             if radius < 0.0f64 || !radius.is_finite() || !semi_angle_rad.is_finite() {
                 fail typeo_core.ExportError.InvalidTopology { detail: "cone radius/angle invalid" }
             }
-            let r_val = radius * r_scale
-            if !r_val.is_finite() {
+            let (rad_scale, out_angle) = match uniform_scale {
+                .Some(us) => (us, semi_angle_rad),
+                .None => {
+                    let fs = frame_transform_scales(m, is_id, frame)?
+                    let max_r = std.f64.max(fs.sx, fs.sy)
+                    if !fs.xy_ortho || !fs.axis_ortho || (fs.sx - fs.sy).abs() > 1.0e-6f64 * max_r {
+                        fail typeo_core.ExportError.UnsupportedGeometry {
+                            detail: "non-uniform body transform distorts conical surface cross-section",
+                        }
+                    }
+                    let sr = 0.5f64 * (fs.sx + fs.sy)
+                    let (sa, ca) = semi_angle_rad.sin_cos()
+                    (sr, std.f64.atan2(sa * sr, ca * fs.sz))
+                },
+            }
+            let r_val = radius * scale * rad_scale
+            if !r_val.is_finite() || !out_angle.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
             let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
@@ -561,7 +724,7 @@ priv fn emit_surface_depth(
             w.buf.push_byte(',')
             push_step_real(mut w.buf, r_val)?
             w.buf.push_byte(',')
-            push_step_real(mut w.buf, semi_angle_rad)?
+            push_step_real(mut w.buf, out_angle)?
             w.buf.push_byte(')')
             w.end_entity()
             id
@@ -570,7 +733,12 @@ priv fn emit_surface_depth(
             if radius <= 0.0f64 || !radius.is_finite() {
                 fail typeo_core.ExportError.InvalidTopology { detail: "sphere radius must be positive finite" }
             }
-            let r_val = radius * r_scale
+            let .Some(us) = uniform_scale else {
+                fail typeo_core.ExportError.UnsupportedGeometry {
+                    detail: "non-uniform body transform is not supported on spherical surface",
+                }
+            }
+            let r_val = radius * scale * us
             if !r_val.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
@@ -587,8 +755,13 @@ priv fn emit_surface_depth(
             if major_radius <= 0.0f64 || minor_radius <= 0.0f64 || !major_radius.is_finite() || !minor_radius.is_finite() {
                 fail typeo_core.ExportError.InvalidTopology { detail: "torus radii must be positive finite" }
             }
-            let rmaj = major_radius * r_scale
-            let rmin = minor_radius * r_scale
+            let .Some(us) = uniform_scale else {
+                fail typeo_core.ExportError.UnsupportedGeometry {
+                    detail: "non-uniform body transform is not supported on toroidal surface",
+                }
+            }
+            let rmaj = major_radius * scale * us
+            let rmin = minor_radius * scale * us
             if !rmaj.is_finite() || !rmin.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
@@ -706,7 +879,7 @@ priv fn emit_surface_depth(
             }
         },
         .LinearExtrusion { section, direction } => {
-            let c_id = emit_curve_3d(mut w, model, m, is_id, scale, mat_scale, .Some(section), typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO)?
+            let c_id = emit_curve_3d(mut w, model, m, is_id, scale, uniform_scale, reflected, .Some(section), typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO)?
             let .Some(dir) = transform_dir_unit(m, is_id, direction) else {
                 fail typeo_core.ExportError.InvalidTopology { detail: "extrusion direction must not be zero" }
             }
@@ -724,10 +897,20 @@ priv fn emit_surface_depth(
             id
         },
         .Revolution { profile, origin, axis } => {
-            let c_id = emit_curve_3d(mut w, model, m, is_id, scale, mat_scale, .Some(profile), typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO)?
             let .Some(dir) = transform_dir_unit(m, is_id, axis) else {
                 fail typeo_core.ExportError.InvalidTopology { detail: "revolution axis must not be zero" }
             }
+            if uniform_scale is .None {
+                let (z0, x0) = orthogonalize_axes(axis, typeo_core.VEC3_X)
+                let fs = frame_transform_scales(m, is_id, typeo_core.Axis2Placement3D.new(origin, z0, x0))?
+                let max_r = std.f64.max(fs.sx, fs.sy)
+                if !fs.xy_ortho || !fs.axis_ortho || (fs.sx - fs.sy).abs() > 1.0e-6f64 * max_r {
+                    fail typeo_core.ExportError.UnsupportedGeometry {
+                        detail: "non-uniform body transform breaks rotational symmetry of revolution surface",
+                    }
+                }
+            }
+            let c_id = emit_curve_3d(mut w, model, m, is_id, scale, uniform_scale, reflected, .Some(profile), typeo_core.VEC3_ZERO, typeo_core.VEC3_ZERO)?
             let p_id = emit_cartesian_point(mut w, "", transform_point_mm(m, is_id, scale, origin))?
             let d_id = emit_direction(mut w, "", dir)?
             let ax_id = w.begin_entity("AXIS1_PLACEMENT('',")
@@ -748,8 +931,13 @@ priv fn emit_surface_depth(
             if !distance.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "offset surface distance must be finite" }
             }
-            let basis_step = emit_surface_depth(mut w, model, m, is_id, scale, mat_scale, reflected, basis, depth + 1u64, body_gen, mut surf_step, mut surf_gen)?
-            let signed_dist = distance * r_scale
+            let basis_step = emit_surface_depth(mut w, model, m, is_id, scale, uniform_scale, reflected, basis, depth + 1u64, body_gen, mut surf_step, mut surf_gen)?
+            let dist_scale = if distance == 0.0f64 {
+                1.0f64
+            } else {
+                offset_normal_scale(model, m, is_id, uniform_scale, basis.to_u64())?
+            }
+            let signed_dist = distance * scale * dist_scale
             let final_dist = if reflected && surface_normal_flipped_by_reflection(model, basis.to_u64()) {
                 -signed_dist
             } else {
@@ -783,12 +971,12 @@ priv fn emit_curve_3d(
     m: typeo_core.Mat4,
     is_id: bool,
     scale: f64,
-    mat_scale: f64,
+    uniform_scale: Option<f64>,
+    reflected: bool,
     curve_opt: Option<typeo_core.Curve3DId>,
     start_pt_mm: typeo_core.Vec3,
     end_pt_mm: typeo_core.Vec3,
 ) -> u64 fails { typeo_core.ExportError } {
-    let r_scale = scale * mat_scale
     let .Some(cid) = curve_opt else {
         let dir = end_pt_mm.sub(start_pt_mm).normalize() ?? typeo_core.VEC3_X
         let p_id = emit_cartesian_point(mut w, "", start_pt_mm)?
@@ -828,11 +1016,24 @@ priv fn emit_curve_3d(
             if radius <= 0.0f64 || !radius.is_finite() {
                 fail typeo_core.ExportError.InvalidTopology { detail: "circle radius must be positive finite" }
             }
-            let r_val = radius * r_scale
+            let rad_scale = match uniform_scale {
+                .Some(us) => us,
+                .None => {
+                    let fs = frame_transform_scales(m, is_id, frame)?
+                    let max_r = std.f64.max(fs.sx, fs.sy)
+                    if !fs.xy_ortho || (fs.sx - fs.sy).abs() > 1.0e-6f64 * max_r {
+                        fail typeo_core.ExportError.UnsupportedGeometry {
+                            detail: "non-uniform body transform distorts circular curve",
+                        }
+                    }
+                    0.5f64 * (fs.sx + fs.sy)
+                },
+            }
+            let r_val = radius * scale * rad_scale
             if !r_val.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
-            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+            let ax = emit_axis2_planar_frame(mut w, m, is_id, uniform_scale, reflected, scale, frame, false)?
             let id = w.begin_entity("CIRCLE('',")
             w.push_ref(ax)
             w.buf.push_byte(',')
@@ -845,12 +1046,24 @@ priv fn emit_curve_3d(
             if semi_major <= 0.0f64 || semi_minor <= 0.0f64 || !semi_major.is_finite() || !semi_minor.is_finite() {
                 fail typeo_core.ExportError.InvalidTopology { detail: "ellipse radii must be positive finite" }
             }
-            let rmaj = semi_major * r_scale
-            let rmin = semi_minor * r_scale
+            let (rmaj, rmin, swap_xy) = match uniform_scale {
+                .Some(us) => (semi_major * scale * us, semi_minor * scale * us, false),
+                .None => {
+                    let fs = frame_transform_scales(m, is_id, frame)?
+                    if !fs.xy_ortho {
+                        fail typeo_core.ExportError.UnsupportedGeometry {
+                            detail: "non-uniform body transform shears ellipse axes",
+                        }
+                    }
+                    let a = semi_major * scale * fs.sx
+                    let b = semi_minor * scale * fs.sy
+                    if b > a { (b, a, true) } else { (a, b, false) }
+                },
+            }
             if !rmaj.is_finite() || !rmin.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
-            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+            let ax = emit_axis2_planar_frame(mut w, m, is_id, uniform_scale, reflected, scale, frame, swap_xy)?
             let id = w.begin_entity("ELLIPSE('',")
             w.push_ref(ax)
             w.buf.push_byte(',')
@@ -1214,7 +1427,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
         let body_gen = (bi + 1u64).to_u32()
         let body_is_id = is_identity_mat4(model.bodies[bi].transform)
         let body_mat = model.bodies[bi].transform.clone()
-        let (mat_scale, body_reflected) = body_mat_scale_and_reflection(body_mat, body_is_id)?
+        let (uniform_scale, body_reflected) = body_mat_check(body_mat, body_is_id)?
 
         let closed_shell_ids: Vec<u64> = []
         let open_shell_ids: Vec<u64> = []
@@ -1225,7 +1438,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
             for fid in model.shells[si].faces {
                 let fi = fid.to_u64()
                 let surf_id_step = emit_surface(
-                    mut w, model, body_mat, body_is_id, scale, mat_scale, body_reflected,
+                    mut w, model, body_mat, body_is_id, scale, uniform_scale, body_reflected,
                     model.faces[fi].surface, body_gen, mut surf_step, mut surf_gen,
                 )?
                 let bound_ids: Vec<u64> = Vec.with_capacity(model.faces[fi].loops.len() + 1u64)
@@ -1266,7 +1479,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                                 vtx_gen[ev_i] = body_gen
                                 vp
                             }
-                            let c_step = emit_curve_3d(mut w, model, body_mat, body_is_id, scale, mat_scale, e.curve, sv_pt, ev_pt)?
+                            let c_step = emit_curve_3d(mut w, model, body_mat, body_is_id, scale, uniform_scale, body_reflected, e.curve, sv_pt, ev_pt)?
                             let flip_ec = body_reflected && match e.curve {
                                 .Some(cid) => curve_uses_axis2(model, cid),
                                 .None => false,

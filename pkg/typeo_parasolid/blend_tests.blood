@@ -1040,3 +1040,175 @@ test "SPUN_SURF project_point_with_hint matches global projection past bracket w
     }
 }
 
+test "SP_CURVE on periodic circular BLENDED_EDGE preserves 270-deg arc and full 360-deg loop" {
+    // Fillet between cylinder (R=10mm, +Z) and plane (z=0, +Z), r=2mm, circular spine at r=12mm, z=2mm.
+    // On this blend, v=0.5 traces radius (12 - sqrt(2)) mm at z = (2 - sqrt(2)) mm;
+    // v=0 traces the cylinder contact circle r=10mm, z=2mm.
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 100u32, 2u32, 50u32, '+')
+
+    emit_cylinder(mut b, 40u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 41u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_circle(mut b, 42u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.012f64)
+    emit_blend_node(mut b, 50u32, '+', 'R', 40u32, 41u32, 42u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+
+    let r_mid_mm = 12.0f64 - 2.0f64.sqrt()
+    let z_mid_mm = 2.0f64 - 2.0f64.sqrt()
+    let r_mid_m = r_mid_mm * 1.0e-3f64
+    let z_mid_m = z_mid_mm * 1.0e-3f64
+
+    // Vertices:
+    //   v210 at theta=0 on v=0.5, v211 at theta=3*pi/2 on v=0.5, v212 at theta=0 on v=0 (r=10mm, z=2mm).
+    emit_point(mut b, 200u32, r_mid_m, 0.0f64, z_mid_m)
+    emit_point(mut b, 201u32, 0.0f64, -r_mid_m, z_mid_m)
+    emit_point(mut b, 202u32, 0.010f64, 0.0f64, 0.002f64)
+    emit_vertex(mut b, 210u32, 200u32, 1.0e-6f64)
+    emit_vertex(mut b, 211u32, 201u32, 1.0e-6f64)
+    emit_vertex(mut b, 212u32, 202u32, 1.0e-6f64)
+
+    // Exact circle on r=12mm, z=0 so blend surface range covers the full circle cleanly.
+    emit_circle(mut b, 220u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.012f64)
+    emit_point(mut b, 203u32, 0.012f64, 0.0f64, 0.0f64)
+    emit_vertex(mut b, 213u32, 203u32, 1.0e-6f64)
+
+    // SP_CURVE 230: varying u in [0, 3*pi/2] at v=0.5 (270-deg arc through quadrants I, II, III).
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 230u32)
+    xt_common_geom(mut b, 230i32, '+')
+    xt_ptr(mut b, 50u32)
+    xt_ptr(mut b, 231u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 1.0e-6f64)
+    xt_begin_node(mut b, NT_B_CURVE, .None, 231u32)
+    xt_common_geom(mut b, 231i32, '+')
+    xt_ptr(mut b, 232u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 232u32)
+    b.w.push_u16_be(1u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    xt_ptr(mut b, 233u32)
+    xt_ptr(mut b, 234u32)
+    xt_ptr(mut b, 235u32)
+    emit_bspline_vertices(mut b, 233u32, [0.0f64, 0.5f64, 1.5f64 * std.f64.PI, 0.5f64])
+    emit_knot_mult(mut b, 234u32, [2i16, 2i16])
+    emit_knot_set(mut b, 235u32, [0.0f64, 1.0f64])
+
+    // SP_CURVE 260: varying u in [0, 2*pi] at v=0 (full 360-deg contact ring at r=10mm, z=2mm).
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 260u32)
+    xt_common_geom(mut b, 260i32, '+')
+    xt_ptr(mut b, 50u32)
+    xt_ptr(mut b, 261u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 1.0e-6f64)
+    xt_begin_node(mut b, NT_B_CURVE, .None, 261u32)
+    xt_common_geom(mut b, 261i32, '+')
+    xt_ptr(mut b, 262u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 262u32)
+    b.w.push_u16_be(1u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    xt_ptr(mut b, 263u32)
+    xt_ptr(mut b, 264u32)
+    xt_ptr(mut b, 265u32)
+    emit_bspline_vertices(mut b, 263u32, [0.0f64, 0.0f64, std.f64.TAU, 0.0f64])
+    emit_knot_mult(mut b, 264u32, [2i16, 2i16])
+    emit_knot_set(mut b, 265u32, [0.0f64, 1.0f64])
+
+    // Loop 100 (exact outer ring), Loop 101 (tolerant 270-deg arc edge 251 + closing edge), Loop 102 (tolerant full 360-deg ring edge 252).
+    emit_loop(mut b, 100u32, 240u32, 10u32, 101u32)
+    emit_loop(mut b, 101u32, 241u32, 10u32, 102u32)
+    emit_loop(mut b, 102u32, 243u32, 10u32, 0u32)
+    emit_fin(mut b, 240u32, 100u32, 240u32, 240u32, 213u32, 0u32, 250u32, 0u32, '+')
+    emit_fin(mut b, 241u32, 101u32, 242u32, 242u32, 211u32, 0u32, 251u32, 230u32, '+')
+    emit_fin(mut b, 242u32, 101u32, 241u32, 241u32, 210u32, 0u32, 253u32, 0u32, '+')
+    emit_fin(mut b, 243u32, 102u32, 243u32, 243u32, 212u32, 0u32, 252u32, 260u32, '+')
+    emit_edge(mut b, 250u32, 240u32, 220u32, 1.0e-6f64)
+    emit_edge(mut b, 251u32, 241u32, 0u32,   1.0e-5f64)
+    emit_edge(mut b, 253u32, 242u32, 0u32,   1.0e-5f64)
+    emit_edge(mut b, 252u32, 243u32, 0u32,   1.0e-5f64)
+
+    // Blend 51 with reversed spine sense ('-'): u in [0, 3*pi/2] must trace 270 deg CW (0 -> -3*pi/2 == +pi/2),
+    // passing through theta = -3*pi/4 (x < 0, y < 0) rather than the 90-deg complement in quadrant I.
+    emit_circle(mut b, 43u32, '-', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.012f64)
+    emit_blend_node(mut b, 51u32, '+', 'R', 40u32, 41u32, 43u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 270u32)
+    xt_common_geom(mut b, 270i32, '+')
+    xt_ptr(mut b, 51u32)
+    xt_ptr(mut b, 231u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 1.0e-6f64)
+
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let cache = blend_cache_new()
+
+    // 1. 270-deg arc on '+' spine: passes through theta = 3*pi/4 (x < 0, y > 0), NOT complement (-pi/4).
+    let p_start_270 = typeo_core.Vec3.new(r_mid_mm, 0.0f64, z_mid_mm)
+    let p_end_270 = typeo_core.Vec3.new(0.0f64, -r_mid_mm, z_mid_mm)
+    let .Some(pts_270) = sample_fin_curve_cached_mm(doc, 230u32, mut cache, .Some((p_start_270, p_end_270))) else {
+        assert false
+        return
+    }
+    assert pts_270.len() >= 16u64
+    let mid_270 = pts_270[pts_270.len() / 2u64]
+    let exp_mid_x = -r_mid_mm * 0.5f64.sqrt()
+    let exp_mid_y = r_mid_mm * 0.5f64.sqrt()
+    assert (mid_270.x - exp_mid_x).abs() < 0.1f64
+    assert (mid_270.y - exp_mid_y).abs() < 0.1f64
+    assert (mid_270.z - z_mid_mm).abs() < 1.0e-3f64
+    let len_270: f64 = 0.0f64
+    for i in 1u64..pts_270.len() {
+        len_270 += pts_270[i].dist(pts_270[i - 1u64])
+    }
+    let expected_270_len = 1.5f64 * std.f64.PI * r_mid_mm
+    assert (len_270 - expected_270_len).abs() < 0.2f64
+
+    // 2. Full 360-deg closed turn: must NOT collapse to a zero-length interval; midpoint near (-10, 0, 2).
+    let p_ring = typeo_core.Vec3.new(10.0f64, 0.0f64, 2.0f64)
+    let .Some(pts_360) = sample_fin_curve_cached_mm(doc, 260u32, mut cache, .Some((p_ring, p_ring))) else {
+        assert false
+        return
+    }
+    assert pts_360.len() >= 16u64
+    let mid_360 = pts_360[pts_360.len() / 2u64]
+    assert mid_360.dist(typeo_core.Vec3.new(-10.0f64, 0.0f64, 2.0f64)) < 0.1f64
+    let len_360: f64 = 0.0f64
+    for i in 1u64..pts_360.len() {
+        len_360 += pts_360[i].dist(pts_360[i - 1u64])
+    }
+    let expected_360_len = std.f64.TAU * 10.0f64
+    assert (len_360 - expected_360_len).abs() < 0.2f64
+
+    // 3. 270-deg arc on '-' spine: passes through theta = -3*pi/4 (x < 0, y < 0), NOT complement (+pi/4).
+    let p_end_rev = typeo_core.Vec3.new(0.0f64, r_mid_mm, z_mid_mm)
+    let .Some(pts_rev) = sample_fin_curve_cached_mm(doc, 270u32, mut cache, .Some((p_start_270, p_end_rev))) else {
+        assert false
+        return
+    }
+    assert pts_rev.len() >= 16u64
+    let mid_rev = pts_rev[pts_rev.len() / 2u64]
+    assert (mid_rev.x - exp_mid_x).abs() < 0.1f64
+    assert (mid_rev.y + exp_mid_y).abs() < 0.1f64
+    assert (mid_rev.z - z_mid_mm).abs() < 1.0e-3f64
+    let len_rev: f64 = 0.0f64
+    for i in 1u64..pts_rev.len() {
+        len_rev += pts_rev[i].dist(pts_rev[i - 1u64])
+    }
+    assert (len_rev - expected_270_len).abs() < 0.2f64
+}
+
+

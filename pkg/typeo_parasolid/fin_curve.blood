@@ -349,25 +349,58 @@ priv fn sample_sp_curve_on_blend(
 
     let (t_a, _, _) = project_onto_spine_cached(doc, mut cache, blend_idx, p_t0, true, 0u64, mut active)?
     let (t_b_raw, _, _) = project_onto_spine_cached(doc, mut cache, blend_idx, p_t1, true, 0u64, mut active)?
-    let (is_per, sp_period): (bool, f64) = {
+    let (is_per, sp_period, has_native_u_scale): (bool, f64, bool) = {
         let .Some(sp) = cache.spines.get_view(blend_idx) else { return .None }
         match sp.geom {
-            .Circle { .. } | .Ellipse { .. } => (true, std.f64.TAU),
-            .BSpline { curve: bc, .. } => (
+            .Circle { .. } | .Ellipse { .. } => (true, std.f64.TAU, true),
+            .BSpline { curve: bc, s0_idx: sp_s0, .. } => (
                 sp.periodic,
                 bc.basis.knots[bc.basis.count] - bc.basis.knots[bc.basis.degree],
+                sp_s0 == 0u32,
             ),
-            .Line { .. } => (false, 0.0f64),
+            .Line { .. } => (false, 0.0f64, false),
         }
     }
-    let t_b = if is_per && sp_period > 1.0e-12f64 {
-        let diff = t_b_raw - t_a
-        t_b_raw - (diff / sp_period + 0.5f64).floor() * sp_period
+    let dt_du: f64 = if is_per && sp_period > 1.0e-12f64 {
+        // Periodic spines whose cached parameterization does not match Parasolid's native u
+        // (e.g. reparameterized [0, 1] INTERSECTION spines) cannot be disambiguated from endpoints
+        // alone; fall back to the adjacent face's SP_CURVE instead of guessing a complement arc.
+        if !has_native_u_scale { return .None }
+        // Unwrap spine sense so periodic arcs > 180 deg and full 360 deg turns preserve their
+        // exact winding rather than collapsing to the complement arc or a zero-length interval.
+        let sp_sign: f64 = {
+            let cur_sp = bnode.ptr("spine")
+            let sgn: f64 = 1.0f64
+            for _step in 0..MAX_RECURSION_DEPTH {
+                let .Some(sn) = doc.node_view(cur_sp) else { break }
+                if sense_byte(sn) == '-' { sgn = -sgn }
+                if sn.node_type != NT_TRIMMED_CURVE { break }
+                let nxt = sn.ptr("basis_curve")
+                if nxt == 0u32 || nxt == cur_sp { break }
+                cur_sp = nxt
+            }
+            sgn
+        }
+        let per_tol = std.f64.min(0.05f64 * sp_period, std.f64.max(1.0e-2f64 * sp_period, 0.02f64))
+        let base_scale = sp_sign
+        let d_nat = (t_a + base_scale * du_ends) - t_b_raw
+        let res_nat = (d_nat - (d_nat / sp_period + 0.5f64).floor() * sp_period).abs()
+        let d_opp = (t_a - base_scale * du_ends) - t_b_raw
+        let res_opp = (d_opp - (d_opp / sp_period + 0.5f64).floor() * sp_period).abs()
+        if res_nat <= per_tol && res_opp <= per_tol {
+            if res_opp + 1.0e-4f64 * sp_period < res_nat { -base_scale } else { base_scale }
+        } else if res_nat <= per_tol {
+            base_scale
+        } else if res_opp <= per_tol {
+            -base_scale
+        } else {
+            return .None
+        }
     } else {
-        t_b_raw
+        (t_b_raw - t_a) / du_ends
     }
-    let dt_du = (t_b - t_a) / du_ends
-    if !dt_du.is_finite() { return .None }
+    if !dt_du.is_finite() || dt_du.abs() <= 1.0e-12f64 { return .None }
+    let t_b = t_a + dt_du * du_ends
 
     // Calibrate v orientation (`v_flip`: false => q0->q1, true => q1->q0) against endpoints.
     let err_no_flip = match (
