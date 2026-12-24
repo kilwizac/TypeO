@@ -1150,7 +1150,11 @@ priv fn emit_curve_3d(
     }
 }
 
-/// Computes the worst-case geometric tolerance in millimeters across a model (floored at `1e-5`).
+/// Largest `UNCERTAINTY_MEASURE_WITH_UNIT` written, in millimeters. Readers simplify and merge
+/// geometry within it across the whole file, so one loose edge must not coarsen every other face.
+priv const MAX_UNCERTAINTY_MM: f64 = 5.0e-3f64
+
+/// Computes the geometric tolerance in millimeters across a model, from `1e-5` to `MAX_UNCERTAINTY_MM`.
 priv fn compute_uncertainty_mm(model: typeo_core.BRepModel) -> f64 {
     let scale = if model.units_mm { 1.0f64 } else { 1000.0f64 }
     let tol = 1.0e-5f64
@@ -1162,7 +1166,7 @@ priv fn compute_uncertainty_mm(model: typeo_core.BRepModel) -> f64 {
         let et = e.tolerance * scale
         if et.is_finite() && et > tol && et <= 1.0f64 { tol = et }
     }
-    tol
+    std.f64.min(tol, MAX_UNCERTAINTY_MM)
 }
 
 /// Validates a [[typeo_core.BRepModel]] before STEP emission.

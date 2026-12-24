@@ -135,13 +135,13 @@ TypeO reads what SOLIDWORKS saved. It doesn't rebuild the model.
 - **Feature history** (sketches, mates, constraints) isn't evaluated.
 - **Files with no saved geometry** can't be converted. Some parts hold only sketches, or were saved without a solid body or display mesh.
 - **Variable-radius and non-circular fillets** (such as conic/rho blends or foreign `PE_SURF` surfaces) can't be written to STEP yet, so the export stops with an error ([#4](https://github.com/kilwizac/TypeO/issues/4)). Constant-radius rolling-ball (`'R'`) and cliff-edge (`'E'`) fillets — including recursive blends and `OFFSET_SURF` supports — are fitted to rational NURBS surfaces and exported to STEP. For unsupported procedural faces, you can still extract the Parasolid data with `--to x_b`.
-- **Some unobtained threaded and conical faces** from earlier corpus runs have not yet been directly re-tested ([#5](https://github.com/kilwizac/TypeO/issues/5)); the publicly obtained Issue #5 repro parts now export cleanly and pass Open CASCADE's shape check.
+- **One known part fails Open CASCADE's shape check.** `spitzer_basiert.SLDPRT` exports, but opens as a surface with a small gap instead of a closed solid ([#5](https://github.com/kilwizac/TypeO/issues/5)).
 - **GLB, STL and OBJ** use the display mesh saved in the file, which can be out of date. STEP uses the exact geometry.
 - **Configurations:** STEP export writes the active one. Others only have geometry if SOLIDWORKS saved it.
 - **Assemblies** export to GLB, STL and OBJ, plus the bill of materials. For STEP or Parasolid, convert each part file.
 - **Drawings** give you metadata, sheet info and previews, but not DXF or SVG yet.
 
-In an earlier test on 105 public parts, 90 exported to STEP and 86 passed Open CASCADE's shape check (13 had no saved geometry, 2 stopped on rolling-ball fillets, and 4 failed the shape check). Both rolling-ball/cliff-edge fillet parts from [#4](https://github.com/kilwizac/TypeO/issues/4) and both publicly obtained repro parts from [#5](https://github.com/kilwizac/TypeO/issues/5) now export to STEP and pass Open CASCADE's shape check; the remaining four unobtained parts from [#5](https://github.com/kilwizac/TypeO/issues/5) have not yet been directly re-tested.
+In a test on 105 public parts, 92 exported to STEP and the other 13 had no saved geometry. Of the 92, 91 passed Open CASCADE 7.9.3's shape check.
 
 The [compatibility matrix](docs/COMPATIBILITY.md) has the full picture by version, file type and geometry type.
 
