@@ -1998,8 +1998,8 @@ test "axis-crossing SPUN_SURF over full ellipse trims profile to non-self-crossi
     assert (std.f64.hypot(control_points[2].x, control_points[2].y) - 20.0f64).abs() < 1.0e-6f64
 }
 
-priv fn emit_spun_circle(mut b: XtBuilder, curve_sense: u8, pref_x: f64) {
-    // Circle of radius 10 mm in the XZ plane around (0, 0, 2) mm, spun around Z.
+priv fn emit_spun_circle(mut b: XtBuilder, curve_sense: u8, pref_x: f64, center_x_m: f64) {
+    // Circle of radius 10 mm in the XZ plane, centered 2 mm up, spun around Z.
     xt_begin_node(mut b, NT_SPUN_SURF, .None, 50u32)
     xt_common_geom(mut b, 50i32, '+')
     xt_ptr(mut b, 51u32)
@@ -2011,7 +2011,7 @@ priv fn emit_spun_circle(mut b: XtBuilder, curve_sense: u8, pref_x: f64) {
     xt_f64(mut b, 1.0f64)
     xt_vec3(mut b, pref_x, 0.0f64, 0.0f64)
     xt_f64(mut b, 1.0f64)
-    emit_circle(mut b, 51u32, curve_sense, 0.0f64, 0.0f64, 0.002f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.01f64)
+    emit_circle(mut b, 51u32, curve_sense, center_x_m, 0.0f64, 0.002f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.01f64)
 }
 
 test "SPUN_SURF over a circle centered on the axis becomes a SPHERE that keeps Parasolid's face sense" {
@@ -2019,7 +2019,7 @@ test "SPUN_SURF over a circle centered on the axis becomes a SPHERE that keeps P
     for curve_sense in senses {
         for pref_x in [1.0f64, -1.0f64] {
             let b = begin_sheet_face()
-            emit_spun_circle(mut b, curve_sense, pref_x)
+            emit_spun_circle(mut b, curve_sense, pref_x, 0.0f64)
             let bytes = xt_finish(move b)
             let doc = parse_xt(bytes.view_of())?
             let model = decode_xt_to_brep(bytes.view_of())?
@@ -2044,13 +2044,20 @@ test "SPUN_SURF over a circle centered on the axis becomes a SPHERE that keeps P
     }
 }
 
+test "SPUN_SURF over a circle slightly off the axis stays a revolution" {
+    let b = begin_sheet_face()
+    emit_spun_circle(mut b, '+', 1.0f64, 9.0e-7f64)
+    let model = finish_sheet_face(move b)?
+    assert model.surfaces[0] is .Revolution { .. }
+}
+
 test "OFFSET_SURF over a turned-over sphere offsets toward Parasolid's normal" {
     let b = xt_builder_new()
     emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
     emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
     emit_face(mut b, 10u32, 0u32, 0u32, 0u32, 2u32, 60u32, '+')
     emit_offset_surf(mut b, 60u32, '+', 50u32, 0.001f64)
-    emit_spun_circle(mut b, '-', 1.0f64)
+    emit_spun_circle(mut b, '-', 1.0f64, 0.0f64)
     let model = finish_sheet_face(move b)?
     // The reversed circle points the Parasolid normal inward, so +1 mm shrinks the 10 mm sphere.
     assert !model.faces[0].same_sense
