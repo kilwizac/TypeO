@@ -133,3 +133,54 @@ test "adversarial truncated stream, duplicate node index, and node limit are rej
     }
     assert cap_err
 }
+
+test "XtDocument resolves direct-slot and overflow node indices and decodes inline scalar XtValues" {
+    let w = std.bytes.Writer.new()
+    push_xt_binary_header(mut w, "Parasolid (part) version 36.0", "SCH_3600000_36000_13006", .Some(250u16), 0i32)
+
+    // Node 1 (direct-slot path): NT_POINT with fixed scalar fields (IntD, PtrP, VecV)
+    w.push_u16_be(NT_POINT)
+    w.push_u8(0xFFu8)
+    push_xt_index_be(mut w, 1u32)
+    w.push_u32_be(42u32)           // node_id
+    push_xt_index_be(mut w, 0u32)  // attributes_features
+    push_xt_index_be(mut w, 1_100_000u32) // owner -> points to overflow node!
+    push_xt_index_be(mut w, 0u32)  // next
+    push_xt_index_be(mut w, 0u32)  // previous
+    w.push_u64_be(1.25f64.to_bits())
+    w.push_u64_be(-2.5f64.to_bits())
+    w.push_u64_be(3.75f64.to_bits())
+
+    // Node 1_100_000 (overflow SecureMap path >= DIRECT_SLOT_CAP): NT_KEY with variable bytes
+    w.push_u16_be(NT_KEY)
+    w.push_u8(0xFFu8)
+    w.push_u32_be(3u32)
+    push_xt_index_be(mut w, 1_100_000u32)
+    w.push_u8('O')
+    w.push_u8('K')
+    w.push_u8('!')
+
+    w.push_u16_be(NT_TERMINATOR)
+    w.push_u16_be(1u16)
+    let raw = w.into_vec()
+
+    let doc = parse_xt(raw.view_of())?
+    assert doc.node_count() == 2u64
+    assert doc.contains_node(1u32)
+    assert doc.contains_node(1_100_000u32)
+    assert !doc.contains_node(2u32)
+    assert !doc.contains_node(1_100_001u32)
+
+    let .Some(pt) = doc.node_view(1u32) else { assert false; return }
+    assert pt.int("node_id") == .Some(42i32)
+    assert pt.ptr("owner") == 1_100_000u32
+    let .Some(v) = pt.vec3("pvec") else { assert false; return }
+    assert (v.x - 1.25f64).abs() < 1.0e-12f64
+    assert (v.y + 2.5f64).abs() < 1.0e-12f64
+    assert (v.z - 3.75f64).abs() < 1.0e-12f64
+
+    let .Some(kn) = doc.node_view(1_100_000u32) else { assert false; return }
+    assert kn.string_val("string") == "OK!"
+    doc.validate_pointers()?
+}
+

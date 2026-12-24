@@ -406,3 +406,18 @@ test "Hybrid OLE2 container wrapping an inner Modern SW chunk stream promotes to
     let .Some(inner) = archive.get_bytes("Contents/Config-0-Partition") else { assert false; return }
     assert inner.eq(inner_payload)
 }
+
+test "MS-CFB enforces cumulative archive byte cap across streams" {
+    let raw = build_synthetic_cfb_v3()
+    // Synthetic CFB v3 has Header2 (100B) + BigStream (5000B) = 5100B.
+    // Per-stream cap 5050 passes individually, cumulative cap 5050 must fail LimitExceeded.
+    let err_opt: Option<typeo_core.ContainerError> = try {
+        let _ = open_container_with_limits(raw.view_of(), 5050u64, 5050u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert err_opt is .Some(typeo_core.ContainerError.LimitExceeded { .. })
+    let ok_arch = open_container_with_limits(raw.view_of(), 5050u64, 6000u64)?
+    assert ok_arch.stream_count() == 3u64
+}

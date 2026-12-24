@@ -72,9 +72,11 @@ priv fn push_json_f32(mut out: std.bytes.Bytes, x: f32) fails { typeo_core.Expor
     if !x.is_finite() {
         fail typeo_core.ExportError.EncodeFailed { detail: "non-finite f32 value in GLB JSON" }
     }
-    let clean = if x == 0.0f32 { 0.0f32 } else { x }
+    if x == 0.0f32 { out.push_byte('0'); return }
+    if x == 1.0f32 { out.push_byte('1'); return }
+    if x == -1.0f32 { out.push_str("-1"); return }
     let s: str = ""
-    std.text.push_f32_shortest(mut s, clean)
+    std.text.push_f32_shortest(mut s, x)
     out.push_str(s)
 }
 
@@ -82,9 +84,11 @@ priv fn push_json_f64(mut out: std.bytes.Bytes, x: f64) fails { typeo_core.Expor
     if !x.is_finite() {
         fail typeo_core.ExportError.EncodeFailed { detail: "non-finite f64 value in GLB JSON" }
     }
-    let clean = if x == 0.0f64 { 0.0f64 } else { x }
+    if x == 0.0f64 { out.push_byte('0'); return }
+    if x == 1.0f64 { out.push_byte('1'); return }
+    if x == -1.0f64 { out.push_str("-1"); return }
     let s: str = ""
-    std.text.push_f64_shortest(mut s, clean)
+    std.text.push_f64_shortest(mut s, x)
     out.push_str(s)
 }
 
@@ -143,14 +147,393 @@ priv fn scale_mat4_translation(mat: typeo_core.Mat4, unit_scale: f64) -> typeo_c
     typeo_core.Mat4.from_array(m)
 }
 
-/// Recursively emits active (non-suppressed) scene nodes with cycle protection and instancing.
+/// Counts active (non-suppressed) node references to each mesh across the scene graph with cycle checking.
+priv fn count_active_mesh_uses(
+    scene: typeo_core.SceneIR,
+    node_idx: u64,
+    depth: u64,
+    mut visited: Vec<bool>,
+    mut uses: Vec<u32>,
+) fails { typeo_core.ExportError } {
+    if node_idx >= scene.nodes.len() || depth > 256u64 { return }
+    if visited[node_idx] {
+        fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
+    }
+    if scene.nodes[node_idx].suppressed { return }
+    visited[node_idx] = true
+    for mi in scene.nodes[node_idx].mesh_indices {
+        let idx = mi.to_u64()
+        if idx < uses.len() {
+            uses[idx] = uses[idx] + 1u32
+        }
+    }
+    for cid in scene.nodes[node_idx].children {
+        count_active_mesh_uses(scene, cid.to_u64(), depth + 1u64, mut visited, mut uses)?
+    }
+    visited[node_idx] = false
+}
+
+/// Resolves a validated material index against `num_materials`.
+priv fn resolve_glb_mat(mat: Option<u32>, fallback: Option<u32>, num_materials: u64) -> Option<u32> {
+    match mat {
+        .Some(m) => if m.to_u64() < num_materials { .Some(m) } else { .None },
+        .None => match fallback {
+            .Some(m) => if m.to_u64() < num_materials { .Some(m) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+/// Emits one or more batched `GlbMesh`es (splitting only on 32-bit vertex index overflow) from
+/// `mesh_ids`, coalescing all `FaceSpan`s that share the same effective material into one primitive.
+priv fn emit_glb_mesh_batch(
+    scene: typeo_core.SceneIR,
+    mesh_ids: [u64],
+    batch_name: str,
+    options: GlbOptions,
+    mut bin: std.bytes.Writer,
+    mut buffer_views: Vec<GlbBufferView>,
+    mut accessors: Vec<GlbAccessor>,
+    mut glb_meshes: Vec<GlbMesh>,
+) -> Vec<u64> fails { typeo_core.ExportError } {
+    let emitted: Vec<u64> = []
+    let num_mats = scene.materials.len()
+    let max_u32_verts: u64 = 0xFFFF_FFFEu64
+    let cursor: u64 = 0u64
+
+    while cursor < mesh_ids.len() {
+        let chunk_start = cursor
+        let chunk_verts: u64 = 0u64
+        let chunk_indices: u64 = 0u64
+        while cursor < mesh_ids.len() {
+            let mi = mesh_ids[cursor]
+            let vc = scene.meshes[mi].vertex_count()
+            let ic = scene.meshes[mi].indices.len()
+            if vc == 0u64 || ic == 0u64 {
+                cursor += 1u64
+                continue
+            }
+            if chunk_verts > 0u64 && chunk_verts + vc > max_u32_verts {
+                break
+            }
+            chunk_verts += vc
+            chunk_indices += ic
+            cursor += 1u64
+        }
+        if chunk_verts == 0u64 || chunk_indices == 0u64 {
+            continue
+        }
+
+        // 1. POSITION bufferView & accessor (VEC3 f32 LE, exact f32 min/max).
+        align4_zero(mut bin)
+        let pos_off = bin.len()
+        let min_x: f32 = std.f32.from_bits(0x7F80_0000u32)
+        let min_y: f32 = min_x
+        let min_z: f32 = min_x
+        let max_x: f32 = std.f32.from_bits(0xFF80_0000u32)
+        let max_y: f32 = max_x
+        let max_z: f32 = max_x
+        let scale_one = options.unit_scale == 1.0f64
+
+        for ci in chunk_start..cursor {
+            let mi = mesh_ids[ci]
+            let vc = scene.meshes[mi].vertex_count()
+            let ic = scene.meshes[mi].indices.len()
+            if vc == 0u64 || ic == 0u64 { continue }
+            for v in 0..vc {
+                let b = v * 3u64
+                let px = if scale_one {
+                    scene.meshes[mi].positions[b].to_f32()
+                } else {
+                    (scene.meshes[mi].positions[b] * options.unit_scale).to_f32()
+                }
+                let py = if scale_one {
+                    scene.meshes[mi].positions[b + 1u64].to_f32()
+                } else {
+                    (scene.meshes[mi].positions[b + 1u64] * options.unit_scale).to_f32()
+                }
+                let pz = if scale_one {
+                    scene.meshes[mi].positions[b + 2u64].to_f32()
+                } else {
+                    (scene.meshes[mi].positions[b + 2u64] * options.unit_scale).to_f32()
+                }
+                if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "non-finite vertex position in mesh $mi" }
+                }
+                if px < min_x { min_x = px }
+                if py < min_y { min_y = py }
+                if pz < min_z { min_z = pz }
+                if px > max_x { max_x = px }
+                if py > max_y { max_y = py }
+                if pz > max_z { max_z = pz }
+                bin.push_u32_le(px.to_bits())
+                bin.push_u32_le(py.to_bits())
+                bin.push_u32_le(pz.to_bits())
+            }
+        }
+        let pos_len = bin.len() - pos_off
+        let pos_bv = buffer_views.len()
+        buffer_views.push(GlbBufferView { byte_offset: pos_off, byte_length: pos_len, target: TARGET_ARRAY_BUFFER })
+        let pos_acc = accessors.len()
+        accessors.push(GlbAccessor {
+            buffer_view: pos_bv,
+            component_type: COMP_FLOAT,
+            count: chunk_verts,
+            accessor_type: "VEC3",
+            has_bounds: true,
+            min_xyz: [min_x, min_y, min_z],
+            max_xyz: [max_x, max_y, max_z],
+        })
+
+        // 2. NORMAL bufferView & accessor (VEC3 f32 LE, unit vectors).
+        align4_zero(mut bin)
+        let norm_off = bin.len()
+        for ci in chunk_start..cursor {
+            let mi = mesh_ids[ci]
+            let vc = scene.meshes[mi].vertex_count()
+            let ic = scene.meshes[mi].indices.len()
+            if vc == 0u64 || ic == 0u64 { continue }
+            if !scene.meshes[mi].normals.is_empty() {
+                for v in 0..vc {
+                    let b = v * 3u64
+                    let raw = typeo_core.Vec3.new(
+                        scene.meshes[mi].normals[b],
+                        scene.meshes[mi].normals[b + 1u64],
+                        scene.meshes[mi].normals[b + 2u64],
+                    )
+                    let unit = raw.normalize() ?? typeo_core.VEC3_Z
+                    bin.push_u32_le(unit.x.to_f32().to_bits())
+                    bin.push_u32_le(unit.y.to_f32().to_bits())
+                    bin.push_u32_le(unit.z.to_f32().to_bits())
+                }
+            } else {
+                let fallback_norms = compute_fallback_normals(scene.meshes[mi])
+                for v in 0..vc {
+                    let b = v * 3u64
+                    bin.push_u32_le(fallback_norms[b].to_f32().to_bits())
+                    bin.push_u32_le(fallback_norms[b + 1u64].to_f32().to_bits())
+                    bin.push_u32_le(fallback_norms[b + 2u64].to_f32().to_bits())
+                }
+            }
+        }
+        let norm_len = bin.len() - norm_off
+        let norm_bv = buffer_views.len()
+        buffer_views.push(GlbBufferView { byte_offset: norm_off, byte_length: norm_len, target: TARGET_ARRAY_BUFFER })
+        let norm_acc = accessors.len()
+        accessors.push(GlbAccessor {
+            buffer_view: norm_bv,
+            component_type: COMP_FLOAT,
+            count: chunk_verts,
+            accessor_type: "VEC3",
+            has_bounds: false,
+            min_xyz: [0.0f32, 0.0f32, 0.0f32],
+            max_xyz: [0.0f32, 0.0f32, 0.0f32],
+        })
+
+        // 3. INDICES coalesced by effective material (1 primitive per distinct material).
+        // Fast check: if every valid span across the chunk uses the exact same effective material,
+        // stream directly into `bin` with zero intermediate index buffers.
+        let single_mat_set: bool = false
+        let single_mat_val: Option<u32> = .None
+        let all_same_mat: bool = true
+        for ci in chunk_start..cursor {
+            let mi = mesh_ids[ci]
+            let vc = scene.meshes[mi].vertex_count()
+            let ic = scene.meshes[mi].indices.len()
+            if vc == 0u64 || ic == 0u64 { continue }
+            let mesh_mat = resolve_glb_mat(scene.meshes[mi].material_index, .None, num_mats)
+            let any_valid_span: bool = false
+            for sp in scene.meshes[mi].face_spans {
+                let start = sp.start_index.to_u64()
+                let cnt = sp.index_count.to_u64()
+                if cnt == 0u64 || start > ic || cnt > ic - start || (cnt % 3u64) != 0u64 {
+                    continue
+                }
+                any_valid_span = true
+                let eff = resolve_glb_mat(sp.material_index, mesh_mat, num_mats)
+                if !single_mat_set {
+                    single_mat_set = true
+                    single_mat_val = eff
+                } else if eff != single_mat_val {
+                    all_same_mat = false
+                    break
+                }
+            }
+            if !all_same_mat { break }
+            if !any_valid_span {
+                if !single_mat_set {
+                    single_mat_set = true
+                    single_mat_val = mesh_mat
+                } else if mesh_mat != single_mat_val {
+                    all_same_mat = false
+                    break
+                }
+            }
+        }
+
+        let primitives: Vec<GlbPrimitive> = []
+        if all_same_mat {
+            align4_zero(mut bin)
+            let idx_off = bin.len()
+            let idx_count: u64 = 0u64
+            let vtx_base: u32 = 0u32
+            for ci in chunk_start..cursor {
+                let mi = mesh_ids[ci]
+                let vc = scene.meshes[mi].vertex_count()
+                let ic = scene.meshes[mi].indices.len()
+                if vc == 0u64 || ic == 0u64 { continue }
+                let wrote_span: bool = false
+                for sp in scene.meshes[mi].face_spans {
+                    let start = sp.start_index.to_u64()
+                    let cnt = sp.index_count.to_u64()
+                    if cnt == 0u64 || start > ic || cnt > ic - start || (cnt % 3u64) != 0u64 {
+                        continue
+                    }
+                    wrote_span = true
+                    for k in 0..cnt {
+                        bin.push_u32_le(scene.meshes[mi].indices[start + k] + vtx_base)
+                    }
+                    idx_count += cnt
+                }
+                if !wrote_span {
+                    for k in 0..ic {
+                        bin.push_u32_le(scene.meshes[mi].indices[k] + vtx_base)
+                    }
+                    idx_count += ic
+                }
+                vtx_base += vc.to_u32()
+            }
+            if idx_count > 0u64 {
+                let idx_len = bin.len() - idx_off
+                let idx_bv = buffer_views.len()
+                buffer_views.push(GlbBufferView { byte_offset: idx_off, byte_length: idx_len, target: TARGET_ELEMENT_ARRAY_BUFFER })
+                let idx_acc = accessors.len()
+                accessors.push(GlbAccessor {
+                    buffer_view: idx_bv,
+                    component_type: COMP_UNSIGNED_INT,
+                    count: idx_count,
+                    accessor_type: "SCALAR",
+                    has_bounds: false,
+                    min_xyz: [0.0f32, 0.0f32, 0.0f32],
+                    max_xyz: [0.0f32, 0.0f32, 0.0f32],
+                })
+                primitives.push(GlbPrimitive {
+                    pos_accessor: pos_acc,
+                    norm_accessor: norm_acc,
+                    idx_accessor: idx_acc,
+                    material: single_mat_val,
+                })
+            }
+        } else {
+            // Multi-material batch: bucket indices by effective material in O(1) per span.
+            let mat_slot_to_bucket: Vec<u64> = Vec.filled(num_mats + 1u64, 0u64)
+            let bucket_mats: Vec<Option<u32>> = []
+            let bucket_indices: Vec<Vec<u32>> = []
+            let vtx_base: u32 = 0u32
+            for ci in chunk_start..cursor {
+                let mi = mesh_ids[ci]
+                let vc = scene.meshes[mi].vertex_count()
+                let ic = scene.meshes[mi].indices.len()
+                if vc == 0u64 || ic == 0u64 { continue }
+                let mesh_mat = resolve_glb_mat(scene.meshes[mi].material_index, .None, num_mats)
+                let wrote_span: bool = false
+                for sp in scene.meshes[mi].face_spans {
+                    let start = sp.start_index.to_u64()
+                    let cnt = sp.index_count.to_u64()
+                    if cnt == 0u64 || start > ic || cnt > ic - start || (cnt % 3u64) != 0u64 {
+                        continue
+                    }
+                    wrote_span = true
+                    let eff = resolve_glb_mat(sp.material_index, mesh_mat, num_mats)
+                    let slot: u64 = match eff { .Some(m) => m.to_u64() + 1u64, .None => 0u64 }
+                    let bi: u64 = if mat_slot_to_bucket[slot] == 0u64 {
+                        let nb = bucket_mats.len()
+                        bucket_mats.push(eff)
+                        bucket_indices.push([])
+                        mat_slot_to_bucket[slot] = nb + 1u64
+                        nb
+                    } else {
+                        mat_slot_to_bucket[slot] - 1u64
+                    }
+                    for k in 0..cnt {
+                        bucket_indices[bi].push(scene.meshes[mi].indices[start + k] + vtx_base)
+                    }
+                }
+                if !wrote_span {
+                    let slot: u64 = match mesh_mat { .Some(m) => m.to_u64() + 1u64, .None => 0u64 }
+                    let bi: u64 = if mat_slot_to_bucket[slot] == 0u64 {
+                        let nb = bucket_mats.len()
+                        bucket_mats.push(mesh_mat)
+                        bucket_indices.push([])
+                        mat_slot_to_bucket[slot] = nb + 1u64
+                        nb
+                    } else {
+                        mat_slot_to_bucket[slot] - 1u64
+                    }
+                    for k in 0..ic {
+                        bucket_indices[bi].push(scene.meshes[mi].indices[k] + vtx_base)
+                    }
+                }
+                vtx_base += vc.to_u32()
+            }
+            for bi in 0..bucket_mats.len() {
+                let cnt = bucket_indices[bi].len()
+                if cnt == 0u64 { continue }
+                align4_zero(mut bin)
+                let idx_off = bin.len()
+                for k in 0..cnt {
+                    bin.push_u32_le(bucket_indices[bi][k])
+                }
+                let idx_len = bin.len() - idx_off
+                let idx_bv = buffer_views.len()
+                buffer_views.push(GlbBufferView { byte_offset: idx_off, byte_length: idx_len, target: TARGET_ELEMENT_ARRAY_BUFFER })
+                let idx_acc = accessors.len()
+                accessors.push(GlbAccessor {
+                    buffer_view: idx_bv,
+                    component_type: COMP_UNSIGNED_INT,
+                    count: cnt,
+                    accessor_type: "SCALAR",
+                    has_bounds: false,
+                    min_xyz: [0.0f32, 0.0f32, 0.0f32],
+                    max_xyz: [0.0f32, 0.0f32, 0.0f32],
+                })
+                primitives.push(GlbPrimitive {
+                    pos_accessor: pos_acc,
+                    norm_accessor: norm_acc,
+                    idx_accessor: idx_acc,
+                    material: bucket_mats[bi],
+                })
+            }
+        }
+
+        if !primitives.is_empty() {
+            let gm_idx = glb_meshes.len()
+            let mname = if emitted.is_empty() {
+                batch_name.clone()
+            } else {
+                "${batch_name}_${emitted.len()}"
+            }
+            glb_meshes.push(GlbMesh { name: mname, primitives: move primitives })
+            emitted.push(gm_idx)
+        }
+    }
+    emitted
+}
+
+/// Recursively emits active (non-suppressed) scene nodes with cycle protection, instancing for
+/// shared meshes, and single-mesh batching for node-exclusive multi-mesh face collections.
 priv fn emit_glb_node_tree(
     scene: typeo_core.SceneIR,
     node_idx: u64,
-    unit_scale: f64,
-    mesh_map: [Option<u64>],
+    options: GlbOptions,
+    mesh_uses: [u32],
+    mut shared_mesh_map: Vec<Option<u64>>,
     depth: u64,
     mut visited: Vec<bool>,
+    mut bin: std.bytes.Writer,
+    mut buffer_views: Vec<GlbBufferView>,
+    mut accessors: Vec<GlbAccessor>,
+    mut glb_meshes: Vec<GlbMesh>,
     mut out_nodes: Vec<GlbNode>,
 ) -> Option<u64> fails { typeo_core.ExportError } {
     if node_idx >= scene.nodes.len() || depth > 256u64 {
@@ -166,12 +549,49 @@ priv fn emit_glb_node_tree(
 
     let child_glb_ids: Vec<u64> = []
     let valid_meshes: Vec<u64> = []
+    let exclusive_ids: Vec<u64> = []
     for mi in scene.nodes[node_idx].mesh_indices {
         let m_idx = mi.to_u64()
-        if m_idx < mesh_map.len() {
-            if mesh_map[m_idx] is .Some(gm) {
+        if m_idx >= scene.meshes.len() { continue }
+        if scene.meshes[m_idx].vertex_count() == 0u64 || scene.meshes[m_idx].indices.len() == 0u64 {
+            continue
+        }
+        if mesh_uses[m_idx] > 1u32 {
+            if shared_mesh_map[m_idx] is .Some(gm) {
                 valid_meshes.push(gm)
+            } else {
+                let mname = if !scene.meshes[m_idx].name.is_empty() {
+                    scene.meshes[m_idx].name.clone()
+                } else {
+                    "mesh_$m_idx"
+                }
+                let one: [u64; 1] = [m_idx]
+                let emitted = emit_glb_mesh_batch(
+                    scene, one, mname, options, mut bin, mut buffer_views, mut accessors, mut glb_meshes,
+                )?
+                if !emitted.is_empty() {
+                    shared_mesh_map[m_idx] = .Some(emitted[0])
+                    valid_meshes.push(emitted[0])
+                }
             }
+        } else {
+            exclusive_ids.push(m_idx)
+        }
+    }
+
+    if !exclusive_ids.is_empty() {
+        let batch_name = if exclusive_ids.len() == 1u64 && !scene.meshes[exclusive_ids[0]].name.is_empty() {
+            scene.meshes[exclusive_ids[0]].name.clone()
+        } else if !scene.nodes[node_idx].name.is_empty() {
+            scene.nodes[node_idx].name.clone()
+        } else {
+            "node_${node_idx}"
+        }
+        let emitted = emit_glb_mesh_batch(
+            scene, exclusive_ids.view_of(), batch_name, options, mut bin, mut buffer_views, mut accessors, mut glb_meshes,
+        )?
+        for gm in emitted {
+            valid_meshes.push(gm)
         }
     }
 
@@ -195,13 +615,16 @@ priv fn emit_glb_node_tree(
     }
 
     for cid in scene.nodes[node_idx].children {
-        if emit_glb_node_tree(scene, cid.to_u64(), unit_scale, mesh_map, depth + 1u64, mut visited, mut out_nodes)? is .Some(gid) {
+        if emit_glb_node_tree(
+            scene, cid.to_u64(), options, mesh_uses, mut shared_mesh_map, depth + 1u64,
+            mut visited, mut bin, mut buffer_views, mut accessors, mut glb_meshes, mut out_nodes,
+        )? is .Some(gid) {
             child_glb_ids.push(gid)
         }
     }
     visited[node_idx] = false
 
-    let scaled = scale_mat4_translation(scene.nodes[node_idx].transform, unit_scale)
+    let scaled = scale_mat4_translation(scene.nodes[node_idx].transform, options.unit_scale)
     let is_id = scaled == typeo_core.Mat4.identity()
     let id = out_nodes.len()
     out_nodes.push(GlbNode {
@@ -222,170 +645,57 @@ pub fn export_glb(scene: typeo_core.SceneIR, options: GlbOptions) -> Vec<u8> fai
     if !options.unit_scale.is_finite() || options.unit_scale <= 0.0f64 {
         fail typeo_core.ExportError.EncodeFailed { detail: "GlbOptions.unit_scale must be positive finite" }
     }
+    for mi in 0..scene.meshes.len() {
+        if !scene.meshes[mi].validate() {
+            fail typeo_core.ExportError.InvalidMesh { detail: "mesh $mi failed validation" }
+        }
+    }
 
     let bin = std.bytes.Writer.with_capacity(scene.total_vertices() * 24u64 + scene.total_triangles() * 12u64 + 64u64)
     let buffer_views: Vec<GlbBufferView> = []
     let accessors: Vec<GlbAccessor> = []
     let glb_meshes: Vec<GlbMesh> = []
-    let mesh_map: Vec<Option<u64>> = Vec.filled(scene.meshes.len(), .None)
+    let glb_nodes: Vec<GlbNode> = []
+    let scene_roots: Vec<u64> = []
 
-    for mi in 0..scene.meshes.len() {
-        if !scene.meshes[mi].validate() {
-            fail typeo_core.ExportError.InvalidMesh { detail: "mesh $mi failed validation" }
+    if !scene.root_nodes.is_empty() {
+        let mesh_uses: Vec<u32> = Vec.filled(scene.meshes.len(), 0u32)
+        let visited_cnt: Vec<bool> = Vec.filled(scene.nodes.len(), false)
+        for rid in scene.root_nodes {
+            count_active_mesh_uses(scene, rid.to_u64(), 0u64, mut visited_cnt, mut mesh_uses)?
         }
-        let vcount = scene.meshes[mi].vertex_count()
-        let icount = scene.meshes[mi].indices.len()
-        if vcount == 0u64 || icount == 0u64 {
-            continue
-        }
-
-        // 1. POSITION bufferView & accessor (VEC3 f32 LE, exact f32 min/max).
-        align4_zero(mut bin)
-        let pos_off = bin.len()
-        let min_x: f32 = std.f32.from_bits(0x7F80_0000u32)
-        let min_y: f32 = min_x
-        let min_z: f32 = min_x
-        let max_x: f32 = std.f32.from_bits(0xFF80_0000u32)
-        let max_y: f32 = max_x
-        let max_z: f32 = max_x
-
-        for v in 0..vcount {
-            let b = v * 3u64
-            let px = (scene.meshes[mi].positions[b] * options.unit_scale).to_f32()
-            let py = (scene.meshes[mi].positions[b + 1u64] * options.unit_scale).to_f32()
-            let pz = (scene.meshes[mi].positions[b + 2u64] * options.unit_scale).to_f32()
-            if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
-                fail typeo_core.ExportError.InvalidMesh { detail: "non-finite vertex position in mesh $mi" }
+        let shared_mesh_map: Vec<Option<u64>> = Vec.filled(scene.meshes.len(), .None)
+        let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
+        for rid in scene.root_nodes {
+            if emit_glb_node_tree(
+                scene, rid.to_u64(), options, mesh_uses.view_of(), mut shared_mesh_map, 0u64,
+                mut visited, mut bin, mut buffer_views, mut accessors, mut glb_meshes, mut glb_nodes,
+            )? is .Some(gid) {
+                scene_roots.push(gid)
             }
-            if px < min_x { min_x = px }
-            if py < min_y { min_y = py }
-            if pz < min_z { min_z = pz }
-            if px > max_x { max_x = px }
-            if py > max_y { max_y = py }
-            if pz > max_z { max_z = pz }
-            bin.push_u32_le(px.to_bits())
-            bin.push_u32_le(py.to_bits())
-            bin.push_u32_le(pz.to_bits())
         }
-        let pos_len = bin.len() - pos_off
-        let pos_bv = buffer_views.len()
-        buffer_views.push(GlbBufferView { byte_offset: pos_off, byte_length: pos_len, target: TARGET_ARRAY_BUFFER })
-        let pos_acc = accessors.len()
-        accessors.push(GlbAccessor {
-            buffer_view: pos_bv,
-            component_type: COMP_FLOAT,
-            count: vcount,
-            accessor_type: "VEC3",
-            has_bounds: true,
-            min_xyz: [min_x, min_y, min_z],
-            max_xyz: [max_x, max_y, max_z],
-        })
-
-        // 2. NORMAL bufferView & accessor (VEC3 f32 LE, unit vectors).
-        align4_zero(mut bin)
-        let norm_off = bin.len()
-        let fallback_norms: Vec<f64> = if scene.meshes[mi].normals.is_empty() {
-            compute_fallback_normals(scene.meshes[mi])
-        } else {
-            []
-        }
-        for v in 0..vcount {
-            let b = v * 3u64
-            let raw = if !scene.meshes[mi].normals.is_empty() {
-                typeo_core.Vec3.new(
-                    scene.meshes[mi].normals[b],
-                    scene.meshes[mi].normals[b + 1u64],
-                    scene.meshes[mi].normals[b + 2u64],
-                )
-            } else {
-                typeo_core.Vec3.new(fallback_norms[b], fallback_norms[b + 1u64], fallback_norms[b + 2u64])
+    } else {
+        for mi in 0..scene.meshes.len() {
+            if scene.meshes[mi].vertex_count() == 0u64 || scene.meshes[mi].indices.len() == 0u64 {
+                continue
             }
-            let unit = raw.normalize() ?? typeo_core.VEC3_Z
-            bin.push_u32_le(unit.x.to_f32().to_bits())
-            bin.push_u32_le(unit.y.to_f32().to_bits())
-            bin.push_u32_le(unit.z.to_f32().to_bits())
-        }
-        let norm_len = bin.len() - norm_off
-        let norm_bv = buffer_views.len()
-        buffer_views.push(GlbBufferView { byte_offset: norm_off, byte_length: norm_len, target: TARGET_ARRAY_BUFFER })
-        let norm_acc = accessors.len()
-        accessors.push(GlbAccessor {
-            buffer_view: norm_bv,
-            component_type: COMP_FLOAT,
-            count: vcount,
-            accessor_type: "VEC3",
-            has_bounds: false,
-            min_xyz: [0.0f32, 0.0f32, 0.0f32],
-            max_xyz: [0.0f32, 0.0f32, 0.0f32],
-        })
-
-        // 3. INDICES bufferView(s) & primitives (per FaceSpan when present, else whole mesh).
-        let primitives: Vec<GlbPrimitive> = []
-        if !scene.meshes[mi].face_spans.is_empty() {
-            for sp in scene.meshes[mi].face_spans {
-                let start = sp.start_index.to_u64()
-                let cnt = sp.index_count.to_u64()
-                if cnt == 0u64 || start > icount || cnt > icount - start || (cnt % 3u64) != 0u64 {
-                    continue
-                }
-                align4_zero(mut bin)
-                let idx_off = bin.len()
-                for k in 0..cnt {
-                    bin.push_u32_le(scene.meshes[mi].indices[start + k])
-                }
-                let idx_len = bin.len() - idx_off
-                let idx_bv = buffer_views.len()
-                buffer_views.push(GlbBufferView { byte_offset: idx_off, byte_length: idx_len, target: TARGET_ELEMENT_ARRAY_BUFFER })
-                let idx_acc = accessors.len()
-                accessors.push(GlbAccessor {
-                    buffer_view: idx_bv,
-                    component_type: COMP_UNSIGNED_INT,
-                    count: cnt,
-                    accessor_type: "SCALAR",
-                    has_bounds: false,
-                    min_xyz: [0.0f32, 0.0f32, 0.0f32],
-                    max_xyz: [0.0f32, 0.0f32, 0.0f32],
+            let mname = if !scene.meshes[mi].name.is_empty() { scene.meshes[mi].name.clone() } else { "mesh_$mi" }
+            let one: [u64; 1] = [mi]
+            let emitted = emit_glb_mesh_batch(
+                scene, one, mname, options, mut bin, mut buffer_views, mut accessors, mut glb_meshes,
+            )?
+            for gm in emitted {
+                let nid = glb_nodes.len()
+                glb_nodes.push(GlbNode {
+                    name: glb_meshes[gm].name.clone(),
+                    mesh: .Some(gm),
+                    children: [],
+                    has_matrix: false,
+                    matrix_cm: typeo_core.Mat4.identity().m,
                 })
-                let mat_opt: Option<u32> = match sp.material_index {
-                    .Some(m) => if m.to_u64() < scene.materials.len() { .Some(m) } else { .None },
-                    .None => match scene.meshes[mi].material_index {
-                        .Some(m) => if m.to_u64() < scene.materials.len() { .Some(m) } else { .None },
-                        .None => .None,
-                    },
-                }
-                primitives.push(GlbPrimitive { pos_accessor: pos_acc, norm_accessor: norm_acc, idx_accessor: idx_acc, material: mat_opt })
+                scene_roots.push(nid)
             }
         }
-        if primitives.is_empty() {
-            align4_zero(mut bin)
-            let idx_off = bin.len()
-            for k in 0..icount {
-                bin.push_u32_le(scene.meshes[mi].indices[k])
-            }
-            let idx_len = bin.len() - idx_off
-            let idx_bv = buffer_views.len()
-            buffer_views.push(GlbBufferView { byte_offset: idx_off, byte_length: idx_len, target: TARGET_ELEMENT_ARRAY_BUFFER })
-            let idx_acc = accessors.len()
-            accessors.push(GlbAccessor {
-                buffer_view: idx_bv,
-                component_type: COMP_UNSIGNED_INT,
-                count: icount,
-                accessor_type: "SCALAR",
-                has_bounds: false,
-                min_xyz: [0.0f32, 0.0f32, 0.0f32],
-                max_xyz: [0.0f32, 0.0f32, 0.0f32],
-            })
-            let mat_opt: Option<u32> = match scene.meshes[mi].material_index {
-                .Some(m) => if m.to_u64() < scene.materials.len() { .Some(m) } else { .None },
-                .None => .None,
-            }
-            primitives.push(GlbPrimitive { pos_accessor: pos_acc, norm_accessor: norm_acc, idx_accessor: idx_acc, material: mat_opt })
-        }
-
-        let gm_idx = glb_meshes.len()
-        let mname = if scene.meshes[mi].name.len() > 0u64 { scene.meshes[mi].name.clone() } else { "mesh_$mi" }
-        glb_meshes.push(GlbMesh { name: mname, primitives: move primitives })
-        mesh_map[mi] = .Some(gm_idx)
     }
 
     if glb_meshes.is_empty() {
@@ -395,30 +705,6 @@ pub fn export_glb(scene: typeo_core.SceneIR, options: GlbOptions) -> Vec<u8> fai
     align4_zero(mut bin)
     let bin_bytes = bin.into_vec()
     let bin_byte_len = bin_bytes.len()
-
-    // Build glTF node graph.
-    let glb_nodes: Vec<GlbNode> = []
-    let scene_roots: Vec<u64> = []
-    if !scene.root_nodes.is_empty() {
-        let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
-        for rid in scene.root_nodes {
-            if emit_glb_node_tree(scene, rid.to_u64(), options.unit_scale, mesh_map.view_of(), 0u64, mut visited, mut glb_nodes)? is .Some(gid) {
-                scene_roots.push(gid)
-            }
-        }
-    } else {
-        for gm in 0..glb_meshes.len() {
-            let nid = glb_nodes.len()
-            glb_nodes.push(GlbNode {
-                name: glb_meshes[gm].name.clone(),
-                mesh: .Some(gm),
-                children: [],
-                has_matrix: false,
-                matrix_cm: typeo_core.Mat4.identity().m,
-            })
-            scene_roots.push(nid)
-        }
-    }
 
     // Optional Z-up -> glTF Y-up root wrapper node (preserves all instanced child transforms).
     let final_roots: Vec<u64> = if options.convert_sw_zup_to_yup && !scene_roots.is_empty() {
@@ -435,8 +721,14 @@ pub fn export_glb(scene: typeo_core.SceneIR, options: GlbOptions) -> Vec<u8> fai
         scene_roots
     }
 
-    // Serialize glTF 2.0 JSON chunk.
-    let json = std.bytes.Bytes.with_capacity(2048u64)
+    // Serialize glTF 2.0 JSON chunk directly into a pre-sized Bytes buffer.
+    let est_json = 1024u64
+        + glb_nodes.len() * 64u64
+        + glb_meshes.len() * 96u64
+        + accessors.len() * 140u64
+        + buffer_views.len() * 64u64
+        + scene.materials.len() * 160u64
+    let json = std.bytes.Bytes.with_capacity(std.num.min<u64>(est_json, 64u64 * 1024u64 * 1024u64))
     json.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"TypeO Pure-Blood Exporter\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
     for i in 0..final_roots.len() {
         if i > 0u64 { json.push_byte(',') }

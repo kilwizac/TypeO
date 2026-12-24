@@ -135,3 +135,142 @@ test "GLB export rejects empty scenes" {
     }
     assert ok
 }
+
+test "GLB coalesces same-material FaceSpans, batches node-exclusive meshes, and preserves shared instancing" {
+    let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    let m0 = scene.add_material(typeo_core.MaterialInfo {
+        name: "Steel",
+        color_rgba: typeo_core.ColorRgba.new(0.7f32, 0.7f32, 0.75f32, 1.0f32),
+        metallic: 0.9f32,
+        roughness: 0.25f32,
+    })
+    let m1 = scene.add_material(typeo_core.MaterialInfo {
+        name: "Copper",
+        color_rgba: typeo_core.ColorRgba.new(0.85f32, 0.45f32, 0.25f32, 1.0f32),
+        metallic: 0.9f32,
+        roughness: 0.3f32,
+    })
+
+    // Exclusive mesh A: 3 triangles with non-contiguous materials [m0, m1, m0].
+    let ma = typeo_core.TriMesh.new("face_a")
+    let a0 = ma.push_vertex(typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64))
+    let a1 = ma.push_vertex(typeo_core.Vec3.new(1.0f64, 0.0f64, 0.0f64))
+    let a2 = ma.push_vertex(typeo_core.Vec3.new(1.0f64, 1.0f64, 0.0f64))
+    let a3 = ma.push_vertex(typeo_core.Vec3.new(0.0f64, 1.0f64, 0.0f64))
+    let a4 = ma.push_vertex(typeo_core.Vec3.new(0.5f64, 2.0f64, 0.0f64))
+    ma.push_triangle(a0, a1, a2)
+    ma.push_triangle(a0, a2, a3)
+    ma.push_triangle(a3, a2, a4)
+    ma.face_spans.push(typeo_core.FaceSpan { start_index: 0u32, index_count: 3u32, material_index: .Some(m0) })
+    ma.face_spans.push(typeo_core.FaceSpan { start_index: 3u32, index_count: 3u32, material_index: .Some(m1) })
+    ma.face_spans.push(typeo_core.FaceSpan { start_index: 6u32, index_count: 3u32, material_index: .Some(m0) })
+    let ma_id = scene.add_mesh(move ma)
+
+    // Exclusive mesh B: 2 triangles with [m0, m1].
+    let mb = typeo_core.TriMesh.new("face_b")
+    let b0 = mb.push_vertex(typeo_core.Vec3.new(3.0f64, 0.0f64, 0.0f64))
+    let b1 = mb.push_vertex(typeo_core.Vec3.new(4.0f64, 0.0f64, 0.0f64))
+    let b2 = mb.push_vertex(typeo_core.Vec3.new(4.0f64, 1.0f64, 0.0f64))
+    let b3 = mb.push_vertex(typeo_core.Vec3.new(3.0f64, 1.0f64, 0.0f64))
+    mb.push_triangle(b0, b1, b2)
+    mb.push_triangle(b0, b2, b3)
+    mb.face_spans.push(typeo_core.FaceSpan { start_index: 0u32, index_count: 3u32, material_index: .Some(m0) })
+    mb.face_spans.push(typeo_core.FaceSpan { start_index: 3u32, index_count: 3u32, material_index: .Some(m1) })
+    let mb_id = scene.add_mesh(move mb)
+
+    // Shared mesh C: 2 triangles with identical material m0 across 2 FaceSpans -> must coalesce to 1 primitive.
+    let mc = typeo_core.TriMesh.new("shared_bolt")
+    let c0 = mc.push_vertex(typeo_core.Vec3.new(0.0f64, 0.0f64, 1.0f64))
+    let c1 = mc.push_vertex(typeo_core.Vec3.new(1.0f64, 0.0f64, 1.0f64))
+    let c2 = mc.push_vertex(typeo_core.Vec3.new(1.0f64, 1.0f64, 1.0f64))
+    let c3 = mc.push_vertex(typeo_core.Vec3.new(0.0f64, 1.0f64, 1.0f64))
+    mc.push_triangle(c0, c1, c2)
+    mc.push_triangle(c0, c2, c3)
+    mc.face_spans.push(typeo_core.FaceSpan { start_index: 0u32, index_count: 3u32, material_index: .Some(m0) })
+    mc.face_spans.push(typeo_core.FaceSpan { start_index: 3u32, index_count: 3u32, material_index: .Some(m0) })
+    let mc_id = scene.add_mesh(move mc)
+
+    // Node 0 owns both exclusive meshes A and B -> must batch into 1 GlbMesh with 2 primitives.
+    let n_body = typeo_core.SceneNode.new("body_node")
+    n_body.mesh_indices.push(ma_id)
+    n_body.mesh_indices.push(mb_id)
+    let n_body_id = scene.add_node(move n_body)
+
+    // Nodes 1 & 2 share mesh C -> must instance 1 shared GlbMesh with 1 coalesced primitive.
+    let n_inst1 = typeo_core.SceneNode.new("bolt_1")
+    n_inst1.mesh_indices.push(mc_id)
+    let n_inst1_id = scene.add_node(move n_inst1)
+
+    let n_inst2 = typeo_core.SceneNode.new("bolt_2")
+    n_inst2.mesh_indices.push(mc_id)
+    n_inst2.transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(5.0f64, 0.0f64, 0.0f64))
+    let n_inst2_id = scene.add_node(move n_inst2)
+
+    let root = typeo_core.SceneNode.new("asm")
+    root.children.push(n_body_id)
+    root.children.push(n_inst1_id)
+    root.children.push(n_inst2_id)
+    let root_id = scene.add_node(move root)
+    scene.add_root(root_id)
+
+    let glb = export_glb(scene, GlbOptions.default())?
+    let r = std.bytes.Reader.new(glb.view_of())
+    assert r.skip(12u64) is .Some(_)
+    let json_len = (r.u32_le() ?? 0u32).to_u64()
+    assert (r.u32_le() ?? 0u32) == 0x4E4F_534Au32
+    let json_start = r.pos()
+    let json_slice = glb.view_of()[json_start..json_start + json_len]
+    let trim_end = json_len
+    while trim_end > 0u64 && json_slice[trim_end - 1u64] == 0x20u8 {
+        trim_end -= 1u64
+    }
+    let root_c = std.json.Cursor.new(json_slice[0u64..trim_end])
+
+    // Exactly 2 glTF meshes: mesh 0 (batched A+B) and mesh 1 (shared C).
+    let gm0 = root_c.field("meshes")?.index(0u64)?
+    let gm1 = root_c.field("meshes")?.index(1u64)?
+    let no_gm2 = try {
+        let _ = root_c.field("meshes")?.index(2u64)?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert no_gm2
+
+    // Batched mesh 0: 9 vertices (5 + 4), 2 coalesced primitives (m0: 9 indices, m1: 6 indices).
+    let gm0_p0 = gm0.field("primitives")?.index(0u64)?
+    let gm0_p1 = gm0.field("primitives")?.index(1u64)?
+    let no_gm0_p2 = try {
+        let _ = gm0.field("primitives")?.index(2u64)?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert no_gm0_p2
+    let p0_pos = gm0_p0.field("attributes")?.field("POSITION")?.as_u64()?
+    assert root_c.field("accessors")?.index(p0_pos)?.field("count")?.as_u64()? == 9u64
+    assert root_c.field("accessors")?.index(p0_pos)?.field("max")?.index(0u64)?.as_f64()? == 4.0f64
+    let p0_idx = gm0_p0.field("indices")?.as_u64()?
+    let p1_idx = gm0_p1.field("indices")?.as_u64()?
+    assert root_c.field("accessors")?.index(p0_idx)?.field("count")?.as_u64()? == 9u64
+    assert root_c.field("accessors")?.index(p1_idx)?.field("count")?.as_u64()? == 6u64
+
+    // Shared mesh 1: 4 vertices, 1 coalesced primitive (6 indices, material 0).
+    let gm1_p0 = gm1.field("primitives")?.index(0u64)?
+    let no_gm1_p1 = try {
+        let _ = gm1.field("primitives")?.index(1u64)?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert no_gm1_p1
+    let s_idx = gm1_p0.field("indices")?.as_u64()?
+    assert root_c.field("accessors")?.index(s_idx)?.field("count")?.as_u64()? == 6u64
+
+    // Both bolt_1 and bolt_2 reference mesh 1 (preserving instancing).
+    let bolt1_mesh = root_c.field("nodes")?.index(1u64)?.field("mesh")?.as_u64()?
+    let bolt2_mesh = root_c.field("nodes")?.index(2u64)?.field("mesh")?.as_u64()?
+    assert bolt1_mesh == 1u64
+    assert bolt2_mesh == 1u64
+}
+

@@ -18,39 +18,54 @@ priv struct ObjInstance {
     priv world: typeo_core.Mat4
 }
 
-/// Replaces whitespace and control characters with `_` so OBJ/MTL tokens stay single-word.
-priv fn sanitize_obj_token(raw: str, fallback: str) -> str {
-    if raw.len() == 0u64 { return fallback.clone() }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0..raw.len() {
+/// Appends a whitespace/control-sanitized OBJ/MTL token directly into `out`.
+priv fn push_sanitized_obj_token(mut out: str, raw: str, fallback_prefix: str, fallback_idx: u64) {
+    let n = raw.len()
+    if n == 0u64 {
+        std.text.push(mut out, fallback_prefix)
+        std.text.push_u64(mut out, fallback_idx)
+        return
+    }
+    let chunk_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
         let b = raw.byte(i)
         if b <= 32u8 || b == 127u8 {
-            out.push_byte('_')
-        } else {
-            out.push_byte(b)
+            if i > chunk_start {
+                let seg: view str = raw[chunk_start..i]
+                std.text.push(mut out, seg)
+            }
+            std.text.push(mut out, "_")
+            chunk_start = i + 1u64
         }
+        i += 1u64
     }
-    out.to_str() ?? fallback.clone()
+    if chunk_start == 0u64 {
+        std.text.push(mut out, raw)
+    } else if chunk_start < n {
+        let tail: view str = raw[chunk_start..n]
+        std.text.push(mut out, tail)
+    }
 }
 
-priv fn push_obj_f64(mut out: std.bytes.Bytes, x: f64) fails { typeo_core.ExportError } {
+priv fn push_obj_f64(mut out: str, x: f64) fails { typeo_core.ExportError } {
     if !x.is_finite() {
         fail typeo_core.ExportError.EncodeFailed { detail: "non-finite float in OBJ export" }
     }
-    let clean = if x == 0.0f64 { 0.0f64 } else { x }
-    let s: str = ""
-    std.text.push_f64_shortest(mut s, clean)
-    out.push_str(s)
+    if x == 0.0f64 { std.text.push(mut out, "0.0"); return }
+    if x == 1.0f64 { std.text.push(mut out, "1.0"); return }
+    if x == -1.0f64 { std.text.push(mut out, "-1.0"); return }
+    std.text.push_f64_shortest(mut out, x)
 }
 
-priv fn push_obj_f32(mut out: std.bytes.Bytes, x: f32) fails { typeo_core.ExportError } {
+priv fn push_obj_f32(mut out: str, x: f32) fails { typeo_core.ExportError } {
     if !x.is_finite() {
         fail typeo_core.ExportError.EncodeFailed { detail: "non-finite float in MTL export" }
     }
-    let clean = if x == 0.0f32 { 0.0f32 } else { x }
-    let s: str = ""
-    std.text.push_f32_shortest(mut s, clean)
-    out.push_str(s)
+    if x == 0.0f32 { std.text.push(mut out, "0.0"); return }
+    if x == 1.0f32 { std.text.push(mut out, "1.0"); return }
+    if x == -1.0f32 { std.text.push(mut out, "-1.0"); return }
+    std.text.push_f32_shortest(mut out, x)
 }
 
 priv fn collect_obj_instances(
@@ -145,49 +160,56 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
     }
 
     let total_tris: u64 = 0u64
+    let total_verts: u64 = 0u64
     for inst in instances {
         if !scene.meshes[inst.mesh_idx].validate() {
             fail typeo_core.ExportError.InvalidMesh { detail: "mesh ${inst.mesh_idx} failed validation" }
         }
         total_tris += scene.meshes[inst.mesh_idx].triangle_count()
+        total_verts += scene.meshes[inst.mesh_idx].vertex_count()
     }
     if total_tris == 0u64 {
         fail typeo_core.ExportError.EmptyModel
     }
 
-    // Build deterministic unique material names and .mtl library.
+    // Build deterministic unique material names and .mtl library directly into str.
     let mat_names: Vec<str> = Vec.with_capacity(scene.materials.len())
-    let mtl = std.bytes.Bytes.with_capacity(scene.materials.len() * 128u64 + 64u64)
-    mtl.push_str("# TypeO Pure-Blood Wavefront MTL Export\n")
+    let mtl: str = std.text.with_capacity(scene.materials.len() * 128u64 + 64u64)
+    std.text.push(mut mtl, "# TypeO Pure-Blood Wavefront MTL Export\n")
     for i in 0..scene.materials.len() {
-        let base = sanitize_obj_token(scene.materials[i].name, "material_$i")
-        let unique = "${base}_$i"
+        let unique: str = std.text.with_capacity(scene.materials[i].name.len() + 16u64)
+        push_sanitized_obj_token(mut unique, scene.materials[i].name, "material_", i)
+        std.text.push(mut unique, "_")
+        std.text.push_u64(mut unique, i)
         let c = scene.materials[i].color_rgba
-        mtl.push_str("\nnewmtl ")
-        mtl.push_str(unique)
-        mtl.push_str("\nKd ")
+        std.text.push(mut mtl, "\nnewmtl ")
+        std.text.push(mut mtl, unique)
+        std.text.push(mut mtl, "\nKd ")
         push_obj_f32(mut mtl, c.r)?
-        mtl.push_byte(' ')
+        std.text.push(mut mtl, " ")
         push_obj_f32(mut mtl, c.g)?
-        mtl.push_byte(' ')
+        std.text.push(mut mtl, " ")
         push_obj_f32(mut mtl, c.b)?
-        mtl.push_str("\nKs 0.2 0.2 0.2\nNs 32.0\nd ")
+        std.text.push(mut mtl, "\nKs 0.2 0.2 0.2\nNs 32.0\nd ")
         push_obj_f32(mut mtl, c.a)?
-        mtl.push_byte('\n')
+        std.text.push(mut mtl, "\n")
         mat_names.push(move unique)
     }
 
-    let obj = std.bytes.Bytes.with_capacity(total_tris * 64u64 + 128u64)
-    obj.push_str("# TypeO Pure-Blood Wavefront OBJ Export\n")
+    let est_obj = std.num.min<u64>(total_verts * 96u64 + total_tris * 40u64 + 256u64, 128u64 * 1024u64 * 1024u64)
+    let obj: str = std.text.with_capacity(est_obj)
+    std.text.push(mut obj, "# TypeO Pure-Blood Wavefront OBJ Export\n")
     if mtl_filename.len() > 0u64 && !scene.materials.is_empty() {
-        obj.push_str("mtllib ")
-        obj.push_str(mtl_filename)
-        obj.push_byte('\n')
+        std.text.push(mut obj, "mtllib ")
+        std.text.push(mut obj, mtl_filename)
+        std.text.push(mut obj, "\n")
     }
 
     // OBJ vertex & normal indices are 1-based and globally cumulative across the file.
     let v_offset: u64 = 1u64
     let vn_offset: u64 = 1u64
+    let id_mat = typeo_core.Mat4.identity()
+    let scale_is_one = unit_scale == 1.0f64
 
     for idx_inst in 0..instances.len() {
         let mi = instances[idx_inst].mesh_idx
@@ -195,41 +217,66 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         let icount = scene.meshes[mi].indices.len()
         if vcount == 0u64 || icount == 0u64 { continue }
 
-        let oname = sanitize_obj_token(instances[idx_inst].object_name, "object_$idx_inst")
-        let gname = sanitize_obj_token(scene.meshes[mi].name, "mesh_$mi")
-        obj.push_str("\no ")
-        obj.push_str(oname)
-        obj.push_str("\ng ")
-        obj.push_str(gname)
-        obj.push_byte('\n')
+        std.text.push(mut obj, "\no ")
+        push_sanitized_obj_token(mut obj, instances[idx_inst].object_name, "object_", idx_inst)
+        std.text.push(mut obj, "\ng ")
+        push_sanitized_obj_token(mut obj, scene.meshes[mi].name, "mesh_", mi)
+        std.text.push(mut obj, "\n")
 
-        let flipped = instances[idx_inst].world.determinant_3x3() < 0.0f64
-        let fallback_norms: Vec<f64> = if scene.meshes[mi].normals.is_empty() {
+        let world = instances[idx_inst].world
+        let is_id = world == id_mat
+        let flipped = !is_id && world.determinant_3x3() < 0.0f64
+        let has_normals = !scene.meshes[mi].normals.is_empty()
+        let fallback_norms: Vec<f64> = if !has_normals {
             obj_fallback_normals(scene.meshes[mi])
         } else {
             []
         }
 
-        for v in 0..vcount {
-            let b = v * 3u64
-            let lp = typeo_core.Vec3.new(
-                scene.meshes[mi].positions[b],
-                scene.meshes[mi].positions[b + 1u64],
-                scene.meshes[mi].positions[b + 2u64],
-            )
-            let wp = instances[idx_inst].world.transform_point(lp).scale(unit_scale)
-            obj.push_str("v ")
-            push_obj_f64(mut obj, wp.x)?
-            obj.push_byte(' ')
-            push_obj_f64(mut obj, wp.y)?
-            obj.push_byte(' ')
-            push_obj_f64(mut obj, wp.z)?
-            obj.push_byte('\n')
+        if is_id && scale_is_one {
+            for v in 0..vcount {
+                let b = v * 3u64
+                std.text.push(mut obj, "v ")
+                push_obj_f64(mut obj, scene.meshes[mi].positions[b])?
+                std.text.push(mut obj, " ")
+                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 1u64])?
+                std.text.push(mut obj, " ")
+                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 2u64])?
+                std.text.push(mut obj, "\n")
+            }
+        } else if is_id {
+            for v in 0..vcount {
+                let b = v * 3u64
+                std.text.push(mut obj, "v ")
+                push_obj_f64(mut obj, scene.meshes[mi].positions[b] * unit_scale)?
+                std.text.push(mut obj, " ")
+                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 1u64] * unit_scale)?
+                std.text.push(mut obj, " ")
+                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 2u64] * unit_scale)?
+                std.text.push(mut obj, "\n")
+            }
+        } else {
+            for v in 0..vcount {
+                let b = v * 3u64
+                let lp = typeo_core.Vec3.new(
+                    scene.meshes[mi].positions[b],
+                    scene.meshes[mi].positions[b + 1u64],
+                    scene.meshes[mi].positions[b + 2u64],
+                )
+                let wp = world.transform_point(lp).scale(unit_scale)
+                std.text.push(mut obj, "v ")
+                push_obj_f64(mut obj, wp.x)?
+                std.text.push(mut obj, " ")
+                push_obj_f64(mut obj, wp.y)?
+                std.text.push(mut obj, " ")
+                push_obj_f64(mut obj, wp.z)?
+                std.text.push(mut obj, "\n")
+            }
         }
 
         for v in 0..vcount {
             let b = v * 3u64
-            let ln = if !scene.meshes[mi].normals.is_empty() {
+            let ln = if has_normals {
                 typeo_core.Vec3.new(
                     scene.meshes[mi].normals[b],
                     scene.meshes[mi].normals[b + 1u64],
@@ -238,15 +285,19 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
             } else {
                 typeo_core.Vec3.new(fallback_norms[b], fallback_norms[b + 1u64], fallback_norms[b + 2u64])
             }
-            let wn_raw = instances[idx_inst].world.transform_dir(ln).normalize() ?? typeo_core.VEC3_Z
+            let wn_raw = if is_id {
+                ln.normalize() ?? typeo_core.VEC3_Z
+            } else {
+                world.transform_dir(ln).normalize() ?? typeo_core.VEC3_Z
+            }
             let wn = if flipped { wn_raw.neg() } else { wn_raw }
-            obj.push_str("vn ")
+            std.text.push(mut obj, "vn ")
             push_obj_f64(mut obj, wn.x)?
-            obj.push_byte(' ')
+            std.text.push(mut obj, " ")
             push_obj_f64(mut obj, wn.y)?
-            obj.push_byte(' ')
+            std.text.push(mut obj, " ")
             push_obj_f64(mut obj, wn.z)?
-            obj.push_byte('\n')
+            std.text.push(mut obj, "\n")
         }
 
         let emitted_spans: bool = false
@@ -263,9 +314,9 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
                 }
                 if mat_opt is .Some(m) {
                     if m.to_u64() < mat_names.len() {
-                        obj.push_str("usemtl ")
-                        obj.push_str(mat_names[m.to_u64()])
-                        obj.push_byte('\n')
+                        std.text.push(mut obj, "usemtl ")
+                        std.text.push(mut obj, mat_names[m.to_u64()])
+                        std.text.push(mut obj, "\n")
                     }
                 }
                 let tcount = cnt / 3u64
@@ -275,19 +326,19 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
                     let c_raw = scene.meshes[mi].indices[start + t * 3u64 + 2u64].to_u64()
                     let b_i = if flipped { c_raw } else { b_raw }
                     let c_i = if flipped { b_raw } else { c_raw }
-                    obj.push_str("f ")
-                    obj.push_u64(v_offset + a)
-                    obj.push_str("//")
-                    obj.push_u64(vn_offset + a)
-                    obj.push_byte(' ')
-                    obj.push_u64(v_offset + b_i)
-                    obj.push_str("//")
-                    obj.push_u64(vn_offset + b_i)
-                    obj.push_byte(' ')
-                    obj.push_u64(v_offset + c_i)
-                    obj.push_str("//")
-                    obj.push_u64(vn_offset + c_i)
-                    obj.push_byte('\n')
+                    std.text.push(mut obj, "f ")
+                    std.text.push_u64(mut obj, v_offset + a)
+                    std.text.push(mut obj, "//")
+                    std.text.push_u64(mut obj, vn_offset + a)
+                    std.text.push(mut obj, " ")
+                    std.text.push_u64(mut obj, v_offset + b_i)
+                    std.text.push(mut obj, "//")
+                    std.text.push_u64(mut obj, vn_offset + b_i)
+                    std.text.push(mut obj, " ")
+                    std.text.push_u64(mut obj, v_offset + c_i)
+                    std.text.push(mut obj, "//")
+                    std.text.push_u64(mut obj, vn_offset + c_i)
+                    std.text.push(mut obj, "\n")
                 }
                 emitted_spans = true
             }
@@ -295,9 +346,9 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         if !emitted_spans {
             if scene.meshes[mi].material_index is .Some(m) {
                 if m.to_u64() < mat_names.len() {
-                    obj.push_str("usemtl ")
-                    obj.push_str(mat_names[m.to_u64()])
-                    obj.push_byte('\n')
+                    std.text.push(mut obj, "usemtl ")
+                    std.text.push(mut obj, mat_names[m.to_u64()])
+                    std.text.push(mut obj, "\n")
                 }
             }
             let tcount = icount / 3u64
@@ -307,19 +358,19 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
                 let c_raw = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()
                 let b_i = if flipped { c_raw } else { b_raw }
                 let c_i = if flipped { b_raw } else { c_raw }
-                obj.push_str("f ")
-                obj.push_u64(v_offset + a)
-                obj.push_str("//")
-                obj.push_u64(vn_offset + a)
-                obj.push_byte(' ')
-                obj.push_u64(v_offset + b_i)
-                obj.push_str("//")
-                obj.push_u64(vn_offset + b_i)
-                obj.push_byte(' ')
-                obj.push_u64(v_offset + c_i)
-                obj.push_str("//")
-                obj.push_u64(vn_offset + c_i)
-                obj.push_byte('\n')
+                std.text.push(mut obj, "f ")
+                std.text.push_u64(mut obj, v_offset + a)
+                std.text.push(mut obj, "//")
+                std.text.push_u64(mut obj, vn_offset + a)
+                std.text.push(mut obj, " ")
+                std.text.push_u64(mut obj, v_offset + b_i)
+                std.text.push(mut obj, "//")
+                std.text.push_u64(mut obj, vn_offset + b_i)
+                std.text.push(mut obj, " ")
+                std.text.push_u64(mut obj, v_offset + c_i)
+                std.text.push(mut obj, "//")
+                std.text.push_u64(mut obj, vn_offset + c_i)
+                std.text.push(mut obj, "\n")
             }
         }
 
@@ -327,8 +378,5 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         vn_offset += vcount
     }
 
-    ObjOutput {
-        obj: obj.to_str() ?? "",
-        mtl: mtl.to_str() ?? "",
-    }
+    ObjOutput { obj, mtl }
 }

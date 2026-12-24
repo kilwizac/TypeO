@@ -183,6 +183,8 @@ priv const SCHEMA_SIP_KEY: [u8; 16] = [
 pub struct SchemaRegistry {
     priv base: std.SecureMap<u16, NodeSchema>
     priv active: std.SecureMap<u16, NodeSchema>
+    priv active_vec: Vec<NodeSchema>
+    priv active_slots: Vec<u16>
 }
 
 priv fn fld(move name: str, kind: FieldKind) -> FieldDef {
@@ -785,6 +787,8 @@ pub fn SchemaRegistry.sch_13006() -> SchemaRegistry {
     SchemaRegistry {
         base,
         active: std.SecureMap.with_key(key),
+        active_vec: Vec.with_capacity(64u64),
+        active_slots: Vec.filled(256u64, 0u16),
     }
 }
 
@@ -793,20 +797,46 @@ pub fn SchemaRegistry.base_of(reg: SchemaRegistry, ntype: u16) -> Option<view No
 }
 
 pub fn SchemaRegistry.active_of(reg: SchemaRegistry, ntype: u16) -> Option<view NodeSchema> {
+    let idx: u64 = ntype.to_u64()
+    if idx < 256u64 {
+        let slot1 = reg.active_slots[idx]
+        if slot1 == 0u16 { return .None }
+        return reg.active_vec.get_view((slot1 - 1u16).to_u64())
+    }
     reg.active.get_view(ntype)
 }
 
 pub fn SchemaRegistry.has_active(reg: SchemaRegistry, ntype: u16) -> bool {
+    let idx: u64 = ntype.to_u64()
+    if idx < 256u64 {
+        return reg.active_slots[idx] != 0u16
+    }
     reg.active.contains(ntype)
+}
+
+priv fn SchemaRegistry.insert_active(mut reg: SchemaRegistry, ntype: u16, move schema: NodeSchema) {
+    let idx: u64 = ntype.to_u64()
+    if idx < 256u64 {
+        let existing = reg.active_slots[idx]
+        if existing != 0u16 {
+            reg.active_vec[(existing - 1u16).to_u64()] = move schema
+        } else {
+            let slot = reg.active_vec.len()
+            reg.active_vec.push(move schema)
+            reg.active_slots[idx] = (slot + 1u64).to_u16()
+        }
+    } else {
+        reg.active.insert(ntype, move schema)
+    }
 }
 
 /// Activates a baseline `SCH_13006` layout directly (for streams without embedded schema deltas).
 pub fn SchemaRegistry.activate_base(mut reg: SchemaRegistry, ntype: u16) fails { typeo_core.ParseError } {
-    if reg.active.contains(ntype) { return }
+    if reg.has_active(ntype) { return }
     let .Some(b) = reg.base.get_cloned(ntype) else {
         fail typeo_core.ParseError.UnsupportedSchema { schema: "unknown base node type ${ntype}" }
     }
-    reg.active.insert(ntype, move b)
+    reg.insert_active(ntype, move b)
 }
 
 /// Reads an inline `FieldDef` from an embedded schema edit script or full definition (§5.3).
@@ -860,8 +890,8 @@ pub fn SchemaRegistry.resolve_embedded(
     mut r: std.bytes.Reader,
     stream: str,
 ) fails { typeo_core.ParseError } {
-    if reg.active.contains(ntype) { return }
-    if reg.active.len() >= MAX_ACTIVE_SCHEMAS {
+    if reg.has_active(ntype) { return }
+    if reg.active_vec.len() + reg.active.len() >= MAX_ACTIVE_SCHEMAS {
         fail typeo_core.ParseError.MalformedStream {
             stream: stream.clone(),
             offset: r.pos(),
@@ -878,7 +908,7 @@ pub fn SchemaRegistry.resolve_embedded(
                 schema: "embedded 0xFF references unknown base node type ${ntype}",
             }
         }
-        reg.active.insert(ntype, move b)
+        reg.insert_active(ntype, move b)
         return
     }
 
@@ -947,7 +977,7 @@ pub fn SchemaRegistry.resolve_embedded(
                 detail: "schema edit script produced ${out_fields.len()} fields, expected ${nfields}",
             }
         }
-        reg.active.insert(ntype, NodeSchema {
+        reg.insert_active(ntype, NodeSchema {
             node_type: ntype,
             name: base_schema.name,
             fields: out_fields,
@@ -963,7 +993,7 @@ pub fn SchemaRegistry.resolve_embedded(
         let fd = read_inline_field_def(mut r, stream)?
         out_fields.push(move fd)
     }
-    reg.active.insert(ntype, NodeSchema {
+    reg.insert_active(ntype, NodeSchema {
         node_type: ntype,
         name: type_name,
         fields: out_fields,

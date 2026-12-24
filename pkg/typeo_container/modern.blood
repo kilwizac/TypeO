@@ -73,17 +73,28 @@ priv fn is_dir_entry_record(bytes: [u8], pos: u64, shift: u8) -> bool {
 }
 
 /// Scans `bytes` for Modern SOLIDWORKS chunk streams using `shift`, decompressing and validating
-/// each payload under `max_stream_bytes` and adding valid streams into `archive`.
-/// Returns the number of valid streams extracted (excluding duplicates).
-pub fn scan_modern_chunks_into(
+/// each payload under `max_stream_bytes` and cumulative `max_archive_bytes`, adding valid streams
+/// into `archive`. Streams rejected by `filter` skip DEFLATE inflation and CRC verification when
+/// `data_end` lands on a confirmed chunk boundary (or EOF), registering their exact metadata only.
+/// Reuses a single `InflateScratch` across all chunks to avoid per-stream Huffman allocations.
+priv fn scan_modern_chunks_with_budget(
     bytes: [u8],
     shift: u8,
     max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    filter: StreamFilter,
+    mut total_extracted: u64,
     mut archive: typeo_core.ContainerArchive,
 ) -> u64 fails { typeo_core.ContainerError } {
     let extracted: u64 = 0u64
     let search_pos: u64 = 0u64
     let total_len = bytes.len()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let max_csz = if max_stream_bytes > std.u64.MAX - 65_536u64 {
+        std.u64.MAX
+    } else {
+        max_stream_bytes + 65_536u64
+    }
 
     while search_pos < total_len {
         let marker_pos = bytes.find(search_pos, total_len, MODERN_CHUNK_MARKER)
@@ -122,28 +133,51 @@ pub fn scan_modern_chunks_into(
             continue
         }
 
-        // Strict zip-bomb / DoS cap on declared compressed and uncompressed sizes.
+        // Strict zip-bomb / DoS caps on declared per-stream and compressed sizes.
         if usz > max_stream_bytes {
             fail typeo_core.ContainerError.LimitExceeded {
                 detail: "modern stream '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
             }
         }
-        if csz > MODERN_MAX_CSZ && csz > max_stream_bytes {
+        if csz > max_csz || (csz > MODERN_MAX_CSZ && csz > max_stream_bytes) {
             fail typeo_core.ContainerError.LimitExceeded {
                 detail: "modern stream '${name}' compressed size ${csz} exceeds limit",
             }
         }
 
         let data_end = data_start + csz
+        if !stream_matches_filter(name, filter) {
+            let look_lim = std.num.min<u64>(total_len, data_end + 32u64)
+            let confirmed_boundary = data_end == total_len
+                || bytes.find(data_end, look_lim, MODERN_CHUNK_MARKER) < look_lim
+            if confirmed_boundary {
+                if !archive.contains(name) {
+                    archive.add_stream_metadata(move name, usz, true)
+                    extracted += 1u64
+                }
+                search_pos = data_end
+                continue
+            }
+        }
+
+        if usz > max_archive_bytes - total_extracted {
+            fail typeo_core.ContainerError.LimitExceeded {
+                detail: "modern archive cumulative size exceeds limit ${max_archive_bytes} at stream '${name}'",
+            }
+        }
+
         let compressed = bytes[data_start..data_end]
         let inflated_opt: Option<Vec<u8>> = if csz == 0u64 && usz == 0u64 {
             .Some([])
         } else {
+            let out_buf: Vec<u8> = Vec.with_capacity(usz)
+            let opts = std.compress.deflate.Options { max_out: usz, size_hint: usz }
             try {
-                .Some(std.compress.deflate.inflate_raw(compressed, usz)?)
+                let _ = std.compress.deflate.inflate_with_scratch_into(compressed, opts, mut scratch, mut out_buf)?
+                .Some(move out_buf)
             } catch {
                 std.compress.deflate.Error.OutputTooLarge => {
-                    if usz >= max_stream_bytes {
+                    if usz >= max_stream_bytes || usz >= max_archive_bytes - total_extracted {
                         fail typeo_core.ContainerError.LimitExceeded {
                             detail: "modern stream '${name}' expanded beyond zip-bomb cap ${max_stream_bytes}",
                         }
@@ -207,7 +241,11 @@ pub fn scan_modern_chunks_into(
                     "duplicate stream name encountered; keeping first valid copy",
                 ).with_stream(name.clone()),
             )
+        } else if !stream_matches_filter(name, filter) {
+            archive.add_stream_metadata(move name, usz, true)
+            extracted += 1u64
         } else {
+            total_extracted += usz
             archive.add_stream(move name, move decompressed, true)
             extracted += 1u64
         }
@@ -217,10 +255,34 @@ pub fn scan_modern_chunks_into(
     extracted
 }
 
-/// Parses a standalone Modern SOLIDWORKS (2015–2026+) container into a [[typeo_core.ContainerArchive]].
-pub fn parse_modern(
+/// Scans `bytes` for Modern SOLIDWORKS chunk streams using `shift`, decompressing and validating
+/// each payload under `max_stream_bytes` (with derived cumulative archive cap) and adding valid
+/// streams into `archive`. Returns the number of valid streams extracted (excluding duplicates).
+pub fn scan_modern_chunks_into(
+    bytes: [u8],
+    shift: u8,
+    max_stream_bytes: u64,
+    mut archive: typeo_core.ContainerArchive,
+) -> u64 fails { typeo_core.ContainerError } {
+    let total_extracted: u64 = 0u64
+    scan_modern_chunks_with_budget(
+        bytes,
+        shift,
+        max_stream_bytes,
+        default_archive_cap(max_stream_bytes),
+        StreamFilter.All,
+        mut total_extracted,
+        mut archive,
+    )?
+}
+
+/// Parses a standalone Modern SOLIDWORKS (2015–2026+) container with explicit per-stream and
+/// cumulative archive byte limits and stream filter.
+priv fn parse_modern_with_archive_limit(
     bytes: [u8],
     max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    filter: StreamFilter,
 ) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
     if bytes.len() < MODERN_MIN_FILE_LEN {
         fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: MODERN_MIN_FILE_LEN }
@@ -232,6 +294,23 @@ pub fn parse_modern(
     let seed_lo = bytes.len() ^ std.bytes.load_u64_le(bytes, 0u64)
     let seed_hi = std.bytes.load_u64_le(bytes, 8u64) ^ shift.to_u64()
     let archive = typeo_core.ContainerArchive.new_seeded(typeo_core.ContainerKind.ModernSw, seed_lo, seed_hi)
-    let _ = scan_modern_chunks_into(bytes, shift, max_stream_bytes, mut archive)?
+    let total_extracted: u64 = 0u64
+    let _ = scan_modern_chunks_with_budget(
+        bytes,
+        shift,
+        max_stream_bytes,
+        max_archive_bytes,
+        filter,
+        mut total_extracted,
+        mut archive,
+    )?
     archive
+}
+
+/// Parses a standalone Modern SOLIDWORKS (2015–2026+) container into a [[typeo_core.ContainerArchive]].
+pub fn parse_modern(
+    bytes: [u8],
+    max_stream_bytes: u64,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    parse_modern_with_archive_limit(bytes, max_stream_bytes, default_archive_cap(max_stream_bytes), StreamFilter.All)?
 }

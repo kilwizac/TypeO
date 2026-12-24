@@ -8,17 +8,50 @@ priv const FIN_CURVE_CHORD_MM: f64 = 5.0e-4f64
 priv const FIN_CURVE_MAX_DEPTH: u64 = 10u64
 priv const FIN_CURVE_MIN_SEGMENTS: u64 = 4u64
 
-/// An `SP_CURVE` prepared for evaluation as 3D points in mm via [[SurfEval]].
-priv struct SurfaceCurve {
+/// Evaluates a 2D B-spline curve `uv(t)` in host surface parameter space (stack-accelerated for `deg < 16`).
+priv fn eval_uv_2d(
+    basis: SplineBasis,
+    poles: [typeo_core.Vec2],
+    weights: [f64],
+    t: f64,
+) -> typeo_core.Vec2 {
+    if basis.degree < MAX_STACK_BASIS {
+        let tw = wrap_or_clamp(t, basis.knots[basis.degree], basis.knots[basis.count], basis.periodic)
+        let b = stack_basis_at_flat(basis.knots.view_of(), basis.degree, basis.count, tw)
+        let has_w = !weights.is_empty()
+        let sum = typeo_core.Vec2.new(0.0f64, 0.0f64)
+        let total: f64 = 0.0f64
+        for i in 0u64..b.len {
+            let k = b.first + i
+            let share = b.values[i] * (if has_w && k < weights.len() { weights[k] } else { 1.0f64 })
+            sum = sum.add(poles[k].scale(share))
+            total += share
+        }
+        return if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+    }
+    let b = spline_basis_at(basis, t)
+    let sum = typeo_core.Vec2.new(0.0f64, 0.0f64)
+    let total: f64 = 0.0f64
+    for i in 0..b.values.len() {
+        let k = b.first + i
+        let share = b.values[i] * (if k < weights.len() { weights[k] } else { 1.0f64 })
+        sum = sum.add(poles[k].scale(share))
+        total += share
+    }
+    if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+}
+
+/// Prepared 2D B-spline portion of an `SP_CURVE` (independent of host `SurfEval` storage).
+priv struct SpCurve2D {
     priv basis: SplineBasis
     priv poles: Vec<typeo_core.Vec2>
     priv weights: Vec<f64>
-    priv host: SurfEval
+    priv host_surf_idx: u32
     priv sp_sense: u8
     priv bc_sense: u8
 }
 
-priv fn surface_curve(doc: XtDocument, sp_idx: u32) -> Option<SurfaceCurve> {
+priv fn parse_sp_curve_2d(doc: XtDocument, sp_idx: u32) -> Option<SpCurve2D> {
     let .Some(sp) = doc.node_view(sp_idx) else { return .None }
     if sp.node_type != NT_SP_CURVE { return .None }
     let sp_sense = sense_byte(sp)
@@ -33,27 +66,25 @@ priv fn surface_curve(doc: XtDocument, sp_idx: u32) -> Option<SurfaceCurve> {
     let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 3u64 } else { 2u64 })
     let (poles, weights) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), basis.count, vdim, rational)
     if poles.len() != basis.count { return .None }
-    let host = SurfEval.from_xt(doc, sp.ptr("surface"))?
-    .Some(SurfaceCurve { basis, poles, weights, host, sp_sense, bc_sense })
+    let host_surf_idx = sp.ptr("surface")
+    if host_surf_idx == 0u32 { return .None }
+    .Some(SpCurve2D { basis, poles, weights, host_surf_idx, sp_sense, bc_sense })
 }
 
-priv fn SurfaceCurve.point(c: SurfaceCurve, doc: XtDocument, t: f64) -> Option<typeo_core.Vec3> {
-    let b = spline_basis_at(c.basis, t)
-    let sum = typeo_core.Vec2.new(0.0f64, 0.0f64)
-    let total: f64 = 0.0f64
-    for i in 0..b.values.len() {
-        let k = b.first + i
-        let share = b.values[i] * (if k < c.weights.len() { c.weights[k] } else { 1.0f64 })
-        sum = sum.add(c.poles[k].scale(share))
-        total += share
-    }
-    let uv = if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
-    c.host.point(doc, uv.x, uv.y)
+priv fn eval_sp_point_on_host(
+    c: SpCurve2D,
+    host: SurfEval,
+    doc: XtDocument,
+    t: f64,
+) -> Option<typeo_core.Vec3> {
+    let uv = eval_uv_2d(c.basis, c.poles.view_of(), c.weights.view_of(), t)
+    host.point(doc, uv.x, uv.y)
 }
 
 /// Appends points after `a` up to and including `b`, halving until the chord is close enough.
-priv fn SurfaceCurve.refine(
-    c: SurfaceCurve,
+priv fn refine_sp_on_host(
+    c: SpCurve2D,
+    host: SurfEval,
     doc: XtDocument,
     ta: f64,
     a: typeo_core.Vec3,
@@ -63,30 +94,433 @@ priv fn SurfaceCurve.refine(
     mut out: Vec<typeo_core.Vec3>,
 ) -> bool {
     let tm = (ta + tb) * 0.5f64
-    let .Some(m) = c.point(doc, tm) else { return false }
+    let .Some(m) = eval_sp_point_on_host(c, host, doc, tm) else { return false }
     if depth >= FIN_CURVE_MAX_DEPTH || m.dist(a.add(b).scale(0.5f64)) <= FIN_CURVE_CHORD_MM {
         out.push(b)
         return true
     }
-    c.refine(doc, ta, a, tm, m, depth + 1u64, mut out) && c.refine(doc, tm, m, tb, b, depth + 1u64, mut out)
+    refine_sp_on_host(c, host, doc, ta, a, tm, m, depth + 1u64, mut out)
+        && refine_sp_on_host(c, host, doc, tm, m, tb, b, depth + 1u64, mut out)
 }
 
-/// Samples an `SP_CURVE`, or a `TRIMMED_CURVE` over one, into 3D points in mm running in the curve's
-/// logical forward direction (honoring `TRIMMED_CURVE.sense`, `SP_CURVE.sense`, and `B_CURVE.sense`).
-/// `.None` when the curve or its host surface cannot be evaluated.
-priv fn sample_fin_curve_mm(doc: XtDocument, curve_idx: u32) -> Option<Vec<typeo_core.Vec3>> {
+/// Evaluates an offset rolling-ball cross-section point at spine parameter `t_s` and normalized
+/// arc fraction `v_raw in [0, 1]`.
+priv fn eval_blend_uv_point(
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    s0_idx: u32,
+    s1_idx: u32,
+    r_mm: f64,
+    r_eff: f64,
+    t_s: f64,
+    v_raw: f64,
+    v_flip: bool,
+    mut active: std.SecureMap<u32, ()>,
+) -> Option<typeo_core.Vec3> {
+    let sec = eval_blend_section(
+        doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, t_s, mut active,
+    )?
+    let (pa, pb) = if v_flip { (sec.p1, sec.p0) } else { (sec.p0, sec.p1) }
+    let v = std.f64.clamp(v_raw, 0.0f64, 1.0f64)
+    let pt = arc_point_exact(sec.c, r_eff, pa, pb, sec.dc, v)
+    if pt.is_finite() { .Some(pt) } else { .None }
+}
+
+/// Adaptive chord refinement for a varying-`u` `SP_CURVE` hosted on a `BLENDED_EDGE`.
+priv fn refine_sp_on_blend(
+    c: SpCurve2D,
+    doc: XtDocument,
+    mut cache: BlendCache,
+    blend_idx: u32,
+    s0_idx: u32,
+    s1_idx: u32,
+    r_mm: f64,
+    r_eff: f64,
+    u_ref: f64,
+    t_ref: f64,
+    dt_du: f64,
+    v_flip: bool,
+    ta: f64,
+    a: typeo_core.Vec3,
+    tb: f64,
+    b: typeo_core.Vec3,
+    depth: u64,
+    mut active: std.SecureMap<u32, ()>,
+    mut out: Vec<typeo_core.Vec3>,
+) -> bool {
+    let tm = (ta + tb) * 0.5f64
+    let uv = eval_uv_2d(c.basis, c.poles.view_of(), c.weights.view_of(), tm)
+    let t_s = t_ref + (uv.x - u_ref) * dt_du
+    let .Some(m) = eval_blend_uv_point(
+        doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff, t_s, uv.y, v_flip, mut active,
+    ) else {
+        return false
+    }
+    if depth >= FIN_CURVE_MAX_DEPTH || m.dist(a.add(b).scale(0.5f64)) <= FIN_CURVE_CHORD_MM {
+        out.push(b)
+        return true
+    }
+    refine_sp_on_blend(
+        c, doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff, u_ref, t_ref, dt_du, v_flip,
+        ta, a, tm, m, depth + 1u64, mut active, mut out,
+    ) && refine_sp_on_blend(
+        c, doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff, u_ref, t_ref, dt_du, v_flip,
+        tm, m, tb, b, depth + 1u64, mut active, mut out,
+    )
+}
+
+/// Samples an `SP_CURVE` (or `TRIMMED_CURVE` over one) hosted on a constant-radius `BLENDED_EDGE`
+/// (or `OFFSET_SURF` chain over one) into 3D points in mm running in logical forward direction.
+priv fn sample_sp_curve_on_blend(
+    doc: XtDocument,
+    top_node: view XtNode,
+    trimmed: bool,
+    tc_sense: u8,
+    curve: SpCurve2D,
+    blend_idx: u32,
+    offset_mm: f64,
+    hint_ends: Option<(typeo_core.Vec3, typeo_core.Vec3)>,
+    mut cache: BlendCache,
+) -> Option<Vec<typeo_core.Vec3>> {
+    let .Some(bnode) = doc.node_view(blend_idx) else { return .None }
+    let r_mm = read_supported_blend_radius_mm(bnode, false)?
+    let r_eff = r_mm + offset_mm
+    if !r_eff.is_finite() || r_eff <= 1.0e-6f64 { return .None }
+    let s0_idx = bnode.ptr_at("surface", 0u64)
+    let s1_idx = bnode.ptr_at("surface", 1u64)
+
+    let active = make_visited_set()
+    if !ensure_spine(doc, mut cache, blend_idx, 0u64, mut active) { return .None }
+
+    let lo = curve.basis.knots[curve.basis.degree]
+    let hi = curve.basis.knots[curve.basis.count]
+    let period = hi - lo
+    let t0 = if trimmed { top_node.double("parm_1") ?? lo } else { lo }
+    let t1 = if trimmed { top_node.double("parm_2") ?? hi } else { hi }
+    if !t0.is_finite() || !t1.is_finite() || t0 == t1 || (t1 - t0).abs() > period * 1.000001f64 {
+        return .None
+    }
+
+    let uv0 = eval_uv_2d(curve.basis, curve.poles.view_of(), curve.weights.view_of(), t0)
+    let uv1 = eval_uv_2d(curve.basis, curve.poles.view_of(), curve.weights.view_of(), t1)
+    if !uv0.x.is_finite() || !uv0.y.is_finite() || !uv1.x.is_finite() || !uv1.y.is_finite() {
+        return .None
+    }
+
+    // Resolve known 3D endpoints `(p_t0, p_t1)` corresponding to `(t0, t1)`.
+    let reverse_output: bool = if trimmed {
+        tc_sense == '-'
+    } else {
+        (curve.sp_sense == '-') != (curve.bc_sense == '-')
+    }
+    let ends_opt: Option<(typeo_core.Vec3, typeo_core.Vec3)> = {
+        let from_tc: Option<(typeo_core.Vec3, typeo_core.Vec3)> = if trimmed {
+            if top_node.vec3("point_1") is .Some(v1) && top_node.vec3("point_2") is .Some(v2) {
+                if !is_null_double(v1.x) && !is_null_double(v2.x) && v1.is_finite() && v2.is_finite() {
+                    .Some((v1.scale(M_TO_MM), v2.scale(M_TO_MM)))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        match from_tc {
+            .Some(pair) => .Some(pair),
+            .None => match hint_ends {
+                .Some((hs, he)) => if reverse_output { .Some((he, hs)) } else { .Some((hs, he)) },
+                .None => .None,
+            },
+        }
+    }
+
+    // Detect constant-u iso-curve (rolling-ball circular cross-section arc).
+    let u_min = std.f64.min(uv0.x, uv1.x)
+    let u_max = std.f64.max(uv0.x, uv1.x)
+    for k in 1u64..4u64 {
+        let tk = t0 + (t1 - t0) * k.to_f64() / 4.0f64
+        let uvk = eval_uv_2d(curve.basis, curve.poles.view_of(), curve.weights.view_of(), tk)
+        if uvk.x < u_min { u_min = uvk.x }
+        if uvk.x > u_max { u_max = uvk.x }
+    }
+    if !trimmed {
+        for pole in curve.poles {
+            if pole.x < u_min { u_min = pole.x }
+            if pole.x > u_max { u_max = pole.x }
+        }
+    }
+
+    let tol_r = std.f64.max(0.05f64 * r_eff, 0.05f64)
+
+    if (u_max - u_min) <= 1.0e-7f64 {
+        let (p_t0, p_t1) = ends_opt?
+        if p_t0.dist(p_t1) <= 1.0e-9f64 {
+            return .Some([p_t0, p_t1])
+        }
+        let p_mid = p_t0.add(p_t1).scale(0.5f64)
+        let best_t: f64 = 0.0f64
+        let best_c = typeo_core.VEC3_ZERO
+        let best_dc = typeo_core.VEC3_Z
+        let best_err = std.f64.INFINITY
+
+        let p0_proj = project_onto_spine_cached(doc, mut cache, blend_idx, p_t0, true, 0u64, mut active)
+        let p1_proj = project_onto_spine_cached(doc, mut cache, blend_idx, p_t1, true, 0u64, mut active)
+        let pm_proj = project_onto_spine_cached(doc, mut cache, blend_idx, p_mid, true, 0u64, mut active)
+
+        let cands: Vec<(f64, typeo_core.Vec3, typeo_core.Vec3)> = []
+        if pm_proj is .Some(v) { cands.push(v) }
+        if p0_proj is .Some(v) { cands.push(v) }
+        if p1_proj is .Some(v) { cands.push(v) }
+        if p0_proj is .Some((ta, _, _)) && p1_proj is .Some((tb, _, _)) {
+            let tm_s = 0.5f64 * (ta + tb)
+            if eval_spine_cached(doc, mut cache, blend_idx, tm_s, true, 0u64, mut active) is .Some((cm, dcm)) {
+                cands.push((tm_s, cm, dcm))
+            }
+        }
+        for cand in cands {
+            let e0 = (cand.1.dist(p_t0) - r_eff).abs()
+            let e1 = (cand.1.dist(p_t1) - r_eff).abs()
+            let err = std.f64.max(e0, e1)
+            if err < best_err {
+                best_err = err
+                best_t = cand.0
+                best_c = cand.1
+                best_dc = cand.2
+            }
+        }
+        if !best_err.is_finite() || best_err > tol_r { return .None }
+
+        let u0 = p_t0.sub(best_c).normalize()?
+        let u1 = p_t1.sub(best_c).normalize()?
+        let cos_th = std.f64.clamp(u0.dot(u1), -1.0f64, 1.0f64)
+        let th = std.f64.acos(cos_th)
+        let r0 = p_t0.dist(best_c)
+        let r1 = p_t1.dist(best_c)
+
+        // Choose tangent `e2` in the cross-section plane; handle near-180° arcs via blend bisector.
+        let e2: typeo_core.Vec3 = match u1.sub(u0.scale(cos_th)).normalize() {
+            .Some(v) => v,
+            .None => {
+                let mut_dir = best_dc.cross(u0).normalize() ?? typeo_core.VEC3_Y
+                if s0_idx != 0u32 && s1_idx != 0u32 {
+                    if eval_blend_section(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, best_t, mut active) is .Some(sec) {
+                        let bis = sec.p0.sub(sec.c).add(sec.p1.sub(sec.c))
+                        let bis_perp = bis.sub(u0.scale(bis.dot(u0)))
+                        if bis_perp.normalize() is .Some(bu) { bu } else { mut_dir }
+                    } else {
+                        mut_dir
+                    }
+                } else {
+                    mut_dir
+                }
+            },
+        }
+
+        let max_dth = (8.0f64 * FIN_CURVE_CHORD_MM / std.f64.max(r_eff, 1.0e-3f64)).sqrt()
+        let raw_seg = if max_dth > 1.0e-6f64 { (th / max_dth).ceil().to_u64() } else { 16u64 }
+        let n_seg = std.num.clamp<u64>(raw_seg, 8u64, 64u64)
+
+        let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(n_seg + 1u64)
+        pts.push(p_t0)
+        for i in 1u64..n_seg {
+            let frac = i.to_f64() / n_seg.to_f64()
+            let r_i = r0 * (1.0f64 - frac) + r1 * frac
+            let ang = frac * th
+            let (sa, ca) = ang.sin_cos()
+            let pt = best_c.add(u0.scale(ca).add(e2.scale(sa)).scale(r_i))
+            if !pt.is_finite() { return .None }
+            pts.push(pt)
+        }
+        pts.push(p_t1)
+        if reverse_output { pts.reverse() }
+        return .Some(pts)
+    }
+
+    // General varying-u SP_CURVE on BLENDED_EDGE: calibrate affine u -> spine param & v direction.
+    if s0_idx == 0u32 || s1_idx == 0u32 { return .None }
+    if !ensure_surf(doc, mut cache, s0_idx, 0u64, mut active) { return .None }
+    if !ensure_surf(doc, mut cache, s1_idx, 0u64, mut active) { return .None }
+    let (p_t0, p_t1) = ends_opt?
+    let du_ends = uv1.x - uv0.x
+    if du_ends.abs() <= 1.0e-7f64 { return .None }
+
+    let (t_a, _, _) = project_onto_spine_cached(doc, mut cache, blend_idx, p_t0, true, 0u64, mut active)?
+    let (t_b_raw, _, _) = project_onto_spine_cached(doc, mut cache, blend_idx, p_t1, true, 0u64, mut active)?
+    let (is_per, sp_period, has_native_u_scale): (bool, f64, bool) = {
+        let .Some(sp) = cache.spines.get_view(blend_idx) else { return .None }
+        match sp.geom {
+            .Circle { .. } | .Ellipse { .. } => (true, std.f64.TAU, true),
+            .BSpline { curve: bc, s0_idx: sp_s0, .. } => (
+                sp.periodic,
+                bc.basis.knots[bc.basis.count] - bc.basis.knots[bc.basis.degree],
+                sp_s0 == 0u32,
+            ),
+            .Line { .. } => (false, 0.0f64, false),
+        }
+    }
+    let dt_du: f64 = if is_per && sp_period > 1.0e-12f64 {
+        // Unwrap spine sense so periodic arcs > 180 deg and full 360 deg turns preserve their
+        // exact winding rather than collapsing to the complement arc or a zero-length interval.
+        let sp_sign: f64 = {
+            let cur_sp = bnode.ptr("spine")
+            let sgn: f64 = 1.0f64
+            for _step in 0..MAX_RECURSION_DEPTH {
+                let .Some(sn) = doc.node_view(cur_sp) else { break }
+                if sense_byte(sn) == '-' { sgn = -sgn }
+                if sn.node_type != NT_TRIMMED_CURVE { break }
+                let nxt = sn.ptr("basis_curve")
+                if nxt == 0u32 || nxt == cur_sp { break }
+                cur_sp = nxt
+            }
+            sgn
+        }
+        if has_native_u_scale {
+            let per_tol = std.f64.min(0.05f64 * sp_period, std.f64.max(1.0e-2f64 * sp_period, 0.02f64))
+            let base_scale = sp_sign
+            let d_nat = (t_a + base_scale * du_ends) - t_b_raw
+            let res_nat = (d_nat - (d_nat / sp_period + 0.5f64).floor() * sp_period).abs()
+            let d_opp = (t_a - base_scale * du_ends) - t_b_raw
+            let res_opp = (d_opp - (d_opp / sp_period + 0.5f64).floor() * sp_period).abs()
+            if res_nat <= per_tol && res_opp <= per_tol {
+                if res_opp + 1.0e-4f64 * sp_period < res_nat { -base_scale } else { base_scale }
+            } else if res_nat <= per_tol {
+                base_scale
+            } else if res_opp <= per_tol {
+                -base_scale
+            } else {
+                return .None
+            }
+        } else {
+            // Closed INTERSECTION spines are chord-length reparameterized onto [0, 1] in cache.spines
+            // (preserving raw chart order). Because Parasolid's blend u runs in direction `sp_sign`
+            // along the spine, `sign(sp_sign * du_ends)` uniquely selects the forward or backward
+            // lift of `t_b_raw - t_a` modulo `sp_period` across short arcs, >180 deg arcs, and full loops.
+            let desired_sign = if sp_sign * du_ends >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+            let diff = t_b_raw - t_a
+            let rem = diff - (diff / sp_period).floor() * sp_period
+            let seam_eps = 1.0e-6f64 * sp_period
+            let delta: f64 = if rem <= seam_eps || (sp_period - rem) <= seam_eps {
+                if p_t0.dist(p_t1) <= tol_r {
+                    desired_sign * sp_period
+                } else {
+                    return .None
+                }
+            } else if desired_sign > 0.0f64 {
+                rem
+            } else {
+                rem - sp_period
+            }
+            delta / du_ends
+        }
+    } else {
+        (t_b_raw - t_a) / du_ends
+    }
+    if !dt_du.is_finite() || dt_du.abs() <= 1.0e-12f64 { return .None }
+    let t_b = t_a + dt_du * du_ends
+
+    // Calibrate v orientation (`v_flip`: false => q0->q1, true => q1->q0) against endpoints.
+    let err_no_flip = match (
+        eval_blend_uv_point(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff, t_a, uv0.y, false, mut active),
+        eval_blend_uv_point(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff, t_b, uv1.y, false, mut active),
+    ) {
+        (.Some(pa), .Some(pb)) => std.f64.max(pa.dist(p_t0), pb.dist(p_t1)),
+        _ => std.f64.INFINITY,
+    }
+    let err_flip = match (
+        eval_blend_uv_point(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff, t_a, uv0.y, true, mut active),
+        eval_blend_uv_point(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff, t_b, uv1.y, true, mut active),
+    ) {
+        (.Some(pa), .Some(pb)) => std.f64.max(pa.dist(p_t0), pb.dist(p_t1)),
+        _ => std.f64.INFINITY,
+    }
+    let v_flip = err_flip < err_no_flip
+    let cal_err = if v_flip { err_flip } else { err_no_flip }
+    if !cal_err.is_finite() || cal_err > tol_r { return .None }
+
+    let from = std.f64.min(t0, t1)
+    let to = std.f64.max(t0, t1)
+    let breaks: Vec<f64> = [from]
+    for k in curve.basis.degree..curve.basis.count + 1u64 {
+        let tk = curve.basis.knots[k]
+        if tk > breaks[breaks.len() - 1u64] && tk < to { breaks.push(tk) }
+    }
+    breaks.push(to)
+
+    let uv_start = eval_uv_2d(curve.basis, curve.poles.view_of(), curve.weights.view_of(), from)
+    let start = eval_blend_uv_point(
+        doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff,
+        t_a + (uv_start.x - uv0.x) * dt_du, uv_start.y, v_flip, mut active,
+    )?
+    let pts: Vec<typeo_core.Vec3> = [start]
+    let ta = from
+    let a = start
+    for i in 1u64..breaks.len() {
+        let base = breaks[i - 1u64]
+        for s in 1u64..FIN_CURVE_MIN_SEGMENTS + 1u64 {
+            let tb = if s == FIN_CURVE_MIN_SEGMENTS {
+                breaks[i]
+            } else {
+                base + (breaks[i] - base) * s.to_f64() / FIN_CURVE_MIN_SEGMENTS.to_f64()
+            }
+            let uvb = eval_uv_2d(curve.basis, curve.poles.view_of(), curve.weights.view_of(), tb)
+            let b = eval_blend_uv_point(
+                doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff,
+                t_a + (uvb.x - uv0.x) * dt_du, uvb.y, v_flip, mut active,
+            )?
+            if !refine_sp_on_blend(
+                curve, doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, r_eff,
+                uv0.x, t_a, dt_du, v_flip, ta, a, tb, b, 0u64, mut active, mut pts,
+            ) {
+                return .None
+            }
+            ta = tb
+            a = b
+        }
+    }
+    if trimmed {
+        if t1 < t0 { pts.reverse() }
+        if tc_sense == '-' { pts.reverse() }
+    } else if reverse_output {
+        pts.reverse()
+    }
+    .Some(pts)
+}
+
+/// Samples an `SP_CURVE`, or a `TRIMMED_CURVE` over one, using a shared [[BlendCache]] so host
+/// surface evaluators and blend spines are reused across all tolerant edges.
+priv fn sample_fin_curve_cached_mm(
+    doc: XtDocument,
+    curve_idx: u32,
+    mut cache: BlendCache,
+    hint_ends: Option<(typeo_core.Vec3, typeo_core.Vec3)>,
+) -> Option<Vec<typeo_core.Vec3>> {
     let .Some(node) = doc.node_view(curve_idx) else { return .None }
     let trimmed = node.node_type == NT_TRIMMED_CURVE
     let tc_sense: u8 = if trimmed { sense_byte(node) } else { '+' }
-    let .Some(curve) = surface_curve(doc, if trimmed { node.ptr("basis_curve") } else { curve_idx }) else {
-        return .None
+    let sp_idx = if trimmed { node.ptr("basis_curve") } else { curve_idx }
+    let .Some(curve) = parse_sp_curve_2d(doc, sp_idx) else { return .None }
+
+    let (base_idx, offset_mm) = resolve_host_offset_chain(doc, curve.host_surf_idx)?
+    let .Some(base_node) = doc.node_view(base_idx) else { return .None }
+    if base_node.node_type == NT_BLENDED_EDGE {
+        return sample_sp_curve_on_blend(
+            doc, node, trimmed, tc_sense, curve, base_idx, offset_mm, hint_ends, mut cache,
+        )
     }
+
+    let active = make_visited_set()
+    if !ensure_surf(doc, mut cache, curve.host_surf_idx, 0u64, mut active) { return .None }
+    let .Some(host) = cache.surfs.get_view(curve.host_surf_idx) else { return .None }
+
     let lo = curve.basis.knots[curve.basis.degree]
     let hi = curve.basis.knots[curve.basis.count]
     // A line once around a cylinder is open in parameter space but closed in 3D, and a trimmed range
     // may run across the point where it closes.
-    let .Some(first) = curve.point(doc, lo) else { return .None }
-    let .Some(last) = curve.point(doc, hi) else { return .None }
+    let .Some(first) = eval_sp_point_on_host(curve, host, doc, lo) else { return .None }
+    let .Some(last) = eval_sp_point_on_host(curve, host, doc, hi) else { return .None }
     if first.dist(last) <= FIN_CURVE_CHORD_MM { curve.basis.periodic = true }
     let t0 = if trimmed { node.double("parm_1") ?? lo } else { lo }
     let t1 = if trimmed { node.double("parm_2") ?? hi } else { hi }
@@ -107,7 +541,7 @@ priv fn sample_fin_curve_mm(doc: XtDocument, curve_idx: u32) -> Option<Vec<typeo
     }
     breaks.push(to)
 
-    let .Some(start) = curve.point(doc, from) else { return .None }
+    let .Some(start) = eval_sp_point_on_host(curve, host, doc, from) else { return .None }
     let pts: Vec<typeo_core.Vec3> = [start]
     let ta = from
     let a = start
@@ -119,8 +553,8 @@ priv fn sample_fin_curve_mm(doc: XtDocument, curve_idx: u32) -> Option<Vec<typeo
             } else {
                 base + (breaks[i] - base) * s.to_f64() / FIN_CURVE_MIN_SEGMENTS.to_f64()
             }
-            let .Some(b) = curve.point(doc, tb) else { return .None }
-            if !curve.refine(doc, ta, a, tb, b, 0u64, mut pts) { return .None }
+            let .Some(b) = eval_sp_point_on_host(curve, host, doc, tb) else { return .None }
+            if !refine_sp_on_host(curve, host, doc, ta, a, tb, b, 0u64, mut pts) { return .None }
             ta = tb
             a = b
         }
@@ -137,6 +571,14 @@ priv fn sample_fin_curve_mm(doc: XtDocument, curve_idx: u32) -> Option<Vec<typeo
         if flip { pts.reverse() }
     }
     .Some(pts)
+}
+
+/// Samples an `SP_CURVE`, or a `TRIMMED_CURVE` over one, into 3D points in mm running in the curve's
+/// logical forward direction (honoring `TRIMMED_CURVE.sense`, `SP_CURVE.sense`, and `B_CURVE.sense`).
+/// `.None` when the curve or its host surface cannot be evaluated.
+priv fn sample_fin_curve_mm(doc: XtDocument, curve_idx: u32) -> Option<Vec<typeo_core.Vec3>> {
+    let cache = blend_cache_new()
+    sample_fin_curve_cached_mm(doc, curve_idx, mut cache, .None)
 }
 
 /// Smoothly snaps the start and/or end of sampled tolerant-edge `SP_CURVE` points to exact vertex

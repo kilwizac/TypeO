@@ -54,12 +54,13 @@ priv fn classify_parasolid_payload(bytes: [u8]) -> u8 {
 }
 
 /// Extracts single- or multi-chunk GUID-wrapped zlib Parasolid payloads (as well as raw
-/// uncompressed `PS\0\0` / `**` transmits) from one stream buffer.
-pub fn extract_parasolid_from_stream(
+/// uncompressed `PS\0\0` / `**` transmits) from one stream buffer, reusing `scratch`.
+priv fn extract_parasolid_from_stream_with_scratch(
     stream_path: str,
     config_name: str,
     data: [u8],
     max_out: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
     mut diag: typeo_core.DiagnosticLog,
 ) -> Vec<ExtractedParasolid> {
     let out: Vec<ExtractedParasolid> = []
@@ -127,7 +128,12 @@ pub fn extract_parasolid_from_stream(
             let chunk_cap = if dsz > 0u64 && dsz < remaining_cap { dsz } else { remaining_cap }
             let opts = std.compress.deflate.Options { max_out: chunk_cap, size_hint: chunk_cap }
             let inflated_ok = try {
-                let _ = std.compress.deflate.inflate_zlib_consumed_into(data[zstart..zstart + csz], opts, mut combined)?
+                let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+                    data[zstart..zstart + csz],
+                    opts,
+                    mut scratch,
+                    mut combined,
+                )?
                 true
             } catch {
                 std.compress.deflate.Error.OutputTooLarge => {
@@ -192,7 +198,7 @@ pub fn extract_parasolid_from_stream(
         let inflated: Vec<u8> = []
         let opts = std.compress.deflate.Options { max_out }
         let ok = try {
-            let _ = std.compress.deflate.inflate_zlib_consumed_into(data, opts, mut inflated)?
+            let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(data, opts, mut scratch, mut inflated)?
             true
         } catch {
             std.compress.deflate.Error.Malformed
@@ -236,6 +242,19 @@ pub fn extract_parasolid_from_stream(
     out
 }
 
+/// Extracts single- or multi-chunk GUID-wrapped zlib Parasolid payloads (as well as raw
+/// uncompressed `PS\0\0` / `**` transmits) from one stream buffer.
+pub fn extract_parasolid_from_stream(
+    stream_path: str,
+    config_name: str,
+    data: [u8],
+    max_out: u64,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Vec<ExtractedParasolid> {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    extract_parasolid_from_stream_with_scratch(stream_path, config_name, data, max_out, mut scratch, mut diag)
+}
+
 /// Locates and unpacks embedded Parasolid XT payloads across configurations using the §3.6 / §8
 /// priority order:
 /// 1. `Config-<N>-Partition` (skipping `GhostPartition`)
@@ -258,10 +277,11 @@ pub fn extract_parasolid_blobs_with_limit(
 ) -> Vec<ExtractedParasolid> {
     let all_blobs: Vec<ExtractedParasolid> = []
     let visited_streams: std.SecureMap<str, u8> = sw_secure_map()
+    let scratch = std.compress.deflate.InflateScratch.new()
 
     // Report GhostPartition streams transparently without extracting them as active geometry
     for entry in archive.entries_view() {
-        if typeo_core.ascii_lower(entry.path).contains("ghostpartition") {
+        if typeo_core.str_contains_ascii_ci(entry.path, "ghostpartition") {
             diag.push(
                 typeo_core.Diagnostic.info("sw.ghost_partition_ignored", "ignored GhostPartition stream")
                     .with_stream(entry.path.clone()),
@@ -287,7 +307,7 @@ pub fn extract_parasolid_blobs_with_limit(
             if archive.get_bytes_ci(p) is .Some(bs) {
                 visited_streams.insert(move key, 1u8)
                 let real_path = if archive.get_entry_ci(p) is .Some(e) { e.path.clone() } else { p.clone() }
-                let blobs = extract_parasolid_from_stream(real_path, cfg.name, bs, max_out, mut diag)
+                let blobs = extract_parasolid_from_stream_with_scratch(real_path, cfg.name, bs, max_out, mut scratch, mut diag)
                 cfg_found += blobs.len()
                 all_blobs.append_move(move blobs)
             }
@@ -307,7 +327,7 @@ pub fn extract_parasolid_blobs_with_limit(
                 if archive.get_bytes_ci(p) is .Some(bs) {
                     visited_streams.insert(move key, 1u8)
                     let real_path = if archive.get_entry_ci(p) is .Some(e) { e.path.clone() } else { p.clone() }
-                    let blobs = extract_parasolid_from_stream(real_path, cfg.name, bs, max_out, mut diag)
+                    let blobs = extract_parasolid_from_stream_with_scratch(real_path, cfg.name, bs, max_out, mut scratch, mut diag)
                     if !blobs.is_empty() {
                         diag.push(
                             typeo_core.Diagnostic.info("sw.parasolid_localbodies_fallback", "extracted Parasolid body from fallback stream '$real_path'")
@@ -323,24 +343,27 @@ pub fn extract_parasolid_blobs_with_limit(
 
     // Final sweep: any remaining non-ghost Partition or LocalBodies stream not covered above
     for entry in archive.entries_view() {
+        if typeo_core.str_contains_ascii_ci(entry.path, "ghostpartition") { continue }
+        if !typeo_core.str_ends_with_ascii_ci(entry.path, "-partition")
+            && !typeo_core.str_ends_with_ascii_ci(entry.path, "/localbodies")
+            && !typeo_core.str_eq_ascii_ci(entry.path, "localbodies") {
+            continue
+        }
         let low = typeo_core.ascii_lower(entry.path)
-        if low.contains("ghostpartition") { continue }
         if visited_streams.contains_str(low) { continue }
-        if low.ends_with("-partition") || low.ends_with("/localbodies") || low == "localbodies" {
-            if archive.get_bytes(entry.path) is .Some(bs) {
-                visited_streams.insert(low, 1u8)
-                let cname = if parse_config_index_from_path(entry.path) is .Some(idx) {
-                    for cfg in configs {
-                        if (cfg.source_index ?? cfg.index) == idx { break cfg.name.clone() }
-                    } else {
-                        "Config-${idx}"
-                    }
+        if archive.get_bytes(entry.path) is .Some(bs) {
+            visited_streams.insert(low, 1u8)
+            let cname = if parse_config_index_from_path(entry.path) is .Some(idx) {
+                for cfg in configs {
+                    if (cfg.source_index ?? cfg.index) == idx { break cfg.name.clone() }
                 } else {
-                    "Default"
+                    "Config-${idx}"
                 }
-                let blobs = extract_parasolid_from_stream(entry.path, cname, bs, max_out, mut diag)
-                all_blobs.append_move(move blobs)
+            } else {
+                "Default"
             }
+            let blobs = extract_parasolid_from_stream_with_scratch(entry.path, cname, bs, max_out, mut scratch, mut diag)
+            all_blobs.append_move(move blobs)
         }
     }
 

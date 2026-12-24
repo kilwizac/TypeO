@@ -90,15 +90,47 @@ priv fn eval_bspline_vec4(deg: u64, flat: [f64], poles: [Vec4], t: f64) -> Vec4 
         if flat[mid] <= t { lo = mid } else { hi = mid }
     }
     while lo > deg && flat[lo] == flat[lo + 1u64] { lo -= 1u64 }
+    let first = lo - deg
+    if deg < 16u64 {
+        let basis: [f64; 16] = [0.0f64; 16]
+        let left: [f64; 16] = [0.0f64; 16]
+        let right: [f64; 16] = [0.0f64; 16]
+        basis[0] = 1.0f64
+        for j in 1u64..deg + 1u64 {
+            left[j] = t - flat[lo + 1u64 - j]
+            right[j] = flat[lo + j] - t
+            let saved: f64 = 0.0f64
+            for r in 0u64..j {
+                let denom = right[r + 1u64] + left[j - r]
+                let temp = if denom.abs() > 1.0e-30f64 { basis[r] / denom } else { 0.0f64 }
+                basis[r] = saved + right[r + 1u64] * temp
+                saved = left[j - r] * temp
+            }
+            basis[j] = saved
+        }
+        let sx: f64 = 0.0f64
+        let sy: f64 = 0.0f64
+        let sz: f64 = 0.0f64
+        let sw: f64 = 0.0f64
+        for j in 0u64..deg + 1u64 {
+            let b = basis[j]
+            let p = poles[first + j]
+            sx += p.x * b
+            sy += p.y * b
+            sz += p.z * b
+            sw += p.w * b
+        }
+        return Vec4 { x: sx, y: sy, z: sz, w: sw }
+    }
     let vals: Vec<f64> = [1.0f64]
     for d in 1u64..deg + 1u64 {
         let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
         for j in 0u64..d {
-            let left = flat[lo + 1u64 + j - d]
-            let right = flat[lo + 1u64 + j]
-            let share = if right > left { vals[j] / (right - left) } else { 0.0f64 }
-            next[j] = next[j] + (right - t) * share
-            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+            let l_k = flat[lo + 1u64 + j - d]
+            let r_k = flat[lo + 1u64 + j]
+            let share = if r_k > l_k { vals[j] / (r_k - l_k) } else { 0.0f64 }
+            next[j] = next[j] + (r_k - t) * share
+            next[j + 1u64] = next[j + 1u64] + (t - l_k) * share
         }
         vals = move next
     }
@@ -106,7 +138,6 @@ priv fn eval_bspline_vec4(deg: u64, flat: [f64], poles: [Vec4], t: f64) -> Vec4 
     let sy: f64 = 0.0f64
     let sz: f64 = 0.0f64
     let sw: f64 = 0.0f64
-    let first = lo - deg
     for j in 0..vals.len() {
         let b = vals[j]
         let p = poles[first + j]
@@ -182,6 +213,51 @@ priv fn rows_match_3d(grid: [Vec4], row_a: u64, row_b: u64, n_lanes: u64, ration
     true
 }
 
+/// Subdivides a single-span rational quadratic Bezier (`deg == 2`, 3 rows, knots `[t0, t1]` with
+/// multiplicities `[3, 3]`) via exact C1 midpoint Boehm knot insertion (`mults = [3, 1, 3]`, 4 rows)
+/// whenever any lane has an extreme middle weight `w1 < 0.25 * sqrt(w0 * w2)` (near-180-degree conic
+/// arc whose middle pole shoots out by `1/w1`). Mathematically identical curve and parameterization.
+priv fn subdivide_extreme_rational_quad_rows(
+    deg: u64,
+    n_ctrl: u64,
+    n_lanes: u64,
+    rational: bool,
+    move grid: Vec<Vec4>,
+    move knots: Vec<f64>,
+    move mults: Vec<u32>,
+) -> (u64, Vec<Vec4>, Vec<f64>, Vec<u32>) {
+    if !rational || deg != 2u64 || n_ctrl != 3u64 || knots.len() != 2u64 || mults.len() != 2u64 {
+        return (n_ctrl, grid, knots, mults)
+    }
+    if mults[0] != 3u32 || mults[1] != 3u32 || grid.len() != 3u64 * n_lanes {
+        return (n_ctrl, grid, knots, mults)
+    }
+    let needs_split = for lane in 0..n_lanes {
+        let w0 = grid[lane].w
+        let w1 = grid[n_lanes + lane].w
+        let w2 = grid[2u64 * n_lanes + lane].w
+        if w0 > 0.0f64 && w1 > 0.0f64 && w2 > 0.0f64 && w1 * w1 < 0.0625f64 * w0 * w2 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_split {
+        return (n_ctrl, grid, knots, mults)
+    }
+    let t0 = knots[0]
+    let t1 = knots[1]
+    let t_mid = 0.5f64 * (t0 + t1)
+    let out_grid: Vec<Vec4> = Vec.with_capacity(4u64 * n_lanes)
+    for lane in 0..n_lanes { out_grid.push(grid[lane]) }
+    for lane in 0..n_lanes { out_grid.push(vec4_lerp(grid[lane], grid[n_lanes + lane], 0.5f64)) }
+    for lane in 0..n_lanes { out_grid.push(vec4_lerp(grid[n_lanes + lane], grid[2u64 * n_lanes + lane], 0.5f64)) }
+    for lane in 0..n_lanes { out_grid.push(grid[2u64 * n_lanes + lane]) }
+    let out_knots: Vec<f64> = [t0, t_mid, t1]
+    let out_mults: Vec<u32> = [3u32, 1u32, 3u32]
+    (4u64, out_grid, out_knots, out_mults)
+}
+
 /// Clamps one B-spline direction (`n_ctrl` rows of `n_lanes` homogeneous Vec4s) to its active
 /// clamped domain `[t_lo, t_hi]` with end multiplicities `deg + 1`.
 ///
@@ -225,7 +301,10 @@ priv fn clamp_direction_rows(
         let out_m: Vec<u32> = Vec.with_capacity(mults_in.len())
         for x in mults_in { out_m.push(x) }
         let closed_out = (closed_flag || periodic) && n_ctrl >= 2u64 && rows_match_3d(out_grid.view_of(), 0u64, n_ctrl - 1u64, n_lanes, rational)
-        return .Some((n_ctrl, out_grid, out_k, out_m, closed_out))
+        let (fn_n, fn_g, fn_k, fn_m) = subdivide_extreme_rational_quad_rows(
+            deg, n_ctrl, n_lanes, rational, move out_grid, move out_k, move out_m,
+        )
+        return .Some((fn_n, fn_g, fn_k, fn_m, closed_out))
     }
 
     let cur_n = n_ctrl
@@ -360,7 +439,10 @@ priv fn clamp_direction_rows(
     }
 
     let (out_knots, out_mults) = compress_flat_knots(out_flat.view_of())
-    .Some((out_n, out_grid, out_knots, out_mults, is_closed))
+    let (fn_n, fn_g, fn_k, fn_m) = subdivide_extreme_rational_quad_rows(
+        deg, out_n, n_lanes, rational, move out_grid, move out_knots, move out_mults,
+    )
+    .Some((fn_n, fn_g, fn_k, fn_m, is_closed))
 }
 
 /// Clamps a 3D Parasolid `B_CURVE` (`Curve3D.BSplineCurve`) when periodic or unclamped so that end

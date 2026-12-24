@@ -33,18 +33,21 @@ pub struct LoadedSw {
     pub doc: typeo_sw.SwDocument
 }
 
-/// Parses raw SOLIDWORKS file bytes through the full container + `[MS-OLEPS]` + SW document pipeline.
+/// Parses raw SOLIDWORKS file bytes through the container + `[MS-OLEPS]` + SW document pipeline,
+/// optionally restricting extracted streams (`filter`) and parsed subsystems (`options`).
 pub fn load_sw_from_bytes(
     bytes: [u8],
     path_hint: str,
+    filter: typeo_container.StreamFilter = typeo_container.StreamFilter.All,
+    options: typeo_sw.ParseOptions = typeo_sw.ParseOptions {},
 ) -> LoadedSw fails { typeo_core.ContainerError } {
-    let archive = typeo_container.open_container(bytes)?
+    let archive = typeo_container.open_container_filtered(bytes, filter)?
     let ole_diag = typeo_core.DiagnosticLog.new()
     let ole_props = typeo_container.extract_ole_property_sets_with_diag(archive, mut ole_diag)
     for d in ole_diag.entries_view() {
         archive.diagnostics.push(d.clone())
     }
-    let doc = typeo_sw.parse_document(archive, ole_props.view_of(), path_hint)
+    let doc = typeo_sw.parse_document_with_options(archive, ole_props.view_of(), path_hint, options)
     LoadedSw { archive: move archive, doc: move doc }
 }
 
@@ -59,12 +62,12 @@ priv fn close_read_map_quiet(move mm: std.ReadMap) {
     let _ = closed_ok
 }
 
-/// Loads a SOLIDWORKS file from `path`, reporting any I/O or container error with full details
-/// to stderr and returning `.None` on failure.
-priv fn load_sw_or_report(
+/// Opens only the container archive from `file` under `filter`, skipping SwDocument parsing.
+priv fn load_archive_filtered_or_report(
     cmd_name: str,
     file: std.path.OsPath,
-) -> Option<LoadedSw> needs { std.sys.Fs, std.sys.Stdio } {
+    filter: typeo_container.StreamFilter,
+) -> Option<typeo_core.ContainerArchive> needs { std.sys.Fs, std.sys.Stdio } {
     let display_path = file.display_safe()
     let mapped_opt: Option<std.ReadMap> = try {
         .Some(std.sys.Fs.mmap_ro_os(file)?)
@@ -80,7 +83,7 @@ priv fn load_sw_or_report(
     if move mapped_opt is .Some(mm) {
         defer close_read_map_quiet(move mm)
         return try {
-            .Some(load_sw_from_bytes(mm.view_of(), display_path)?)
+            .Some(typeo_container.open_container_filtered(mm.view_of(), filter)?)
         } catch {
             e => {
                 std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
@@ -97,7 +100,56 @@ priv fn load_sw_or_report(
         },
     }
     try {
-        .Some(load_sw_from_bytes(raw.view_of(), display_path)?)
+        .Some(typeo_container.open_container_filtered(raw.view_of(), filter)?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
+            .None
+        },
+    }
+}
+
+/// Loads a SOLIDWORKS file from `file` under explicit `filter` and `options`, reporting any
+/// I/O or container error to stderr.
+priv fn load_sw_filtered_or_report(
+    cmd_name: str,
+    file: std.path.OsPath,
+    filter: typeo_container.StreamFilter,
+    options: typeo_sw.ParseOptions,
+) -> Option<LoadedSw> needs { std.sys.Fs, std.sys.Stdio } {
+    let display_path = file.display_safe()
+    let mapped_opt: Option<std.ReadMap> = try {
+        .Some(std.sys.Fs.mmap_ro_os(file)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound | .Denied | .IsDir | .NotDir {
+                std.sys.Stdio.eprintln("typeo ${cmd_name}: io error (${err_path}): ${kind.message()}")
+                return .None
+            }
+            .None
+        },
+    }
+    if move mapped_opt is .Some(mm) {
+        defer close_read_map_quiet(move mm)
+        return try {
+            .Some(load_sw_from_bytes(mm.view_of(), display_path, filter, options)?)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
+                .None
+            },
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_os(file)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            std.sys.Stdio.eprintln("typeo ${cmd_name}: io error (${err_path}): ${kind.message()}")
+            return .None
+        },
+    }
+    try {
+        .Some(load_sw_from_bytes(raw.view_of(), display_path, filter, options)?)
     } catch {
         e => {
             std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
@@ -324,8 +376,8 @@ pub fn format_inspect_human(r: InspectReport) -> str {
     out.to_str() ?? ""
 }
 
-/// Writes `bytes` to `out_path`, ensuring parent directories exist when needed.
-priv fn write_output_bytes(out_path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Writes owned `bytes` to `out_path` without copying, ensuring parent directories exist.
+priv fn write_output_vec(out_path: std.path.OsPath, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if out_path.parent() is .Some(parent_bytes) {
         if parent_bytes.len() > 0u64 {
             let parent_str = std.text.from_utf8_lossy(parent_bytes)
@@ -334,9 +386,14 @@ priv fn write_output_bytes(out_path: std.path.OsPath, bytes: [u8]) needs { std.s
             }
         }
     }
+    std.sys.Fs.write_os(out_path, bytes)?
+}
+
+/// Writes `bytes` to `out_path`, ensuring parent directories exist when needed.
+priv fn write_output_bytes(out_path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let b = std.bytes.Bytes.with_capacity(bytes.len())
     b.push_bytes(bytes)
-    std.sys.Fs.write_os(out_path, b.into_vec())?
+    write_output_vec(out_path, b.into_vec())?
 }
 
 /// Scales all coordinates, origins, radii, control points, and tolerances in `model` by `factor`.
@@ -608,7 +665,7 @@ pub fn decode_active_configuration(
                 fail e
             },
         }
-        if typeo_core.ascii_lower(src_name).ends_with("localbodies") {
+        if typeo_core.str_ends_with_ascii_ci(src_name, "localbodies") {
             imported.push(move decoded)
             imported_names.push(move src_name)
         } else {
@@ -616,40 +673,47 @@ pub fn decode_active_configuration(
         }
     }
 
-    let combined = partition.clone()
-    let k: u64 = 0u64
-    for body in move imported {
-        let overlap = body.vertex_overlap(partition)
-        let src_name = imported_names[k].clone()
-        k += 1u64
-        if overlap >= SUPERSEDED_OVERLAP {
-            diag.push(
-                typeo_core.Diagnostic.info(
-                    "parasolid.imported_body_superseded",
-                    "left out an imported body that later features edited",
-                ).with_stream(move src_name),
-            )
-            continue
+    if !imported.is_empty() {
+        let partition_keys = partition.sorted_vertex_keys()
+        let k: u64 = 0u64
+        for body in move imported {
+            let overlap = body.vertex_overlap_with_keys(partition_keys.view_of())
+            let src_name = imported_names[k].clone()
+            k += 1u64
+            if overlap >= SUPERSEDED_OVERLAP {
+                diag.push(
+                    typeo_core.Diagnostic.info(
+                        "parasolid.imported_body_superseded",
+                        "left out an imported body that later features edited",
+                    ).with_stream(move src_name),
+                )
+                continue
+            }
+            if overlap > 0.0f64 {
+                diag.push(
+                    typeo_core.Diagnostic.warn(
+                        "parasolid.imported_body_overlaps",
+                        "an imported body shares some vertices with a native body; both were kept",
+                    ).with_stream(move src_name),
+                )
+            }
+            merge_brep_models(mut partition, move body)
         }
-        if overlap > 0.0f64 {
-            diag.push(
-                typeo_core.Diagnostic.warn(
-                    "parasolid.imported_body_overlaps",
-                    "an imported body shares some vertices with a native body; both were kept",
-                ).with_stream(move src_name),
-            )
-        }
-        merge_brep_models(mut combined, move body)
     }
-    for d in combined.diagnostics.entries_view() {
+    for d in partition.diagnostics.entries_view() {
         diag.push(d.clone())
     }
-    combined
+    partition
 }
 
 /// Executes `typeo inspect`.
 pub fn run_inspect(file: std.path.OsPath, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(loaded) = load_sw_or_report("inspect", file) else { return 1u8 }
+    let .Some(loaded) = load_sw_filtered_or_report(
+        "inspect",
+        file,
+        typeo_container.StreamFilter.Inspect,
+        typeo_sw.ParseOptions {},
+    ) else { return 1u8 }
     let report = build_inspect_report(file.display_safe(), loaded.doc)
     let text = if json {
         let raw = std.json.encode(report)
@@ -675,21 +739,26 @@ pub fn run_streams(
     json: bool,
     dump: Option<std.path.OsPath>,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(loaded) = load_sw_or_report("streams", file) else { return 1u8 }
+    let filter = if dump is .Some(_) {
+        typeo_container.StreamFilter.All
+    } else {
+        typeo_container.StreamFilter.MetadataOnly
+    }
+    let .Some(archive) = load_archive_filtered_or_report("streams", file, filter) else { return 1u8 }
 
     if dump is .Some(dump_dir) {
         let root_str = dump_dir.to_str_lossy()
         let dumped: u64 = 0u64
         try {
             std.sys.Fs.make_dir_all(root_str)?
-            let entries = loaded.archive.entries_view()
+            let entries = archive.entries_view()
             for i in 0..entries.len() {
                 if !(entries[i].kind is .Stream) { continue }
                 let (parent_opt, dest) = build_safe_dump_path(dump_dir, entries[i].path, i)
                 if parent_opt is .Some(pdir) {
                     std.sys.Fs.make_dir_all(pdir)?
                 }
-                if loaded.archive.payload_at(i) is .Some(data) {
+                if archive.payload_at(i) is .Some(data) {
                     write_output_bytes(dest, data)?
                     dumped += 1u64
                 }
@@ -705,18 +774,18 @@ pub fn run_streams(
 
     if json {
         let entries_copy: Vec<typeo_core.StreamEntry> = []
-        for e in loaded.archive.entries_view() {
+        for e in archive.entries_view() {
             entries_copy.push(e.clone())
         }
         let diag_copy: Vec<typeo_core.Diagnostic> = []
-        for d in loaded.archive.diagnostics.entries_view() {
+        for d in archive.diagnostics.entries_view() {
             diag_copy.push(d.clone())
         }
         let rep = StreamListReport {
             file_path: file.display_safe(),
-            container_kind: loaded.archive.kind,
-            stream_count: loaded.archive.stream_count(),
-            storage_count: loaded.archive.storage_count(),
+            container_kind: archive.kind,
+            stream_count: archive.stream_count(),
+            storage_count: archive.storage_count(),
             entries: move entries_copy,
             diagnostics: move diag_copy,
         }
@@ -732,8 +801,8 @@ pub fn run_streams(
         }
     } else {
         let out = std.bytes.Bytes.with_capacity(1024u64)
-        out.push_str("Container: ${container_kind_label(loaded.archive.kind)} (${loaded.archive.stream_count()} streams, ${loaded.archive.storage_count()} storages)\n")
-        for e in loaded.archive.entries_view() {
+        out.push_str("Container: ${container_kind_label(archive.kind)} (${archive.stream_count()} streams, ${archive.storage_count()} storages)\n")
+        for e in archive.entries_view() {
             let kind_str = match e.kind {
                 .Stream => if e.compressed { "stream[z]" } else { "stream   " },
                 .Storage => "storage  ",
@@ -756,7 +825,12 @@ pub fn run_streams(
 
 /// Executes `typeo thumb`.
 pub fn run_thumb(file: std.path.OsPath, out_path: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(loaded) = load_sw_or_report("thumb", file) else { return 1u8 }
+    let .Some(loaded) = load_sw_filtered_or_report(
+        "thumb",
+        file,
+        typeo_container.StreamFilter.Thumbnail,
+        typeo_sw.ParseOptions { need_thumbnail: true, need_bom: false, need_parasolid: false, need_scene: false },
+    ) else { return 1u8 }
     let .Some(thumb) = loaded.doc.thumbnail else {
         std.sys.Stdio.eprintln("typeo thumb: no embedded PreviewPNG or Preview thumbnail found in ${file.display_safe()}")
         return 1u8
@@ -779,7 +853,12 @@ pub fn run_bom(
     format: BomFormat,
     out_opt: Option<std.path.OsPath>,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(loaded) = load_sw_or_report("bom", file) else { return 1u8 }
+    let .Some(loaded) = load_sw_filtered_or_report(
+        "bom",
+        file,
+        typeo_container.StreamFilter.Bom,
+        typeo_sw.ParseOptions { need_thumbnail: false, need_bom: true, need_parasolid: false, need_scene: false },
+    ) else { return 1u8 }
     let text = match format {
         .Json => {
             let j = typeo_export.export_bom_json(loaded.doc.bom)
@@ -819,7 +898,12 @@ pub fn run_extract_xt(
         std.sys.Stdio.eprintln("typeo extract-xt: specify -o <OUT> and/or --all-dir <DIR>")
         return 2u8
     }
-    let .Some(loaded) = load_sw_or_report("extract-xt", file) else { return 1u8 }
+    let .Some(loaded) = load_sw_filtered_or_report(
+        "extract-xt",
+        file,
+        typeo_container.StreamFilter.BRep,
+        typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: true, need_scene: false },
+    ) else { return 1u8 }
     if loaded.doc.parasolid_blobs.is_empty() {
         std.sys.Stdio.eprintln("typeo extract-xt: no embedded Parasolid XT blobs found in ${file.display_safe()}")
         return 1u8
@@ -876,7 +960,21 @@ pub fn run_convert(
             return 2u8
         }
     }
-    let .Some(loaded) = load_sw_or_report("convert", file) else { return 1u8 }
+    let (filter, parse_opts): (typeo_container.StreamFilter, typeo_sw.ParseOptions) = match target {
+        .Step | .Ap242 | .Ap214 | .Xb => (
+            typeo_container.StreamFilter.BRep,
+            typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: true, need_scene: false },
+        ),
+        .Glb | .Stl | .Obj => (
+            typeo_container.StreamFilter.Scene,
+            typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: false, need_scene: true },
+        ),
+        .Json => (
+            typeo_container.StreamFilter.Inspect,
+            typeo_sw.ParseOptions {},
+        ),
+    }
+    let .Some(loaded) = load_sw_filtered_or_report("convert", file, filter, parse_opts) else { return 1u8 }
 
     let diag = typeo_core.DiagnosticLog.new()
     for d in loaded.doc.diagnostics.entries_view() {
@@ -950,7 +1048,7 @@ pub fn run_convert(
             }
             emit_diagnostics_stderr(diag)
             try {
-                write_output_bytes(out_path, glb.view_of())?
+                write_output_vec(out_path, move glb)?
             } catch {
                 std.sys.IoError { kind, path } => {
                     std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
@@ -972,7 +1070,7 @@ pub fn run_convert(
             }
             emit_diagnostics_stderr(diag)
             try {
-                write_output_bytes(out_path, stl.view_of())?
+                write_output_vec(out_path, move stl)?
             } catch {
                 std.sys.IoError { kind, path } => {
                     std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
