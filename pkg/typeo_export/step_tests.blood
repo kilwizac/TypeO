@@ -930,3 +930,10 @@ test "STEP handles non-uniform body transforms per-frame and rejects distorted a
     assert step_el.contains(",15.0,.F.)")
 }
 
+test "STEP uncertainty covers small edge tolerances but one loose edge cannot raise it past 0.005 mm" {
+    let model = make_box_100x50x25()
+    model.edges[0].tolerance = 0.002f64
+    assert export_step(model, StepOptions {})?.contains("LENGTH_MEASURE(0.002)")
+    model.edges[0].tolerance = 0.0677f64
+    assert export_step(model, StepOptions {})?.contains("LENGTH_MEASURE(0.005)")
+}

@@ -21,6 +21,7 @@ priv struct BrepCtx {
     vertex_slots: Vec<u32>
     edge_slots: Vec<u32>
     surface_slots: Vec<u32>
+    flipped_surfaces: Vec<bool>
     active_surfaces: Vec<u32>
     curve3d_slots: Vec<u64>
     curve2d_slots: Vec<u32>
@@ -48,6 +49,7 @@ priv fn brep_ctx_new(node_count: u64) -> BrepCtx {
         vertex_slots: Vec.filled(node_count, 0u32),
         edge_slots: Vec.filled(node_count, 0u32),
         surface_slots: Vec.filled(node_count, 0u32),
+        flipped_surfaces: Vec.filled(node_count, false),
         active_surfaces: [],
         curve3d_slots: Vec.filled(node_count, 0u64),
         curve2d_slots: Vec.filled(node_count, 0u32),
@@ -90,6 +92,24 @@ priv fn BrepCtx.set_surface(mut ctx: BrepCtx, doc: XtDocument, idx: u32, id: typ
     if doc.node_slot(idx) is .Some(slot) {
         ctx.surface_slots[slot] = id.index + 1u32
     }
+}
+
+/// Records that the converted surface's normal points against Parasolid's natural normal.
+priv fn BrepCtx.set_surface_flipped(mut ctx: BrepCtx, doc: XtDocument, idx: u32) {
+    if doc.node_slot(idx) is .Some(slot) {
+        ctx.flipped_surfaces[slot] = true
+    }
+}
+
+priv fn BrepCtx.is_surface_flipped(ctx: BrepCtx, doc: XtDocument, idx: u32) -> bool {
+    let .Some(slot) = doc.node_slot(idx) else { return false }
+    ctx.flipped_surfaces[slot]
+}
+
+/// A face's sense against the converted surface: Parasolid's sense, turned over for a flipped surface.
+priv fn BrepCtx.effective_surface_sense(ctx: BrepCtx, doc: XtDocument, idx: u32, sense: u8) -> u8 {
+    if !ctx.is_surface_flipped(doc, idx) { return sense }
+    if sense == '-' { '+' } else { '-' }
 }
 
 priv fn BrepCtx.get_curve3d(ctx: BrepCtx, doc: XtDocument, idx: u32) -> Option<(typeo_core.Curve3DId, u8)> {
@@ -315,18 +335,28 @@ priv fn conic_point_at(
     origin.add(x_dir.scale(ra * ct)).add(y_dir.scale(rb * st))
 }
 
+/// The half `[t0, t0 + pi]` of a spun conic that connects its two poles on the revolution axis.
+priv struct SpunHalfConic {
+    frame: typeo_core.Axis2Placement3D
+    y_dir: typeo_core.Vec3
+    ra: f64
+    rb: f64
+    axis: typeo_core.Vec3
+    t0: f64
+    sense: u8
+    circular: bool
+}
+
 /// When a `SPUN_SURF` revolves a full `CIRCLE` or `ELLIPSE` whose plane contains the revolution
 /// axis and whose center lies on that axis, revolving the entire 360-degree conic double-covers
-/// and self-intersects across the poles. Trims it to an exact 2-span rational quadratic B-spline
-/// half-meridian `[t0, t0 + pi]` connecting the two axis poles cleanly.
-priv fn try_spun_half_conic_profile(
+/// and self-intersects across the poles. Finds the half-meridian that covers the surface once.
+priv fn spun_half_conic(
     doc: XtDocument,
     spun_node: view XtNode,
     prof_idx: u32,
     base_mm: typeo_core.Vec3,
     axis_raw: typeo_core.Vec3,
-    mut ctx: BrepCtx,
-) -> Option<(typeo_core.Curve3DId, u8)> {
+) -> Option<SpunHalfConic> {
     let pnode = doc.node_view(prof_idx)?
     if pnode.node_type != NT_CIRCLE && pnode.node_type != NT_ELLIPSE {
         return .None
@@ -398,15 +428,36 @@ priv fn try_spun_half_conic_profile(
         }
     }
 
-    let p0 = conic_point_at(frame.origin, x_dir, y_dir, ra, rb, t0)
-    let p2 = conic_point_at(frame.origin, x_dir, y_dir, ra, rb, t0 + 0.5f64 * std.f64.PI)
-    let p4 = conic_point_at(frame.origin, x_dir, y_dir, ra, rb, t0 + std.f64.PI)
-    let v_eq = p2.sub(frame.origin)
+    .Some(SpunHalfConic { frame, y_dir, ra, rb, axis: axis_u, t0, sense: eff_sense, circular: pnode.node_type == NT_CIRCLE })
+}
+
+priv fn SpunHalfConic.point_at(h: SpunHalfConic, t: f64) -> typeo_core.Vec3 {
+    conic_point_at(h.frame.origin, h.frame.ref_direction, h.y_dir, h.ra, h.rb, t)
+}
+
+/// The sphere swept by a circular half-meridian, and whether its outward normal opposes
+/// Parasolid's natural normal `profile' x (axis x r)`.
+priv fn SpunHalfConic.sphere(h: SpunHalfConic) -> (typeo_core.Surface, bool) {
+    let equator = h.point_at(h.t0 + 0.5f64 * std.f64.PI).sub(h.frame.origin)
+    let along_axis = h.frame.axis.cross(equator).dot(h.axis) > 0.0f64
+    let sphere = typeo_core.Surface.Sphere {
+        frame: typeo_core.Axis2Placement3D { origin: h.frame.origin, axis: h.axis, ref_direction: equator.scale(1.0f64 / h.ra) },
+        radius: h.ra,
+    }
+    (sphere, along_axis != (h.sense == '-'))
+}
+
+/// Adds the half-meridian as an exact 2-span rational quadratic B-spline.
+priv fn SpunHalfConic.add_profile(h: SpunHalfConic, mut ctx: BrepCtx) -> typeo_core.Curve3DId {
+    let p0 = h.point_at(h.t0)
+    let p2 = h.point_at(h.t0 + 0.5f64 * std.f64.PI)
+    let p4 = h.point_at(h.t0 + std.f64.PI)
+    let v_eq = p2.sub(h.frame.origin)
     let p1 = p0.add(v_eq)
     let p3 = p4.add(v_eq)
     let w_mid: f64 = 0.7071067811865476f64
 
-    let cid = ctx.model.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+    ctx.model.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
         degree: 2u32,
         control_points: [p0, p1, p2, p3, p4],
         weights: [1.0f64, w_mid, 1.0f64, w_mid, 1.0f64],
@@ -415,7 +466,6 @@ priv fn try_spun_half_conic_profile(
         closed: false,
         rational: true,
     })
-    .Some((cid, eff_sense))
 }
 
 /// Converts a Parasolid surface node into `BRepModel.surfaces` (deduplicated & recursion-capped).
@@ -433,7 +483,7 @@ priv fn convert_surface(
     }
     let surf_sense = sense_byte(node)
     if ctx.get_surface(doc, surf_idx) is .Some(existing) {
-        return (existing, surf_sense)
+        return (existing, ctx.effective_surface_sense(doc, surf_idx, surf_sense))
     }
     if depth >= MAX_RECURSION_DEPTH {
         ctx.model.diagnostics.push(
@@ -588,11 +638,13 @@ priv fn convert_surface(
             let basis_res = try convert_surface(doc, basis_idx, depth + 1u64, mut ctx)
             let _ = ctx.active_surfaces.pop() ?? 0u32
             let (basis_id, _) = basis_res?
+            let basis_flipped = ctx.is_surface_flipped(doc, basis_idx)
+            if basis_flipped { ctx.set_surface_flipped(doc, surf_idx) }
             if eff_mm == 0.0f64 {
                 ctx.set_surface(doc, surf_idx, basis_id)
-                return (basis_id, surf_sense)
+                return (basis_id, ctx.effective_surface_sense(doc, surf_idx, surf_sense))
             }
-            typeo_core.Surface.Offset { basis: basis_id, distance: eff_mm }
+            typeo_core.Surface.Offset { basis: basis_id, distance: if basis_flipped { -eff_mm } else { eff_mm } }
         } else {
             let reason: str = if basis_idx == surf_idx || ctx.is_surface_active(basis_idx) {
                 "cyclic OFFSET_SURF basis reference"
@@ -614,15 +666,22 @@ priv fn convert_surface(
         let prof_idx = node.ptr("profile")
         let base_mm = (node.vec3("base") ?? typeo_core.VEC3_ZERO).scale(M_TO_MM)
         let axis = node.vec3("axis") ?? typeo_core.VEC3_Z
-        let (profile, csense): (typeo_core.Curve3DId, u8) = match try_spun_half_conic_profile(doc, node, prof_idx, base_mm, axis, mut ctx) {
-            .Some(pair) => pair,
-            .None => convert_curve_3d(doc, prof_idx, depth + 1u64, mut ctx)?,
-        }
-        // Parasolid's normal is `profile' x (axis x r)`, the opposite of `Surface.Revolution`.
-        typeo_core.Surface.Revolution {
-            profile,
-            origin: base_mm,
-            axis: if csense == '-' { axis } else { axis.neg() },
+        let half = spun_half_conic(doc, node, prof_idx, base_mm, axis)
+        if half is .Some(h) && h.circular {
+            let (sphere, flipped) = h.sphere()
+            if flipped { ctx.set_surface_flipped(doc, surf_idx) }
+            sphere
+        } else {
+            let (profile, csense): (typeo_core.Curve3DId, u8) = match half {
+                .Some(h) => (h.add_profile(mut ctx), h.sense),
+                .None => convert_curve_3d(doc, prof_idx, depth + 1u64, mut ctx)?,
+            }
+            // Parasolid's normal is `profile' x (axis x r)`, the opposite of `Surface.Revolution`.
+            typeo_core.Surface.Revolution {
+                profile,
+                origin: base_mm,
+                axis: if csense == '-' { axis } else { axis.neg() },
+            }
         }
     } else if node.node_type == NT_BLENDED_EDGE {
         if fit_blended_edge_surface(doc, mut ctx.blend_cache, surf_idx) is .Some(fitted) {
@@ -653,7 +712,7 @@ priv fn convert_surface(
 
     let id = ctx.model.add_surface(move surf)
     ctx.set_surface(doc, surf_idx, id)
-    (id, surf_sense)
+    (id, ctx.effective_surface_sense(doc, surf_idx, surf_sense))
 }
 
 /// Converts an `SP_CURVE` (`137`) node's 2D UV `B_CURVE` into `BRepModel.curves_2d`.

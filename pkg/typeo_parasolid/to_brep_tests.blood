@@ -1998,6 +1998,67 @@ test "axis-crossing SPUN_SURF over full ellipse trims profile to non-self-crossi
     assert (std.f64.hypot(control_points[2].x, control_points[2].y) - 20.0f64).abs() < 1.0e-6f64
 }
 
+priv fn emit_spun_circle(mut b: XtBuilder, curve_sense: u8, pref_x: f64) {
+    // Circle of radius 10 mm in the XZ plane around (0, 0, 2) mm, spun around Z.
+    xt_begin_node(mut b, NT_SPUN_SURF, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_ptr(mut b, 51u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, -0.008f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.012f64)
+    xt_f64(mut b, 0.0f64)
+    xt_f64(mut b, 1.0f64)
+    xt_vec3(mut b, pref_x, 0.0f64, 0.0f64)
+    xt_f64(mut b, 1.0f64)
+    emit_circle(mut b, 51u32, curve_sense, 0.0f64, 0.0f64, 0.002f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.01f64)
+}
+
+test "SPUN_SURF over a circle centered on the axis becomes a SPHERE that keeps Parasolid's face sense" {
+    let senses: Vec<u8> = ['+', '-']
+    for curve_sense in senses {
+        for pref_x in [1.0f64, -1.0f64] {
+            let b = begin_sheet_face()
+            emit_spun_circle(mut b, curve_sense, pref_x)
+            let bytes = xt_finish(move b)
+            let doc = parse_xt(bytes.view_of())?
+            let model = decode_xt_to_brep(bytes.view_of())?
+            let .Sphere { frame, radius } = model.surfaces[0] else { assert false; return }
+            assert frame.origin.dist(typeo_core.Vec3.new(0.0f64, 0.0f64, 2.0f64)) < 1.0e-9f64
+            assert (radius - 10.0f64).abs() < 1.0e-9f64
+            assert frame.axis.dot(frame.ref_direction).abs() < 1.0e-12f64
+            assert model.curves_3d.is_empty() && model.validate().is_empty()
+
+            // The evaluated Parasolid normal on the chosen half decides whether the face is turned over.
+            let .Some(spun) = SurfEval.from_xt(doc, 50u32) else { assert false; return }
+            let found: bool = false
+            for u in [0.0f64, std.f64.PI] {
+                let .Some((pt, n)) = spun.point_and_natural_normal(doc, u, 0.0f64) else { assert false; return }
+                if pt.x * pref_x > 0.0f64 {
+                    found = true
+                    assert model.faces[0].same_sense == (n.dot(pt.sub(frame.origin)) > 0.0f64)
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "OFFSET_SURF over a turned-over sphere offsets toward Parasolid's normal" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 0u32, 2u32, 60u32, '+')
+    emit_offset_surf(mut b, 60u32, '+', 50u32, 0.001f64)
+    emit_spun_circle(mut b, '-', 1.0f64)
+    let model = finish_sheet_face(move b)?
+    // The reversed circle points the Parasolid normal inward, so +1 mm shrinks the 10 mm sphere.
+    assert !model.faces[0].same_sense
+    let .Offset { basis, distance } = model.surfaces[model.faces[0].surface.to_u64()] else { assert false; return }
+    assert model.surfaces[basis.to_u64()] is .Sphere { .. }
+    assert (distance + 1.0f64).abs() < 1.0e-9f64
+}
+
 test "clamp_nurbs_curve_3d subdivides extreme tiny-weight rational quadratic with exact C1 geometry" {
     // Near-180-deg rational quadratic semicircle approximation: w1 = 0.001, middle pole at y = 10000mm.
     let w1 = 0.001f64
