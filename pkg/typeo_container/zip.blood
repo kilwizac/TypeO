@@ -42,22 +42,35 @@ priv fn decode_zip_entry(
     usz: u64,
     payload: [u8],
     max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    mut total_extracted: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
 ) -> Vec<u8> fails { typeo_core.ContainerError } {
     if usz > max_stream_bytes {
         fail typeo_core.ContainerError.LimitExceeded {
             detail: "ZIP entry '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
         }
     }
+    let remaining_archive = max_archive_bytes - total_extracted
+    if usz > remaining_archive {
+        fail typeo_core.ContainerError.LimitExceeded {
+            detail: "ZIP archive cumulative size exceeds limit ${max_archive_bytes} at entry '${name}'",
+        }
+    }
+    let effective_cap = std.num.min<u64>(max_stream_bytes, remaining_archive)
     let data: Vec<u8> = if method == ZIP_METHOD_STORE {
-        if payload.len() > max_stream_bytes {
+        if payload.len() > effective_cap {
             fail typeo_core.ContainerError.LimitExceeded { detail: "ZIP stored entry '${name}' exceeds limit" }
         }
         let b = std.bytes.Bytes.with_capacity(payload.len())
         b.push_bytes(payload)
         b.into_vec()
     } else if method == ZIP_METHOD_DEFLATE {
+        let out_buf: Vec<u8> = Vec.with_capacity(usz)
+        let opts = std.compress.deflate.Options { max_out: effective_cap, size_hint: usz }
         try {
-            std.compress.deflate.inflate_raw(payload, max_stream_bytes)?
+            let _ = std.compress.deflate.inflate_with_scratch_into(payload, opts, mut scratch, mut out_buf)?
+            move out_buf
         } catch {
             std.compress.deflate.Error.OutputTooLarge => {
                 fail typeo_core.ContainerError.LimitExceeded { detail: "ZIP deflated entry '${name}' exceeded zip-bomb cap" }
@@ -89,13 +102,17 @@ priv fn decode_zip_entry(
             actual: actual_crc,
         }
     }
+    total_extracted += usz
     data
 }
 
-/// Unpacks a ZIP / OPC container via its Central Directory (falling back to Local File Headers).
-pub fn parse_zip_opc(
+/// Unpacks a ZIP / OPC container with explicit per-stream and cumulative archive byte caps and
+/// stream payload filter.
+priv fn parse_zip_opc_with_archive_limit(
     bytes: [u8],
     max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    filter: StreamFilter,
 ) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
     if !is_zip_magic(bytes) {
         fail typeo_core.ContainerError.BadMagic
@@ -104,6 +121,8 @@ pub fn parse_zip_opc(
     let seed_hi = if bytes.len() >= 16u64 { std.bytes.load_u64_le(bytes, 8u64) } else { 0u64 }
     let archive = typeo_core.ContainerArchive.new_seeded(typeo_core.ContainerKind.ModernSw, seed_lo, seed_hi)
     archive.diagnostics.info("container.zip_opc", "detected ZIP/OPC container; unpacking entries")
+    let total_extracted: u64 = 0u64
+    let scratch = std.compress.deflate.InflateScratch.new()
 
     if find_zip_eocd(bytes) is .Some(eocd_pos) {
         let total_entries = std.bytes.load_u16_le(bytes, eocd_pos + 10u64).to_u64()
@@ -137,6 +156,13 @@ pub fn parse_zip_opc(
                     let trimmed = std.text.from_utf8_lossy(bytes[at + 46u64..at + 46u64 + name_len - 1u64])
                     archive.add_storage(move trimmed)
                 }
+            } else if !stream_matches_filter(name, filter) {
+                if usz > max_stream_bytes {
+                    fail typeo_core.ContainerError.LimitExceeded {
+                        detail: "ZIP entry '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
+                    }
+                }
+                archive.add_stream_metadata(move name, usz, method == ZIP_METHOD_DEFLATE)
             } else {
                 if lfh_off > bytes.len() || bytes.len() - lfh_off < 30u64 {
                     fail typeo_core.ContainerError.OutOfBounds { offset: lfh_off, len: 30u64 }
@@ -157,6 +183,9 @@ pub fn parse_zip_opc(
                     usz,
                     bytes[data_off..data_off + csz],
                     max_stream_bytes,
+                    max_archive_bytes,
+                    mut total_extracted,
+                    mut scratch,
                 )?
                 archive.add_stream(move name, move data, method == ZIP_METHOD_DEFLATE)
             }
@@ -185,6 +214,13 @@ pub fn parse_zip_opc(
                 let trimmed = std.text.from_utf8_lossy(bytes[at + 30u64..at + 30u64 + name_len - 1u64])
                 archive.add_storage(move trimmed)
             }
+        } else if !stream_matches_filter(name, filter) {
+            if usz > max_stream_bytes {
+                fail typeo_core.ContainerError.LimitExceeded {
+                    detail: "ZIP entry '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
+                }
+            }
+            archive.add_stream_metadata(move name, usz, method == ZIP_METHOD_DEFLATE)
         } else {
             let data = decode_zip_entry(
                 name,
@@ -193,10 +229,21 @@ pub fn parse_zip_opc(
                 usz,
                 bytes[data_off..data_off + csz],
                 max_stream_bytes,
+                max_archive_bytes,
+                mut total_extracted,
+                mut scratch,
             )?
             archive.add_stream(move name, move data, method == ZIP_METHOD_DEFLATE)
         }
         at = data_off + csz
     }
     archive
+}
+
+/// Unpacks a ZIP / OPC container via its Central Directory (falling back to Local File Headers).
+pub fn parse_zip_opc(
+    bytes: [u8],
+    max_stream_bytes: u64,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    parse_zip_opc_with_archive_limit(bytes, max_stream_bytes, default_archive_cap(max_stream_bytes), StreamFilter.All)?
 }

@@ -78,6 +78,24 @@ pub fn TriMesh.new(move name: str) -> TriMesh {
     TriMesh { name }
 }
 
+/// Creates a [[TriMesh]] with pre-allocated buffers for `vertex_cap` vertices, optional normals,
+/// `index_cap` triangle indices, and `span_cap` face spans.
+pub fn TriMesh.with_capacity(
+    move name: str,
+    vertex_cap: u64,
+    has_normals: bool,
+    index_cap: u64,
+    span_cap: u64,
+) -> TriMesh {
+    TriMesh {
+        name,
+        positions: Vec.with_capacity(vertex_cap * 3u64),
+        normals: if has_normals { Vec.with_capacity(vertex_cap * 3u64) } else { [] },
+        indices: Vec.with_capacity(index_cap),
+        face_spans: Vec.with_capacity(span_cap),
+    }
+}
+
 pub fn TriMesh.vertex_count(m: TriMesh) -> u64 {
     m.positions.len() / 3u64
 }

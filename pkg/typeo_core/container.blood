@@ -98,7 +98,11 @@ pub fn ContainerArchive.with_sip_key(kind: ContainerKind, key: std.crypto.SipKey
 pub fn ContainerArchive.add_entry(mut a: ContainerArchive, move entry: StreamEntry, move data: Vec<u8>) {
     let norm_path = normalize_stream_path(entry.path)
     let lower_path = ascii_lower(norm_path)
-    let actual_size = if entry.kind is .Stream { data.len() } else { entry.size }
+    let actual_size = if entry.kind is .Stream {
+        if data.is_empty() && entry.size > 0u64 { entry.size } else { data.len() }
+    } else {
+        entry.size
+    }
     let stored = StreamEntry {
         path: norm_path.clone(),
         size: actual_size,
@@ -125,6 +129,20 @@ pub fn ContainerArchive.add_stream(mut a: ContainerArchive, move path: str, move
     a.add_entry(
         StreamEntry { path, size: sz, compressed, kind: StreamEntryKind.Stream },
         move data,
+    )
+}
+
+/// Registers a `Stream` entry's path, declared uncompressed size, and compression flag without
+/// retaining its payload bytes (used for metadata-only listings and filtered extraction).
+pub fn ContainerArchive.add_stream_metadata(
+    mut a: ContainerArchive,
+    move path: str,
+    declared_size: u64,
+    compressed: bool,
+) {
+    a.add_entry(
+        StreamEntry { path, size: declared_size, compressed, kind: StreamEntryKind.Stream },
+        [],
     )
 }
 
@@ -193,12 +211,13 @@ pub fn ContainerArchive.get_entry_ci(a: ContainerArchive, path: str) -> Option<v
     a.entries.get_view(idx)
 }
 
-/// Returns a zero-copy `[u8]` slice of a stream's bytes by exact path, or `.None` if absent or
-/// not a stream.
+/// Returns a zero-copy `[u8]` slice of a stream's bytes by exact path, or `.None` if absent,
+/// not a stream, or registered as metadata-only (payload skipped by filter).
 pub fn ContainerArchive.get_bytes(a: ContainerArchive, path: str) -> Option<[u8]> {
     let norm = normalize_stream_path(path)
     let .Some(idx) = a.exact_index.get_cloned_str(norm) else { return .None }
     if !(a.entries[idx].kind is .Stream) { return .None }
+    if a.entries[idx].size > 0u64 && a.payloads[idx].is_empty() { return .None }
     .Some(a.payloads[idx].view_of())
 }
 
@@ -207,12 +226,14 @@ pub fn ContainerArchive.get_bytes_ci(a: ContainerArchive, path: str) -> Option<[
     let key = ascii_lower(normalize_stream_path(path))
     let .Some(idx) = a.lower_index.get_cloned_str(key) else { return .None }
     if !(a.entries[idx].kind is .Stream) { return .None }
+    if a.entries[idx].size > 0u64 && a.payloads[idx].is_empty() { return .None }
     .Some(a.payloads[idx].view_of())
 }
 
 /// Returns a zero-copy `[u8]` slice for entry index `idx` (matching [[entries_view]] indices).
 pub fn ContainerArchive.payload_at(a: ContainerArchive, idx: u64) -> Option<[u8]> {
     if idx >= a.payloads.len() { return .None }
+    if a.entries[idx].size > 0u64 && a.payloads[idx].is_empty() { return .None }
     .Some(a.payloads[idx].view_of())
 }
 
@@ -230,10 +251,10 @@ pub fn ContainerArchive.find_by_prefix(a: ContainerArchive, prefix: str) -> Vec<
 
 /// Returns all entry paths matching `prefix` ASCII case-insensitively.
 pub fn ContainerArchive.find_by_prefix_ci(a: ContainerArchive, prefix: str) -> Vec<str> {
-    let lower_pre = ascii_lower(normalize_stream_path(prefix))
+    let norm = normalize_stream_path(prefix)
     let out: Vec<str> = []
     for e in a.entries {
-        if ascii_lower(e.path).starts_with(lower_pre) {
+        if str_starts_with_ascii_ci(e.path, norm) {
             out.push(e.path.clone())
         }
     }

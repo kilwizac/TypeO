@@ -401,6 +401,30 @@ pub fn read_mfc_utf16_at(bytes: [u8], pos: u64) -> Option<(str, u64)> {
     .Some((move text, start + byte_len))
 }
 
+/// Zero-allocation O(1) check whether `units` ends with `.sldprt`, `.sldasm`, or `.slddrw` (ASCII CI).
+priv fn utf16_ends_with_sw_ext(units: [u16]) -> bool {
+    let n = units.len()
+    if n < 7u64 { return false }
+    let base = n - 7u64
+    let u0 = units[base]
+    let u1 = units[base + 1u64]
+    let u2 = units[base + 2u64]
+    let u3 = units[base + 3u64]
+    let u4 = units[base + 4u64]
+    let u5 = units[base + 5u64]
+    let u6 = units[base + 6u64]
+    if u0 != 0x002Eu16 { return false }
+    if (u1 | 0x20u16) != 0x0073u16 || (u2 | 0x20u16) != 0x006Cu16 || (u3 | 0x20u16) != 0x0064u16 {
+        return false
+    }
+    let c4 = u4 | 0x20u16
+    let c5 = u5 | 0x20u16
+    let c6 = u6 | 0x20u16
+    (c4 == 0x0070u16 && c5 == 0x0072u16 && c6 == 0x0074u16)
+        || (c4 == 0x0061u16 && c5 == 0x0073u16 && c6 == 0x006Du16)
+        || (c4 == 0x0064u16 && c5 == 0x0072u16 && c6 == 0x0077u16)
+}
+
 /// Scans binary stream bytes (`ExternalReferences` / `ReferenceData`) for UTF-16LE Windows
 /// drive paths (`C:\...`), UNC paths (`\\server\...`), and MFC-prefixed `.SLD*` paths.
 pub fn scan_external_refs_binary(bytes: [u8]) -> Vec<str> {
@@ -429,6 +453,7 @@ pub fn scan_external_refs_binary(bytes: [u8]) -> Vec<str> {
 
     // Pass 2: Raw UTF-16LE Windows drive (`[A-Za-z]:\`) or UNC (`\\`) paths ending in `.sld*`
     let p: u64 = 0u64
+    let units: Vec<u16> = Vec.with_capacity(128u64)
     while p + 12u64 <= n {
         let is_drive = ((bytes[p] >= 'A' && bytes[p] <= 'Z') || (bytes[p] >= 'a' && bytes[p] <= 'z'))
             && bytes[p + 1u64] == 0u8
@@ -439,23 +464,21 @@ pub fn scan_external_refs_binary(bytes: [u8]) -> Vec<str> {
             && bytes[p + 4u64] >= 0x21u8 && bytes[p + 5u64] == 0u8
 
         if is_drive || is_unc {
-            let units: Vec<u16> = []
+            units.truncate(0u64)
             let q = p
             while q + 2u64 <= n && units.len() < 512u64 {
                 let u = std.bytes.load_u16_le(bytes, q)
                 if u < 0x0020u16 || u == 0xFFFFu16 || u == 0xFFFEu16 { break }
                 units.push(u)
                 q += 2u64
-                if units.len() >= 8u64 {
+                if units.len() >= 8u64 && utf16_ends_with_sw_ext(units.view_of()) {
                     let cand = std.utf16.utf16_to_utf8_lossy(units.view_of())
-                    if is_sw_cad_path(cand) {
-                        let key = typeo_core.ascii_lower(cand)
-                        if !seen.contains_str(key) {
-                            seen.insert(move key, 1u8)
-                            out.push(move cand)
-                        }
-                        break
+                    let key = typeo_core.ascii_lower(cand)
+                    if !seen.contains_str(key) {
+                        seen.insert(move key, 1u8)
+                        out.push(move cand)
                     }
+                    break
                 }
             }
             p = if q > p { q } else { p + 2u64 }

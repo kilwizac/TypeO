@@ -84,57 +84,102 @@ pub fn export_stl_binary(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8> 
     w.resize(80u64, 0u8)
     w.push_u32_le(total_tris.to_u32())
 
+    let id_mat = typeo_core.Mat4.identity()
+    let scale_is_one = unit_scale == 1.0f64
+
     for inst in instances {
         let mi = inst.mesh_idx
-        let flipped = inst.world.determinant_3x3() < 0.0f64
+        let is_id = inst.world == id_mat
+        let flipped = !is_id && inst.world.determinant_3x3() < 0.0f64
+        let vcount = scene.meshes[mi].vertex_count()
         let tcount = scene.meshes[mi].triangle_count()
+
+        // Pre-transform, validate finiteness, and pack IEEE-754 f32 bits ONCE per unique vertex.
+        let pts_f64: Vec<f64> = Vec.with_capacity(vcount * 3u64)
+        let pts_bits: Vec<u32> = Vec.with_capacity(vcount * 3u64)
+        if is_id && scale_is_one {
+            for v in 0..vcount {
+                let b = v * 3u64
+                let px = scene.meshes[mi].positions[b]
+                let py = scene.meshes[mi].positions[b + 1u64]
+                let pz = scene.meshes[mi].positions[b + 2u64]
+                if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "non-finite transformed vertex in mesh $mi" }
+                }
+                pts_f64.push(px)
+                pts_f64.push(py)
+                pts_f64.push(pz)
+                pts_bits.push(px.to_f32().to_bits())
+                pts_bits.push(py.to_f32().to_bits())
+                pts_bits.push(pz.to_f32().to_bits())
+            }
+        } else if is_id {
+            for v in 0..vcount {
+                let b = v * 3u64
+                let px = scene.meshes[mi].positions[b] * unit_scale
+                let py = scene.meshes[mi].positions[b + 1u64] * unit_scale
+                let pz = scene.meshes[mi].positions[b + 2u64] * unit_scale
+                if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "non-finite transformed vertex in mesh $mi" }
+                }
+                pts_f64.push(px)
+                pts_f64.push(py)
+                pts_f64.push(pz)
+                pts_bits.push(px.to_f32().to_bits())
+                pts_bits.push(py.to_f32().to_bits())
+                pts_bits.push(pz.to_f32().to_bits())
+            }
+        } else {
+            for v in 0..vcount {
+                let b = v * 3u64
+                let r = typeo_core.Vec3.new(
+                    scene.meshes[mi].positions[b],
+                    scene.meshes[mi].positions[b + 1u64],
+                    scene.meshes[mi].positions[b + 2u64],
+                )
+                let p = inst.world.transform_point(r).scale(unit_scale)
+                if !p.is_finite() {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "non-finite transformed vertex in mesh $mi" }
+                }
+                pts_f64.push(p.x)
+                pts_f64.push(p.y)
+                pts_f64.push(p.z)
+                pts_bits.push(p.x.to_f32().to_bits())
+                pts_bits.push(p.y.to_f32().to_bits())
+                pts_bits.push(p.z.to_f32().to_bits())
+            }
+        }
+
         for t in 0..tcount {
             let i0 = scene.meshes[mi].indices[t * 3u64].to_u64()
-            let i1 = scene.meshes[mi].indices[t * 3u64 + 1u64].to_u64()
-            let i2 = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()
+            let raw1 = scene.meshes[mi].indices[t * 3u64 + 1u64].to_u64()
+            let raw2 = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()
+            let i1 = if flipped { raw2 } else { raw1 }
+            let i2 = if flipped { raw1 } else { raw2 }
+            let b0 = i0 * 3u64
+            let b1 = i1 * 3u64
+            let b2 = i2 * 3u64
 
-            let r0 = typeo_core.Vec3.new(
-                scene.meshes[mi].positions[i0 * 3u64],
-                scene.meshes[mi].positions[i0 * 3u64 + 1u64],
-                scene.meshes[mi].positions[i0 * 3u64 + 2u64],
-            )
-            let r1 = typeo_core.Vec3.new(
-                scene.meshes[mi].positions[i1 * 3u64],
-                scene.meshes[mi].positions[i1 * 3u64 + 1u64],
-                scene.meshes[mi].positions[i1 * 3u64 + 2u64],
-            )
-            let r2 = typeo_core.Vec3.new(
-                scene.meshes[mi].positions[i2 * 3u64],
-                scene.meshes[mi].positions[i2 * 3u64 + 1u64],
-                scene.meshes[mi].positions[i2 * 3u64 + 2u64],
-            )
-
-            let p0 = inst.world.transform_point(r0).scale(unit_scale)
-            let p1_raw = inst.world.transform_point(r1).scale(unit_scale)
-            let p2_raw = inst.world.transform_point(r2).scale(unit_scale)
-            let p1 = if flipped { p2_raw } else { p1_raw }
-            let p2 = if flipped { p1_raw } else { p2_raw }
-
-            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
-                fail typeo_core.ExportError.InvalidMesh { detail: "non-finite transformed vertex in mesh $mi" }
-            }
+            let p0 = typeo_core.Vec3.new(pts_f64[b0], pts_f64[b0 + 1u64], pts_f64[b0 + 2u64])
+            let p1 = typeo_core.Vec3.new(pts_f64[b1], pts_f64[b1 + 1u64], pts_f64[b1 + 2u64])
+            let p2 = typeo_core.Vec3.new(pts_f64[b2], pts_f64[b2 + 1u64], pts_f64[b2 + 2u64])
             let nrm = p1.sub(p0).cross(p2.sub(p0)).normalize() ?? typeo_core.VEC3_ZERO
 
             w.push_u32_le(nrm.x.to_f32().to_bits())
             w.push_u32_le(nrm.y.to_f32().to_bits())
             w.push_u32_le(nrm.z.to_f32().to_bits())
 
-            w.push_u32_le(p0.x.to_f32().to_bits())
-            w.push_u32_le(p0.y.to_f32().to_bits())
-            w.push_u32_le(p0.z.to_f32().to_bits())
+            w.push_u32_le(pts_bits[b0])
+            w.push_u32_le(pts_bits[b0 + 1u64])
+            w.push_u32_le(pts_bits[b0 + 2u64])
 
-            w.push_u32_le(p1.x.to_f32().to_bits())
-            w.push_u32_le(p1.y.to_f32().to_bits())
-            w.push_u32_le(p1.z.to_f32().to_bits())
+            w.push_u32_le(pts_bits[b1])
+            w.push_u32_le(pts_bits[b1 + 1u64])
+            w.push_u32_le(pts_bits[b1 + 2u64])
 
-            w.push_u32_le(p2.x.to_f32().to_bits())
-            w.push_u32_le(p2.y.to_f32().to_bits())
-            w.push_u32_le(p2.z.to_f32().to_bits())
+            w.push_u32_le(pts_bits[b2])
+            w.push_u32_le(pts_bits[b2 + 1u64])
+            w.push_u32_le(pts_bits[b2 + 2u64])
 
             w.push_u16_le(0u16)
         }

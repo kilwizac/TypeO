@@ -204,16 +204,76 @@ pub fn decode_rotated_utf16le(bytes: [u8], shift: u8) -> str {
     std.utf16.utf16_to_utf8_lossy(units.view_of())
 }
 
+/// Lowercases a single ASCII byte (`'A'..'Z'` -> `'a'..'z'`); non-ASCII bytes unchanged.
+@inline
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
 /// Returns an ASCII-lowercased copy of `s` (non-ASCII UTF-8 bytes preserved verbatim).
 pub fn ascii_lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
-        let b: u8 = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
+        out.push_byte(ascii_lower_byte(s.byte(i)))
     }
     out.to_str() ?? s.clone()
+}
+
+/// Zero-allocation ASCII case-insensitive equality check.
+pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check.
+pub fn str_starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen { return false }
+    for i in 0..plen {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive suffix check.
+pub fn str_ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let slen = s.len()
+    let xlen = suffix.len()
+    if slen < xlen { return false }
+    let base = slen - xlen
+    for i in 0..xlen {
+        if ascii_lower_byte(s.byte(base + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive substring check.
+pub fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 { return true }
+    if hlen < nlen { return false }
+    let first = ascii_lower_byte(needle.byte(0u64))
+    let limit = hlen - nlen + 1u64
+    for i in 0..limit {
+        if ascii_lower_byte(haystack.byte(i)) != first { continue }
+        let matched = for j in 1u64..nlen {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
 }

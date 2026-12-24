@@ -812,3 +812,231 @@ test "unsupported BLENDED_EDGE variants map to ProceduralApprox without silent d
     }
     assert warn_count == 5u64
 }
+
+test "self-intersecting lemon and apple torus projection stays on physical sheet" {
+    // Lemon torus: major R = -3mm, minor r = 5mm (axis Z). Physical sheet has ring = -3 + 5*cos(v) >= 0,
+    // poles at z = +-4mm, equator at radius 2mm (x=2, y=0, z=0).
+    let b = xt_builder_new()
+    xt_begin_node(mut b, NT_TORUS, .None, 10u32)
+    xt_common_geom(mut b, 10i32, '+')
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, -0.003f64)
+    xt_f64(mut b, 0.005f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    // Apple torus: major R = +2mm, minor r = 5mm (axis Z). Physical sheet has ring = 2 + 5*cos(v) >= 0,
+    // poles at z = +-sqrt(21) mm, equator at radius 7mm.
+    xt_begin_node(mut b, NT_TORUS, .None, 11u32)
+    xt_common_geom(mut b, 11i32, '+')
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 0.002f64)
+    xt_f64(mut b, 0.005f64)
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64)
+    let doc = parse_xt(xt_finish(move b).view_of())?
+
+    let .Some(s_lemon) = SurfEval.from_xt(doc, 10u32) else { assert false; return }
+    // Query near equator (x=4, y=0, z=0) -> projects to (2, 0, 0), outward normal +X, dist = 2.
+    let .Some(p_eq) = s_lemon.project_point(doc, typeo_core.Vec3.new(4.0f64, 0.0f64, 0.0f64)) else { assert false; return }
+    assert p_eq.point.approx_eq(typeo_core.Vec3.new(2.0f64, 0.0f64, 0.0f64), 1.0e-7f64)
+    assert p_eq.normal.approx_eq(typeo_core.VEC3_X, 1.0e-6f64)
+    // Query on axis above top pole (0, 0, 6) -> must project to pole (0, 0, 4) on physical sheet, NOT negative ring!
+    let .Some(p_pole) = s_lemon.project_point(doc, typeo_core.Vec3.new(0.0f64, 0.0f64, 6.0f64)) else { assert false; return }
+    assert p_pole.point.approx_eq(typeo_core.Vec3.new(0.0f64, 0.0f64, 4.0f64), 1.0e-5f64)
+
+    let .Some(s_apple) = SurfEval.from_xt(doc, 11u32) else { assert false; return }
+    let .Some(p_aeq) = s_apple.project_point(doc, typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64)) else { assert false; return }
+    assert p_aeq.point.approx_eq(typeo_core.Vec3.new(7.0f64, 0.0f64, 0.0f64), 1.0e-7f64)
+    // Query inside the apple dimple at (0, 0, 3): unconstrained circle projection falls on the
+    // unphysical negative-ring sheet, so physical projection must clamp to the pole at z = +sqrt(21).
+    let .Some(p_apole) = s_apple.project_point(doc, typeo_core.Vec3.new(0.0f64, 0.0f64, 3.0f64)) else { assert false; return }
+    assert (p_apole.point.z - 21.0f64.sqrt()).abs() < 1.0e-4f64
+    assert std.f64.hypot(p_apole.point.x, p_apole.point.y) < 1.0e-4f64
+}
+
+test "SP_CURVE on BLENDED_EDGE evaluates constant-u cross-section arc and varying-u curve" {
+    // Convex plane-plane blend between x=10mm and y=10mm, R=2mm, spine (8,8,z).
+    // Edge 96 is tolerant (curve=0) with fin SP_CURVE on BLENDED_EDGE 50 at constant u=0.020 (z=20mm),
+    // spanning from (10,8,20) to (8,10,20) along the R=2mm circular cross-section centered at (8,8,20).
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 100u32, 2u32, 50u32, '+')
+
+    emit_plane(mut b, 51u32, '+', 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 52u32, '+', 0.0f64, 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 53u32, '+', 0.008f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_blend_node(mut b, 50u32, '+', 'R', 51u32, 52u32, 53u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+
+    emit_point(mut b, 200u32, 0.010f64, 0.008f64, 0.0f64)
+    emit_point(mut b, 201u32, 0.010f64, 0.008f64, 0.020f64)
+    emit_point(mut b, 202u32, 0.008f64, 0.010f64, 0.020f64)
+    emit_point(mut b, 203u32, 0.008f64, 0.010f64, 0.0f64)
+    emit_vertex(mut b, 210u32, 200u32, 1.0e-6f64)
+    emit_vertex(mut b, 211u32, 201u32, 1.0e-6f64)
+    emit_vertex(mut b, 212u32, 202u32, 1.0e-6f64)
+    emit_vertex(mut b, 213u32, 203u32, 1.0e-6f64)
+
+    emit_line(mut b, 220u32, '+', 0.010f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 222u32, '+', 0.008f64, 0.010f64, 0.020f64, 0.0f64, 0.0f64, -1.0f64)
+    emit_circle(mut b, 223u32, '+', 0.008f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.002f64)
+
+    // 2D SP_CURVE 230 on BLENDED_EDGE 50: constant u=0.020, v in [0, 1] (linear 2D B_CURVE).
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 230u32)
+    xt_common_geom(mut b, 230i32, '+')
+    xt_ptr(mut b, 50u32)
+    xt_ptr(mut b, 231u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 1.0e-6f64)
+    xt_begin_node(mut b, NT_B_CURVE, .None, 231u32)
+    xt_common_geom(mut b, 231i32, '+')
+    xt_ptr(mut b, 232u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 232u32)
+    b.w.push_u16_be(1u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    b.w.push_u8(0u8)
+    xt_ptr(mut b, 233u32)
+    xt_ptr(mut b, 234u32)
+    xt_ptr(mut b, 235u32)
+    emit_bspline_vertices(mut b, 233u32, [0.020f64, 0.0f64, 0.020f64, 1.0f64])
+    emit_knot_mult(mut b, 234u32, [2i16, 2i16])
+    emit_knot_set(mut b, 235u32, [0.0f64, 1.0f64])
+
+    emit_loop(mut b, 100u32, 240u32, 10u32, 0u32)
+    emit_fin(mut b, 240u32, 100u32, 241u32, 243u32, 211u32, 0u32, 250u32, 0u32, '+')
+    emit_fin(mut b, 241u32, 100u32, 242u32, 240u32, 212u32, 0u32, 251u32, 230u32, '+')
+    emit_fin(mut b, 242u32, 100u32, 243u32, 241u32, 213u32, 0u32, 252u32, 0u32, '+')
+    emit_fin(mut b, 243u32, 100u32, 240u32, 242u32, 210u32, 0u32, 253u32, 0u32, '+')
+    emit_edge(mut b, 250u32, 240u32, 220u32, 1.0e-6f64)
+    emit_edge(mut b, 251u32, 241u32, 0u32,   1.0e-5f64)
+    emit_edge(mut b, 252u32, 242u32, 222u32, 1.0e-6f64)
+    emit_edge(mut b, 253u32, 243u32, 223u32, 1.0e-6f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    let .Some(cid) = model.edges[1].curve else { assert false; return }
+    let .Some(curve) = unwrap_curve_to_bspline(model, cid) else { assert false; return }
+    match curve {
+        .BSplineCurve { control_points, .. } => {
+            assert control_points.len() >= 9u64
+            let center = typeo_core.Vec3.new(8.0f64, 8.0f64, 20.0f64)
+            assert control_points[0].approx_eq(typeo_core.Vec3.new(10.0f64, 8.0f64, 20.0f64), 1.0e-5f64)
+            assert control_points[control_points.len() - 1u64].approx_eq(typeo_core.Vec3.new(8.0f64, 10.0f64, 20.0f64), 1.0e-5f64)
+            let mid = control_points[control_points.len() / 2u64]
+            assert (mid.dist(center) - 2.0f64).abs() < 1.0e-2f64
+            assert (mid.z - 20.0f64).abs() < 1.0e-5f64
+        },
+        _ => assert false,
+    }
+    assert !model.validate().has_errors()
+}
+
+test "subdiv_mid_is_valid rejects hairpins and branch jumps" {
+    let a = typeo_core.Vec3.new(0.0f64, 0.0f64, 0.0f64)
+    let b = typeo_core.Vec3.new(10.0f64, 0.0f64, 0.0f64)
+    let len = a.dist(b)
+    // Valid slightly curved midpoint near x=5, y=0.5.
+    assert subdiv_mid_is_valid(a, b, typeo_core.Vec3.new(5.0f64, 0.5f64, 0.0f64), len, 0.75f64)
+    // Hairpin / reversal behind endpoint a (x = -1).
+    assert !subdiv_mid_is_valid(a, b, typeo_core.Vec3.new(-1.0f64, 0.1f64, 0.0f64), len, 0.75f64)
+    // Endpoint slide (99% towards b).
+    assert !subdiv_mid_is_valid(a, b, typeo_core.Vec3.new(9.9f64, 0.0f64, 0.0f64), len, 0.75f64)
+    // Huge lateral branch jump (y = 12 > 0.75 * 10).
+    assert !subdiv_mid_is_valid(a, b, typeo_core.Vec3.new(5.0f64, 12.0f64, 0.0f64), len, 0.75f64)
+}
+
+test "closed periodic INTERSECTION blend spine produces bit-exact u_closed NURBS surface" {
+    // Full 360-deg closed fillet between cylinder (R=10mm) and plane (z=0) whose spine is an
+    // INTERSECTION (not a CIRCLE) between offset cylinder (R=12mm) and offset plane (z=2mm).
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 100u32, 2u32, 50u32, '+')
+
+    emit_cylinder(mut b, 40u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 41u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 42u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.012f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 43u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+    // Closed 9-point chart ring at r=12mm, z=2mm.
+    let ring_pts: Vec<typeo_core.Vec3> = []
+    for k in 0..9u64 {
+        let a = std.f64.TAU * k.to_f64() / 8.0f64
+        let (sa, ca) = a.sin_cos()
+        ring_pts.push(typeo_core.Vec3.new(0.012f64 * ca, 0.012f64 * sa, 0.002f64))
+    }
+    emit_chart_node(mut b, 44u32, 0.0001f64, ring_pts.view_of())
+    emit_intersection_node(mut b, 45u32, '+', 42u32, 43u32, 44u32, 0u32, 0u32)
+    emit_blend_node(mut b, 50u32, '+', 'R', 40u32, 41u32, 45u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+
+    // Two full-ring boundary loops (r=12 z=0 and r=10 z=2).
+    emit_circle(mut b, 60u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.012f64)
+    emit_circle(mut b, 61u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.010f64)
+    emit_point(mut b, 70u32, 0.012f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 71u32, 0.010f64, 0.0f64, 0.002f64)
+    emit_vertex(mut b, 72u32, 70u32, 1.0e-6f64)
+    emit_vertex(mut b, 73u32, 71u32, 1.0e-6f64)
+    emit_loop(mut b, 100u32, 80u32, 10u32, 101u32)
+    emit_loop(mut b, 101u32, 81u32, 10u32, 0u32)
+    emit_fin(mut b, 80u32, 100u32, 80u32, 80u32, 72u32, 0u32, 90u32, 0u32, '+')
+    emit_fin(mut b, 81u32, 101u32, 81u32, 81u32, 73u32, 0u32, 91u32, 0u32, '-')
+    emit_edge(mut b, 90u32, 80u32, 60u32, 1.0e-6f64)
+    emit_edge(mut b, 91u32, 81u32, 61u32, 1.0e-6f64)
+
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    let .BSplineSurface { u_count, v_count, control_points, u_closed, .. } = model.surfaces[model.faces[0].surface.to_u64()] else {
+        assert false
+        return
+    }
+    assert u_closed
+    let nu = u_count.to_u64()
+    let nv = v_count.to_u64()
+    for vj in 0..nv {
+        assert control_points[vj] == control_points[(nu - 1u64) * nv + vj]
+    }
+}
+
+test "SPUN_SURF project_point_with_hint matches global projection past bracket wall and across minima" {
+    let b = xt_builder_new()
+    // Circle profile of radius 3 mm centered at (10, 0, 0) mm in XZ plane, revolved around +Z -> torus-like SPUN_SURF.
+    emit_circle(mut b, 10u32, '+', 0.010f64, 0.0f64, 0.0f64, 0.0f64, -1.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.003f64)
+    xt_begin_node(mut b, NT_SPUN_SURF, .None, 20u32)
+    xt_common_geom(mut b, 20i32, '+')
+    xt_ptr(mut b, 10u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64) // base
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64) // axis
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64) // start
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64) // end
+    xt_f64(mut b, 0.0f64)                  // start_param
+    xt_f64(mut b, 0.0f64)                  // end_param
+    xt_vec3(mut b, 1.0f64, 0.0f64, 0.0f64) // x_axis
+    xt_f64(mut b, 1.0f64)                  // scale
+
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let .Some(s) = SurfEval.from_xt(doc, 20u32) else { assert false; return }
+
+    // Off-surface query point (at distance ~2 mm outside the tube, matching a rolling-ball center).
+    let q = typeo_core.Vec3.new(12.5f64, 4.0f64, 3.5f64)
+    let .Some(ref_p) = s.project_point(doc, q) else { assert false; return }
+    let step = std.f64.TAU / 32.0f64
+
+    // Hints: exact, just past +1.15*step bracket wall, just past -1.15*step bracket wall, and opposite side (+PI).
+    let hints: [f64; 4] = [
+        ref_p.u,
+        ref_p.u + 1.15f64 * step,
+        ref_p.u - 1.15f64 * step,
+        ref_p.u + std.f64.PI,
+    ]
+    for h in hints {
+        let .Some(hp) = s.project_point_with_hint(doc, q, h, 0.0f64) else { assert false; return }
+        assert hp.point.dist(ref_p.point) < 1.0e-6f64
+        assert (hp.distance - ref_p.distance).abs() < 1.0e-11f64
+    }
+}
+

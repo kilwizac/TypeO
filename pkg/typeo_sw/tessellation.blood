@@ -101,8 +101,15 @@ priv fn try_decode_six_desc_table(data: [u8], start_off: u64, mesh_name: str) ->
     if (d5.count == 0u32) != (d3.count == 0u32) { return .None }
 
     // Validate all vertex (and optional normal/endpoint) floats are finite before building mesh
-    let mesh = typeo_core.TriMesh.new(mesh_name.clone())
     let has_normals = d2.count.to_u64() == total_v
+    let total_tris = if total_v >= 2u64 * strip_count { total_v - 2u64 * strip_count } else { 0u64 }
+    let mesh = typeo_core.TriMesh.with_capacity(
+        mesh_name.clone(),
+        total_v,
+        has_normals,
+        total_tris * 3u64,
+        strip_count,
+    )
 
     for v in 0..total_v {
         let voff = d1.payload_start + v * 12u64
@@ -356,7 +363,7 @@ priv fn try_decode_legacy_indexed_blocks(
                                     true
                                 }
                                 if idx_ok {
-                                    let mesh = typeo_core.TriMesh.new("legacy_tess_${found_idx}")
+                                    let mesh = typeo_core.TriMesh.with_capacity("legacy_tess_${found_idx}", vcount, true, icount, 0u64)
                                     for v in 0..vcount {
                                         let vo = v_start + v * 12u64
                                         let no = n_start + v * 12u64
@@ -401,10 +408,11 @@ priv fn try_decode_legacy_indexed_blocks(
 }
 
 /// Inflates a classic `DisplayLists__ZLB` / `DisplayLists__Zip` stream if zlib-framed (at offset 0,
-/// 4, or 8), or returns the raw bytes unchanged when already inflated.
+/// 4, or 8), reusing `scratch`, or returns `.None` when already inflated.
 priv fn maybe_inflate_display_list(
     raw: [u8],
     stream_name: str,
+    mut scratch: std.compress.deflate.InflateScratch,
     mut diag: typeo_core.DiagnosticLog,
 ) -> Option<Vec<u8>> {
     let n = raw.len()
@@ -422,7 +430,7 @@ priv fn maybe_inflate_display_list(
     let out: Vec<u8> = []
     let opts = std.compress.deflate.Options { max_out: TESS_MAX_INFLATE }
     let ok = try {
-        let _ = std.compress.deflate.inflate_zlib_consumed_into(raw[off..n], opts, mut out)?
+        let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw[off..n], opts, mut scratch, mut out)?
         true
     } catch {
         std.compress.deflate.Error.OutputTooLarge => {
@@ -465,6 +473,20 @@ priv fn decode_display_list_payload(
     try_decode_legacy_indexed_blocks(payload, stream_name, mut diag)
 }
 
+/// Decodes one tessellation / display-list stream reusing `scratch`.
+priv fn decode_display_list_stream_with_scratch(
+    stream_name: str,
+    raw: [u8],
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Vec<typeo_core.TriMesh> {
+    let inflated_opt = maybe_inflate_display_list(raw, stream_name, mut scratch, mut diag)
+    match inflated_opt {
+        .Some(v) => decode_display_list_payload(stream_name, v.view_of(), mut diag),
+        .None => decode_display_list_payload(stream_name, raw, mut diag),
+    }
+}
+
 /// Decodes one tessellation / display-list stream (`FaceTessellations`, `DisplayLists__ZLB`,
 /// `DisplayLists__Zip`, `DisplayLists`, `Tessellation`).
 pub fn decode_display_list_stream(
@@ -472,11 +494,8 @@ pub fn decode_display_list_stream(
     raw: [u8],
     mut diag: typeo_core.DiagnosticLog,
 ) -> Vec<typeo_core.TriMesh> {
-    let inflated_opt = maybe_inflate_display_list(raw, stream_name, mut diag)
-    match inflated_opt {
-        .Some(v) => decode_display_list_payload(stream_name, v.view_of(), mut diag),
-        .None => decode_display_list_payload(stream_name, raw, mut diag),
-    }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    decode_display_list_stream_with_scratch(stream_name, raw, mut scratch, mut diag)
 }
 
 /// Converts recursive [[AssemblyTree]] instances into flat [[typeo_core.SceneNode]]s inside `scene`.
@@ -540,6 +559,7 @@ pub fn build_scene(
 
     // Collect tessellation stream paths in priority order (deduplicated)
     let visited_streams: std.SecureMap<str, u8> = sw_secure_map()
+    let scratch = std.compress.deflate.InflateScratch.new()
     let priority_paths: [str; 9] = [
         "FaceTessellations",
         "Contents/FaceTessellations",
@@ -558,7 +578,7 @@ pub fn build_scene(
         if archive.get_bytes_ci(p) is .Some(raw) {
             visited_streams.insert(move key, 1u8)
             let real_path = if archive.get_entry_ci(p) is .Some(e) { e.path.clone() } else { p.clone() }
-            let meshes = decode_display_list_stream(real_path, raw, mut diag)
+            let meshes = decode_display_list_stream_with_scratch(real_path, raw, mut scratch, mut diag)
             for mesh in move meshes {
                 let with_mat = if mesh.material_index is .None {
                     typeo_core.TriMesh { material_index: default_mat, ..mesh }
@@ -573,22 +593,27 @@ pub fn build_scene(
     // Also sweep config-prefixed DisplayLists / Tessellation streams and headerless SW 2024
     // `FaceTessellations/*` streams (excluding `FaceTessellations/Directory`).
     for entry in archive.entries_view() {
+        let is_face_tess_child = (typeo_core.str_starts_with_ascii_ci(entry.path, "facetessellations/")
+            || typeo_core.str_contains_ascii_ci(entry.path, "/facetessellations/"))
+            && !typeo_core.str_ends_with_ascii_ci(entry.path, "/directory")
+        if !(is_face_tess_child
+            || typeo_core.str_ends_with_ascii_ci(entry.path, "facetessellations")
+            || typeo_core.str_contains_ascii_ci(entry.path, "displaylists")
+            || typeo_core.str_ends_with_ascii_ci(entry.path, "tessellation")) {
+            continue
+        }
         let low = typeo_core.ascii_lower(entry.path)
         if visited_streams.contains_str(low) { continue }
-        let is_face_tess_child = (low.starts_with("facetessellations/") || low.contains("/facetessellations/"))
-            && !low.ends_with("/directory")
-        if is_face_tess_child || low.ends_with("facetessellations") || low.contains("displaylists") || low.ends_with("tessellation") {
-            if archive.get_bytes(entry.path) is .Some(raw) {
-                visited_streams.insert(low, 1u8)
-                let meshes = decode_display_list_stream(entry.path, raw, mut diag)
-                for mesh in move meshes {
-                    let with_mat = if mesh.material_index is .None {
-                        typeo_core.TriMesh { material_index: default_mat, ..mesh }
-                    } else {
-                        mesh
-                    }
-                    let _ = scene.add_mesh(move with_mat)
+        if archive.get_bytes(entry.path) is .Some(raw) {
+            visited_streams.insert(low, 1u8)
+            let meshes = decode_display_list_stream_with_scratch(entry.path, raw, mut scratch, mut diag)
+            for mesh in move meshes {
+                let with_mat = if mesh.material_index is .None {
+                    typeo_core.TriMesh { material_index: default_mat, ..mesh }
+                } else {
+                    mesh
                 }
+                let _ = scene.add_mesh(move with_mat)
             }
         }
     }

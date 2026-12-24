@@ -5,7 +5,7 @@ namespace typeo_parasolid
 
 priv const INTERSECTION_CHORD_TOL_MM: f64 = 2.0e-4f64
 priv const INTERSECTION_MAX_SUBDIV_DEPTH: u64 = 10u64
-priv const INTERSECTION_MAX_POINTS: u64 = 256u64
+priv const INTERSECTION_MAX_POINTS: u64 = 512u64
 priv const INTERSECTION_NEWTON_ITERS: u64 = 12u64
 priv const INTERSECTION_NEWTON_TOL_MM: f64 = 1.0e-7f64
 
@@ -81,60 +81,36 @@ pub fn build_chord_linear_bspline(pts: [typeo_core.Vec3]) -> Option<typeo_core.C
     })
 }
 
-/// Evaluates a non-rational clamped cubic B-spline with flat knot vector `flat` at parameter `t`.
-priv fn eval_cubic_bspline(flat: [f64], poles: [typeo_core.Vec3], t: f64) -> typeo_core.Vec3 {
-    let n = poles.len()
-    let lo: u64 = 3u64
-    let hi: u64 = n
-    while hi - lo > 1u64 {
-        let mid = (lo + hi) / 2u64
-        if flat[mid] <= t { lo = mid } else { hi = mid }
-    }
-    while lo > 3u64 && flat[lo] == flat[lo + 1u64] { lo -= 1u64 }
-
-    let vals: Vec<f64> = [1.0f64]
-    for d in 1u64..4u64 {
-        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
-        for j in 0u64..d {
-            let left = flat[lo + 1u64 + j - d]
-            let right = flat[lo + 1u64 + j]
-            let share = if right > left { vals[j] / (right - left) } else { 0.0f64 }
-            next[j] = next[j] + (right - t) * share
-            next[j + 1u64] = next[j + 1u64] + (t - left) * share
+/// Evaluates the 4 non-zero cubic B-spline basis values `(first_col, [b0, b1, b2, b3])` at `t`
+/// with zero heap allocation (Piegl & Tiller Algorithm A2.2).
+priv fn cubic_basis_at(flat: [f64], n: u64, t: f64) -> (u64, [f64; 4]) {
+    let lo = find_knot_span(flat, 3u64, n, t)
+    let vals: [f64; 4] = [1.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let left: [f64; 4] = [0.0f64; 4]
+    let right: [f64; 4] = [0.0f64; 4]
+    for j in 1u64..4u64 {
+        left[j] = t - flat[lo + 1u64 - j]
+        right[j] = flat[lo + j] - t
+        let saved: f64 = 0.0f64
+        for r in 0u64..j {
+            let denom = right[r + 1u64] + left[j - r]
+            let temp = if denom > 0.0f64 { vals[r] / denom } else { 0.0f64 }
+            vals[r] = saved + right[r + 1u64] * temp
+            saved = left[j - r] * temp
         }
-        vals = move next
+        vals[j] = saved
     }
-    let out = typeo_core.VEC3_ZERO
-    let first = lo - 3u64
-    for j in 0..4u64 {
-        out = out.add(poles[first + j].scale(vals[j]))
-    }
-    out
+    (lo - 3u64, vals)
 }
 
-/// Evaluates the 4 non-zero cubic B-spline basis values `(first_col, [b0, b1, b2, b3])` at `t`.
-priv fn cubic_basis_at(flat: [f64], n: u64, t: f64) -> (u64, [f64; 4]) {
-    let lo: u64 = 3u64
-    let hi: u64 = n
-    while hi - lo > 1u64 {
-        let mid = (lo + hi) / 2u64
-        if flat[mid] <= t { lo = mid } else { hi = mid }
-    }
-    while lo > 3u64 && flat[lo] == flat[lo + 1u64] { lo -= 1u64 }
-
-    let vals: Vec<f64> = [1.0f64]
-    for d in 1u64..4u64 {
-        let next: Vec<f64> = Vec.filled(d + 1u64, 0.0f64)
-        for j in 0u64..d {
-            let left = flat[lo + 1u64 + j - d]
-            let right = flat[lo + 1u64 + j]
-            let share = if right > left { vals[j] / (right - left) } else { 0.0f64 }
-            next[j] = next[j] + (right - t) * share
-            next[j + 1u64] = next[j + 1u64] + (t - left) * share
-        }
-        vals = move next
-    }
-    (lo - 3u64, [vals[0], vals[1], vals[2], vals[3]])
+/// Evaluates a non-rational clamped cubic B-spline with flat knot vector `flat` at parameter `t`.
+priv fn eval_cubic_bspline(flat: [f64], poles: [typeo_core.Vec3], t: f64) -> typeo_core.Vec3 {
+    let (first, vals) = cubic_basis_at(flat, poles.len(), t)
+    poles[first]
+        .scale(vals[0])
+        .add(poles[first + 1u64].scale(vals[1]))
+        .add(poles[first + 2u64].scale(vals[2]))
+        .add(poles[first + 3u64].scale(vals[3]))
 }
 
 /// Solves a small/medium banded linear system `A * X = RHS` (`n` rows, `m` bandwidth half-width <= 6,
@@ -217,18 +193,24 @@ priv fn solve_banded_vec3(
 /// parameters and averaged knots. Returns `.None` if `pts` has fewer than 4 points, contains sharp
 /// corners/kinks, is ill-conditioned, or exhibits overshoot relative to segment chords.
 priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: f64) -> Option<typeo_core.Curve3D> {
-    if pts.len() < 3u64 || pts.len() > 512u64 { return .None }
+    if pts.len() < 3u64 || pts.len() > 1024u64 { return .None }
+
+    let rough_total: f64 = 0.0f64
+    for i in 1u64..pts.len() {
+        rough_total += pts[i].dist(pts[i - 1u64])
+    }
+    let min_sep = std.f64.max(1.0e-7f64, 1.0e-6f64 * rough_total)
 
     // Deduplicate consecutive near-coincident points while preserving exact endpoints.
     let q: Vec<typeo_core.Vec3> = Vec.with_capacity(pts.len())
     q.push(pts[0])
     for i in 1u64..pts.len() - 1u64 {
-        if pts[i].dist(q[q.len() - 1u64]) > 1.0e-7f64 {
+        if pts[i].dist(q[q.len() - 1u64]) > min_sep {
             q.push(pts[i])
         }
     }
     let last_pt = pts[pts.len() - 1u64]
-    if last_pt.dist(q[q.len() - 1u64]) > 1.0e-7f64 {
+    if last_pt.dist(q[q.len() - 1u64]) > min_sep {
         q.push(last_pt)
     } else if q.len() >= 2u64 {
         let li = q.len() - 1u64
@@ -368,18 +350,24 @@ pub fn build_chord_bspline_curve(pts: [typeo_core.Vec3], prefer_cubic: bool) -> 
 }
 
 /// Projects point `p_init` (in mm) onto `s0 ∩ s1` via damped 2-surface Newton iteration orthogonal
-/// to `N0 x N1`, guarded against near-tangency (`|N0 x N1|^2 < 1e-6`) and large drift (`max_move`).
-pub fn project_onto_surface_intersection(
+/// to `N0 x N1`, optionally warm-started from `(u0, v0, u1, v1)`, returning `(pt, u0, v0, u1, v1)`.
+priv fn project_onto_surface_intersection_hinted(
     doc: XtDocument,
     s0: SurfEval,
     s1: SurfEval,
     p_init: typeo_core.Vec3,
     max_move: f64,
-) -> Option<typeo_core.Vec3> {
+    hint: Option<(f64, f64, f64, f64)>,
+) -> Option<(typeo_core.Vec3, f64, f64, f64, f64)> {
     if !p_init.is_finite() || max_move <= 0.0f64 { return .None }
     let p = p_init
-    let q0 = s0.project_point(doc, p)?
-    let q1 = s1.project_point(doc, p)?
+    let (q0, q1): (SurfProjection, SurfProjection) = match hint {
+        .Some((hu0, hv0, hu1, hv1)) => (
+            s0.project_point_with_hint(doc, p, hu0, hv0)?,
+            s1.project_point_with_hint(doc, p, hu1, hv1)?,
+        ),
+        .None => (s0.project_point(doc, p)?, s1.project_point(doc, p)?),
+    }
     let cur_err = std.f64.max(q0.distance, q1.distance)
     let best_p = p
     let best_err = cur_err
@@ -387,9 +375,15 @@ pub fn project_onto_surface_intersection(
     let v0 = q0.v
     let u1 = q1.u
     let v1 = q1.v
+    let best_u0 = u0
+    let best_v0 = v0
+    let best_u1 = u1
+    let best_v1 = v1
 
     for _iter in 0..INTERSECTION_NEWTON_ITERS {
-        if cur_err <= INTERSECTION_NEWTON_TOL_MM { return .Some(p) }
+        if cur_err <= INTERSECTION_NEWTON_TOL_MM {
+            return .Some((p, u0, v0, u1, v1))
+        }
         let n0 = q0.natural_normal
         let n1 = q1.natural_normal
         let d0 = p.sub(q0.point).dot(n0)
@@ -432,6 +426,8 @@ pub fn project_onto_surface_intersection(
                             if nerr < best_err {
                                 best_err = nerr
                                 best_p = cand
+                                best_u0 = u0; best_v0 = v0
+                                best_u1 = u1; best_v1 = v1
                             }
                             break true
                         }
@@ -444,7 +440,20 @@ pub fn project_onto_surface_intersection(
         }
         if !accepted { break }
     }
-    if best_err <= 1.0e-4f64 { .Some(best_p) } else { .None }
+    if best_err <= 1.0e-4f64 { .Some((best_p, best_u0, best_v0, best_u1, best_v1)) } else { .None }
+}
+
+/// Projects point `p_init` (in mm) onto `s0 ∩ s1` via damped 2-surface Newton iteration orthogonal
+/// to `N0 x N1`, guarded against near-tangency (`|N0 x N1|^2 < 1e-6`) and large drift (`max_move`).
+pub fn project_onto_surface_intersection(
+    doc: XtDocument,
+    s0: SurfEval,
+    s1: SurfEval,
+    p_init: typeo_core.Vec3,
+    max_move: f64,
+) -> Option<typeo_core.Vec3> {
+    let (pt, _, _, _, _) = project_onto_surface_intersection_hinted(doc, s0, s1, p_init, max_move, .None)?
+    .Some(pt)
 }
 
 /// Reads an `INTERSECTION`'s oriented seed polyline in mm: optional `LIMIT start.hvec[0]` +
@@ -725,45 +734,107 @@ pub fn trim_intersection_seed(
     [p_from, p_to]
 }
 
-/// Recursively subdivides chord `[a, b]` onto `s0 ∩ s1` until chord deviation <= `INTERSECTION_CHORD_TOL_MM`.
-priv fn subdivide_intersection_segment(
+priv fn inter_uv_midpoint_hint(
+    a: Option<(f64, f64, f64, f64)>,
+    b: Option<(f64, f64, f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    match (a, b) {
+        (.Some((u0a, v0a, u1a, v1a)), .Some((u0b, v0b, u1b, v1b))) => .Some((
+            0.5f64 * (u0a + u0b),
+            0.5f64 * (v0a + v0b),
+            0.5f64 * (u1a + u1b),
+            0.5f64 * (v1a + v1b),
+        )),
+        (.Some(h), .None) => .Some(h),
+        (.None, .Some(h)) => .Some(h),
+        (.None, .None) => .None,
+    }
+}
+
+/// Fair breadth-first adaptive subdivision of `initial` onto `s0 ∩ s1` until chord deviation <=
+/// `INTERSECTION_CHORD_TOL_MM`, guarded against hairpin reversals and starvation on closed loops.
+priv fn subdivide_intersection_polyline(
     doc: XtDocument,
     s0: SurfEval,
     s1: SurfEval,
-    a: typeo_core.Vec3,
-    b: typeo_core.Vec3,
-    depth: u64,
-    mut out: Vec<typeo_core.Vec3>,
-) {
-    let seg_len = a.dist(b)
-    if depth >= INTERSECTION_MAX_SUBDIV_DEPTH
-        || seg_len <= 1.0e-4f64
-        || out.len() >= INTERSECTION_MAX_POINTS
-    {
-        out.push(b)
-        return
-    }
-    let mid_chord = a.add(b).scale(0.5f64)
-    let max_move = 0.45f64 * seg_len
-    let .Some(mid_exact) = project_onto_surface_intersection(doc, s0, s1, mid_chord, max_move) else {
-        out.push(b)
-        return
-    }
-    // Reject sideways slide along near-tangent grazing curves.
-    if mid_exact.dist(a) >= 0.90f64 * seg_len || mid_exact.dist(b) >= 0.90f64 * seg_len {
-        out.push(b)
-        return
-    }
-    let dev = mid_exact.dist(mid_chord)
-    if dev <= INTERSECTION_CHORD_TOL_MM && (seg_len <= 2.0f64 || dev <= 1.0e-6f64) {
-        if dev > 1.0e-5f64 && depth == 0u64 && out.len() + 2u64 < INTERSECTION_MAX_POINTS {
-            out.push(mid_exact)
+    move initial: Vec<typeo_core.Vec3>,
+    move initial_uvs: Vec<Option<(f64, f64, f64, f64)>>,
+) -> Vec<typeo_core.Vec3> {
+    let pts = initial
+    let uvs = initial_uvs
+    if pts.len() < 2u64 { return pts }
+    let seg_active: Vec<bool> = Vec.filled(pts.len() - 1u64, true)
+
+    for lvl in 0..INTERSECTION_MAX_SUBDIV_DEPTH {
+        let n_seg = pts.len() - 1u64
+        let next_pts: Vec<typeo_core.Vec3> = Vec.with_capacity(pts.len() * 2u64)
+        let next_uvs: Vec<Option<(f64, f64, f64, f64)>> = Vec.with_capacity(pts.len() * 2u64)
+        let next_active: Vec<bool> = Vec.with_capacity(n_seg * 2u64)
+        next_pts.push(pts[0])
+        next_uvs.push(uvs[0])
+        let any_split: bool = false
+
+        for i in 0..n_seg {
+            let a = pts[i]
+            let b = pts[i + 1u64]
+            let rem_after = n_seg - i
+            if !seg_active[i] || next_pts.len() + rem_after >= INTERSECTION_MAX_POINTS {
+                next_pts.push(b)
+                next_uvs.push(uvs[i + 1u64])
+                next_active.push(false)
+                continue
+            }
+            let seg_len = a.dist(b)
+            if seg_len <= 1.0e-4f64 {
+                next_pts.push(b)
+                next_uvs.push(uvs[i + 1u64])
+                next_active.push(false)
+                continue
+            }
+            let mid_chord = a.add(b).scale(0.5f64)
+            let max_move = 0.50f64 * seg_len
+            let mid_hint = inter_uv_midpoint_hint(uvs[i], uvs[i + 1u64])
+            let .Some((mid_exact, u0m, v0m, u1m, v1m)) = project_onto_surface_intersection_hinted(
+                doc, s0, s1, mid_chord, max_move, mid_hint,
+            ) else {
+                next_pts.push(b)
+                next_uvs.push(uvs[i + 1u64])
+                next_active.push(false)
+                continue
+            }
+            if !subdiv_mid_is_valid(a, b, mid_exact, seg_len, 0.50f64) {
+                next_pts.push(b)
+                next_uvs.push(uvs[i + 1u64])
+                next_active.push(false)
+                continue
+            }
+            let dev = mid_exact.dist(mid_chord)
+            if dev <= INTERSECTION_CHORD_TOL_MM && (seg_len <= 2.0f64 || dev <= 1.0e-6f64) {
+                if dev > 1.0e-5f64 && lvl == 0u64 && next_pts.len() + rem_after + 1u64 < INTERSECTION_MAX_POINTS {
+                    next_pts.push(mid_exact)
+                    next_uvs.push(.Some((u0m, v0m, u1m, v1m)))
+                    next_active.push(false)
+                }
+                next_pts.push(b)
+                next_uvs.push(uvs[i + 1u64])
+                next_active.push(false)
+                continue
+            }
+            next_pts.push(mid_exact)
+            next_uvs.push(.Some((u0m, v0m, u1m, v1m)))
+            next_active.push(true)
+            next_pts.push(b)
+            next_uvs.push(uvs[i + 1u64])
+            next_active.push(true)
+            any_split = true
         }
-        out.push(b)
-        return
+
+        pts = move next_pts
+        uvs = move next_uvs
+        seg_active = move next_active
+        if !any_split || pts.len() >= INTERSECTION_MAX_POINTS { break }
     }
-    subdivide_intersection_segment(doc, s0, s1, a, mid_exact, depth + 1u64, mut out)
-    subdivide_intersection_segment(doc, s0, s1, mid_exact, b, depth + 1u64, mut out)
+    pts
 }
 
 /// Refines interior points of `seed` onto `s0 ∩ s1` and adaptively subdivides long/curved chords
@@ -781,31 +852,41 @@ pub fn refine_intersection_points(
         for p in seed { copy.push(p) }
         return copy
     }
-    // Step 1: tighten interior seed points onto S0 ∩ S1.
+    // Step 1: tighten interior seed points onto S0 ∩ S1 while capturing (u0, v0, u1, v1) hints.
     let tight: Vec<typeo_core.Vec3> = Vec.with_capacity(n)
+    let uvs: Vec<Option<(f64, f64, f64, f64)>> = Vec.with_capacity(n)
     tight.push(seed[0])
+    uvs.push(.None)
+    let last_uv: Option<(f64, f64, f64, f64)> = .None
     let max_pt_move = std.f64.max(0.25f64, 2.0f64 * chord_err_mm)
     for i in 1u64..n - 1u64 {
         let local_cap = std.f64.min(
             max_pt_move,
             0.45f64 * std.f64.min(seed[i].dist(seed[i - 1u64]), seed[i].dist(seed[i + 1u64])),
         )
-        let refined = if local_cap > 1.0e-6f64 {
-            project_onto_surface_intersection(doc, s0, s1, seed[i], local_cap) ?? seed[i]
+        if local_cap > 1.0e-6f64 {
+            match project_onto_surface_intersection_hinted(doc, s0, s1, seed[i], local_cap, last_uv) {
+                .Some((pt, u0, v0, u1, v1)) => {
+                    tight.push(pt)
+                    let h: Option<(f64, f64, f64, f64)> = .Some((u0, v0, u1, v1))
+                    uvs.push(h)
+                    last_uv = h
+                },
+                .None => {
+                    tight.push(seed[i])
+                    uvs.push(last_uv)
+                },
+            }
         } else {
-            seed[i]
+            tight.push(seed[i])
+            uvs.push(last_uv)
         }
-        tight.push(refined)
     }
     tight.push(seed[n - 1u64])
+    uvs.push(last_uv)
 
-    // Step 2: adaptive midpoint subdivision to INTERSECTION_CHORD_TOL_MM.
-    let out: Vec<typeo_core.Vec3> = Vec.with_capacity(n * 2u64)
-    out.push(tight[0])
-    for i in 0..tight.len() - 1u64 {
-        subdivide_intersection_segment(doc, s0, s1, tight[i], tight[i + 1u64], 0u64, mut out)
-    }
-    out
+    // Step 2: fair breadth-first adaptive midpoint subdivision to INTERSECTION_CHORD_TOL_MM.
+    subdivide_intersection_polyline(doc, s0, s1, move tight, move uvs)
 }
 
 /// Unwraps a curve index if it is an `NT_INTERSECTION` or a `NT_TRIMMED_CURVE` chain over one.
@@ -852,7 +933,7 @@ priv fn build_intersection_curve_for_edge(
         let refined: Vec<typeo_core.Vec3> = if doc.node_view(inter_idx) is .Some(inode) {
             let s0_idx = inode.ptr_at("surface", 0u64)
             let s1_idx = inode.ptr_at("surface", 1u64)
-            if try_refine_blend_bound_points(doc, mut ctx.blend_cache, s0_idx, s1_idx, trimmed.view_of(), edge_ends.is_some()) is .Some(bb_pts) {
+            if try_refine_blend_bound_points(doc, mut ctx.blend_cache, s0_idx, s1_idx, trimmed.view_of(), chord_err_mm, edge_ends.is_some()) is .Some(bb_pts) {
                 bb_pts
             } else {
                 let active = make_visited_set()
@@ -882,8 +963,17 @@ priv fn build_intersection_curve_for_edge(
         .None
     }
 
-    if !ctx.warned_intersections.contains(inter_idx) {
-        ctx.warned_intersections.insert(inter_idx, ())
+    let already_warned = if doc.node_slot(inter_idx) is .Some(slot) {
+        if ctx.warned_intersections[slot] {
+            true
+        } else {
+            ctx.warned_intersections[slot] = true
+            false
+        }
+    } else {
+        false
+    }
+    if !already_warned {
         ctx.model.diagnostics.push(
             typeo_core.Diagnostic.warn(
                 "PARASOLID_PROCEDURAL_ENTITY",

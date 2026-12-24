@@ -193,11 +193,24 @@ priv fn build_cfb_fat(
     fat
 }
 
+/// Advances a generation stamp for O(1) zero-allocation cycle tracking across chains.
+priv fn next_stamp_gen(mut marks: Vec<u32>, mut gen: u32) -> u32 {
+    if gen == std.u32.MAX {
+        for elem in mut marks { elem = 0u32 }
+        gen = 1u32
+    } else {
+        gen += 1u32
+    }
+    gen
+}
+
 /// Follows a regular FAT chain starting at `start_sid` with cycle detection and size bounds.
 /// When `expected_size` is `.Some(sz)`, stops at `sz` bytes (trimming trailing sector slack).
 priv fn read_fat_chain(
     bytes: [u8],
     fat: [u32],
+    mut fat_marks: Vec<u32>,
+    mut fat_gen: u32,
     sector_size: u64,
     start_sid: u32,
     expected_size: Option<u64>,
@@ -221,16 +234,17 @@ priv fn read_fat_chain(
         .None => sector_size,
     }
     let out = std.bytes.Bytes.with_capacity(init_cap)
-    let visited: Set<u32> = Set.new()
+    let stamp = next_stamp_gen(mut fat_marks, mut fat_gen)
     let sid = start_sid
     while sid != CFB_ENDOFCHAIN {
-        if sid > CFB_MAXREGSECT || sid.to_u64() >= fat.len() {
+        let sid_u64 = sid.to_u64()
+        if sid > CFB_MAXREGSECT || sid_u64 >= fat.len() {
             fail typeo_core.ContainerError.CorruptFat { detail: "FAT chain references invalid sector ${sid}" }
         }
-        if visited.contains(sid) {
+        if fat_marks[sid_u64] == stamp {
             fail typeo_core.ContainerError.CycleDetected { sector: sid }
         }
-        let _ = visited.insert(sid)
+        fat_marks[sid_u64] = stamp
         let off = cfb_sector_offset(sid, sector_size)?
         if off >= bytes.len() {
             fail typeo_core.ContainerError.OutOfBounds { offset: off, len: sector_size }
@@ -258,7 +272,7 @@ priv fn read_fat_chain(
         if expected_size is .Some(sz) && out.len() >= sz {
             break
         }
-        sid = fat[sid.to_u64()]
+        sid = fat[sid_u64]
     }
     out.into_vec()
 }
@@ -267,6 +281,8 @@ priv fn read_fat_chain(
 priv fn read_minifat_chain(
     ministream: [u8],
     minifat: [u32],
+    mut minifat_marks: Vec<u32>,
+    mut minifat_gen: u32,
     start_msid: u32,
     expected_size: u64,
     max_bytes: u64,
@@ -281,18 +297,19 @@ priv fn read_minifat_chain(
         return []
     }
     let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(expected_size, ministream.len()))
-    let visited: Set<u32> = Set.new()
+    let stamp = next_stamp_gen(mut minifat_marks, mut minifat_gen)
     let msid = start_msid
     while msid != CFB_ENDOFCHAIN {
-        if msid > CFB_MAXREGSECT || msid.to_u64() >= minifat.len() {
+        let msid_u64 = msid.to_u64()
+        if msid > CFB_MAXREGSECT || msid_u64 >= minifat.len() {
             fail typeo_core.ContainerError.CorruptFat { detail: "MiniFAT chain references invalid mini-sector ${msid}" }
         }
-        if visited.contains(msid) {
+        if minifat_marks[msid_u64] == stamp {
             fail typeo_core.ContainerError.CycleDetected { sector: msid }
         }
-        let _ = visited.insert(msid)
+        minifat_marks[msid_u64] = stamp
         let off = try {
-            msid.to_u64().checked_mul(CFB_MINI_SECTOR_SIZE)?
+            msid_u64.checked_mul(CFB_MINI_SECTOR_SIZE)?
         } catch {
             std.Overflow => fail typeo_core.ContainerError.OutOfBounds { offset: std.u64.MAX, len: CFB_MINI_SECTOR_SIZE },
         }
@@ -308,7 +325,7 @@ priv fn read_minifat_chain(
         let copy_len = if take > need { need } else { take }
         out.push_bytes(ministream[off..off + copy_len])
         if out.len() >= expected_size { break }
-        msid = minifat[msid.to_u64()]
+        msid = minifat[msid_u64]
     }
     out.into_vec()
 }
@@ -361,10 +378,41 @@ priv fn unpack_u32_table(raw: [u8]) -> Vec<u32> {
     out
 }
 
-/// Parses an MS-CFB (OLE2) v3 or v4 compound file into a unified [[typeo_core.ContainerArchive]].
-pub fn parse_cfb(
+/// Peeks the leading 64 bytes of a CFB stream to detect an embedded Modern SW container
+/// (`HybridOle2Modern`) without copying multi-megabyte unselected streams.
+priv fn cfb_stream_has_modern_marker(
+    bytes: [u8],
+    ministream: [u8],
+    sector_size: u64,
+    mini_cutoff: u64,
+    start_sector: u32,
+    stream_size: u64,
+) -> bool {
+    if stream_size < 22u64 || start_sector == CFB_ENDOFCHAIN || start_sector == CFB_FREESECT || start_sector > CFB_MAXREGSECT {
+        return false
+    }
+    let peek_len = std.num.min<u64>(stream_size, 64u64)
+    if stream_size < mini_cutoff {
+        let off = start_sector.to_u64() * CFB_MINI_SECTOR_SIZE
+        if off >= ministream.len() { return false }
+        let avail = std.num.min<u64>(peek_len, ministream.len() - off)
+        return has_modern_marker(ministream[off..off + avail])
+    }
+    let idx = start_sector.to_u64() + 1u64
+    let off = idx * sector_size
+    if off >= bytes.len() { return false }
+    let avail = std.num.min<u64>(peek_len, bytes.len() - off)
+    has_modern_marker(bytes[off..off + avail])
+}
+
+/// Parses an MS-CFB (OLE2) v3 or v4 compound file with explicit per-stream and cumulative archive
+/// byte budgets and stream payload filter.
+priv fn parse_cfb_with_budget(
     bytes: [u8],
     max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    filter: StreamFilter,
+    mut total_extracted: u64,
 ) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
     let hdr = parse_cfb_header(bytes)?
     let kind = if hdr.major_version == 4u16 {
@@ -377,9 +425,13 @@ pub fn parse_cfb(
     let archive = typeo_core.ContainerArchive.new_seeded(kind, seed_lo, seed_hi)
 
     let fat = build_cfb_fat(bytes, hdr, mut archive.diagnostics)?
+    let fat_marks: Vec<u32> = Vec.filled(fat.len(), 0u32)
+    let fat_gen: u32 = 0u32
     let dir_bytes = read_fat_chain(
         bytes,
         fat.view_of(),
+        mut fat_marks,
+        mut fat_gen,
         hdr.sector_size,
         hdr.first_dir_sector,
         .None,
@@ -404,6 +456,8 @@ pub fn parse_cfb(
         let mf_bytes = read_fat_chain(
             bytes,
             fat.view_of(),
+            mut fat_marks,
+            mut fat_gen,
             hdr.sector_size,
             hdr.first_minifat_sector,
             .None,
@@ -414,6 +468,8 @@ pub fn parse_cfb(
     } else {
         []
     }
+    let minifat_marks: Vec<u32> = Vec.filled(minifat.len(), 0u32)
+    let minifat_gen: u32 = 0u32
 
     let root_start = entries[0].start_sector
     let root_size = entries[0].stream_size
@@ -421,37 +477,39 @@ pub fn parse_cfb(
         read_fat_chain(
             bytes,
             fat.view_of(),
+            mut fat_marks,
+            mut fat_gen,
             hdr.sector_size,
             root_start,
             .Some(root_size),
-            max_stream_bytes,
+            std.num.min<u64>(max_stream_bytes, max_archive_bytes),
             mut archive.diagnostics,
         )?
     } else {
         []
     }
 
-    // Iterative RB-tree traversal with explicit cycle protection.
+    // Iterative RB-tree traversal with explicit cycle protection (flat bitmap over directory entries).
     let stack: Vec<CfbWalkItem> = []
-    let visited_entries: Set<u32> = Set.new()
-    let _ = visited_entries.insert(0u32)
+    let visited_entries: Vec<u8> = Vec.filled(entries.len(), 0u8)
+    visited_entries[0] = 1u8
     if entries[0].child_id != CFB_NOSTREAM {
         stack.push(CfbWalkItem { entry_id: entries[0].child_id, parent_path: "" })
     }
 
     while (try stack.pop()).ok() is .Some(item) {
-        if item.entry_id.to_u64() >= entries.len() {
+        let idx = item.entry_id.to_u64()
+        if idx >= entries.len() {
             fail typeo_core.ContainerError.OutOfBounds {
-                offset: item.entry_id.to_u64() * CFB_DIR_ENTRY_SIZE,
+                offset: idx * CFB_DIR_ENTRY_SIZE,
                 len: CFB_DIR_ENTRY_SIZE,
             }
         }
-        if visited_entries.contains(item.entry_id) {
+        if visited_entries[idx] != 0u8 {
             fail typeo_core.ContainerError.CycleDetected { sector: item.entry_id }
         }
-        let _ = visited_entries.insert(item.entry_id)
+        visited_entries[idx] = 1u8
 
-        let idx = item.entry_id.to_u64()
         let obj_type = entries[idx].obj_type
         let left_id = entries[idx].left_id
         let right_id = entries[idx].right_id
@@ -484,28 +542,57 @@ pub fn parse_cfb(
                 stack.push(CfbWalkItem { entry_id: child_id, parent_path: full_path })
             }
         } else if obj_type == CFB_OBJ_STREAM {
+            if stream_size > max_stream_bytes {
+                fail typeo_core.ContainerError.LimitExceeded {
+                    detail: "CFB stream '${full_path}' size ${stream_size} exceeds limit ${max_stream_bytes}",
+                }
+            }
+            let want_payload = stream_matches_filter(full_path, filter)
+                || cfb_stream_has_modern_marker(
+                    bytes,
+                    ministream.view_of(),
+                    hdr.sector_size,
+                    hdr.mini_stream_cutoff,
+                    start_sector,
+                    stream_size,
+                )
+            if !want_payload {
+                archive.add_stream_metadata(move full_path, stream_size, false)
+                continue
+            }
+            if stream_size > max_archive_bytes - total_extracted {
+                fail typeo_core.ContainerError.LimitExceeded {
+                    detail: "CFB archive cumulative size exceeds limit ${max_archive_bytes} at stream '${full_path}'",
+                }
+            }
+            let effective_cap = std.num.min<u64>(max_stream_bytes, max_archive_bytes - total_extracted)
             let payload: Vec<u8> = if stream_size == 0u64 {
                 []
             } else if stream_size < hdr.mini_stream_cutoff {
                 read_minifat_chain(
                     ministream.view_of(),
                     minifat.view_of(),
+                    mut minifat_marks,
+                    mut minifat_gen,
                     start_sector,
                     stream_size,
-                    max_stream_bytes,
+                    effective_cap,
                     mut archive.diagnostics,
                 )?
             } else {
                 read_fat_chain(
                     bytes,
                     fat.view_of(),
+                    mut fat_marks,
+                    mut fat_gen,
                     hdr.sector_size,
                     start_sector,
                     .Some(stream_size),
-                    max_stream_bytes,
+                    effective_cap,
                     mut archive.diagnostics,
                 )?
             }
+            total_extracted += payload.len()
             archive.add_stream(move full_path, move payload, false)
         } else {
             archive.diagnostics.warn("cfb.unknown_obj_type", "skipping directory entry ${item.entry_id} with unknown ObjectType ${obj_type}")
@@ -513,4 +600,19 @@ pub fn parse_cfb(
     }
 
     archive
+}
+
+/// Parses an MS-CFB (OLE2) v3 or v4 compound file into a unified [[typeo_core.ContainerArchive]].
+pub fn parse_cfb(
+    bytes: [u8],
+    max_stream_bytes: u64,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    let total_extracted: u64 = 0u64
+    parse_cfb_with_budget(
+        bytes,
+        max_stream_bytes,
+        default_archive_cap(max_stream_bytes),
+        StreamFilter.All,
+        mut total_extracted,
+    )?
 }

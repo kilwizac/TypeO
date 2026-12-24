@@ -5,6 +5,18 @@ namespace typeo_container
 /// Default per-stream decompression / extraction cap (256 MiB) guarding against zip-bombs.
 pub const DEFAULT_MAX_STREAM_BYTES: u64 = 268_435_456u64
 
+/// Default cumulative archive extraction cap (1 GiB) guarding against multi-stream zip-bombs.
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824u64
+
+/// Derives a cumulative archive byte cap (`4 * max_stream_bytes`, saturating) from a per-stream cap.
+priv fn default_archive_cap(max_stream_bytes: u64) -> u64 {
+    if max_stream_bytes > std.u64.MAX / 4u64 {
+        std.u64.MAX
+    } else {
+        max_stream_bytes * 4u64
+    }
+}
+
 /// Detects the container kind from the leading bytes of a SOLIDWORKS file without full parsing.
 pub fn detect_kind(bytes: [u8]) -> Option<typeo_core.ContainerKind> {
     if is_cfb_magic(bytes) {
@@ -22,12 +34,111 @@ pub fn detect_kind(bytes: [u8]) -> Option<typeo_core.ContainerKind> {
     .None
 }
 
+/// Selects which stream payloads to inflate/extract when opening a SOLIDWORKS container.
+/// Unselected streams are still registered with their exact paths, compression flags, and declared
+/// uncompressed sizes so directory listings and configuration discovery remain identical.
+@derive(Copy, Eq, Show)
+pub enum StreamFilter {
+    /// Extract and verify every stream payload (default).
+    All
+    /// Register stream metadata (paths, sizes, compression flags) without inflating payloads.
+    MetadataOnly
+    /// Extract all streams consumed by `typeo inspect` (skips internal CAD caches like `CMgr`).
+    Inspect
+    /// Extract metadata, configs, and Parasolid B-Rep streams (skips tessellation & previews).
+    BRep
+    /// Extract metadata, materials, assembly tree, and tessellation streams (skips Parasolid).
+    Scene
+    /// Extract metadata, XML manifests, and external references (skips Parasolid & tessellation).
+    Bom
+    /// Extract metadata, configs, and preview thumbnail streams (skips Parasolid & tessellation).
+    Thumbnail
+}
+
+/// True iff `path` is a bare `Config-<digits>` or `Contents/Config-<digits>` stream.
+priv fn is_bare_config_stream(path: str) -> bool {
+    let start: u64 = if typeo_core.str_starts_with_ascii_ci(path, "contents/config-") {
+        16u64
+    } else if typeo_core.str_starts_with_ascii_ci(path, "config-") {
+        7u64
+    } else {
+        return false
+    }
+    if start >= path.len() { return false }
+    for i in start..path.len() {
+        let b = path.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// True iff the payload of stream `raw_path` should be extracted under `filter`.
+pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
+    match filter {
+        .All => true,
+        .MetadataOnly => false,
+        _ => {
+            let path = typeo_core.normalize_stream_path(raw_path)
+            // Common small metadata, XML, OLE property, and configuration-header streams.
+            if typeo_core.str_starts_with_ascii_ci(path, "docprops/")
+                || typeo_core.str_starts_with_ascii_ci(path, "swxmlcontents/")
+                || typeo_core.str_ends_with_ascii_ci(path, "header2")
+                || typeo_core.str_ends_with_ascii_ci(path, "isolidworksinformation")
+                || typeo_core.str_ends_with_ascii_ci(path, "cmgrhdr2")
+                || typeo_core.str_contains_ascii_ci(path, "summaryinformation") {
+                return true
+            }
+            let want_thumb = filter is .Inspect | .Thumbnail
+            let want_bom = filter is .Inspect | .Bom
+            let want_brep = filter is .Inspect | .BRep
+            let want_scene = filter is .Inspect | .Scene
+
+            if want_thumb {
+                if typeo_core.str_ends_with_ascii_ci(path, "previewpng")
+                    || typeo_core.str_eq_ascii_ci(path, "preview")
+                    || typeo_core.str_ends_with_ascii_ci(path, "/preview")
+                    || typeo_core.str_eq_ascii_ci(path, "images/sheet_0") {
+                    return true
+                }
+            }
+            if want_bom {
+                if typeo_core.str_contains_ascii_ci(path, "externalreference")
+                    || typeo_core.str_contains_ascii_ci(path, "referencedata") {
+                    return true
+                }
+            }
+            if want_brep {
+                if !typeo_core.str_contains_ascii_ci(path, "ghostpartition")
+                    && (typeo_core.str_ends_with_ascii_ci(path, "-partition")
+                        || typeo_core.str_contains_ascii_ci(path, "localbodies")
+                        || typeo_core.str_contains_ascii_ci(path, "featurebodies")
+                        || is_bare_config_stream(path)) {
+                    return true
+                }
+            }
+            if want_scene {
+                let is_face_tess = typeo_core.str_contains_ascii_ci(path, "facetessellations")
+                    && !typeo_core.str_ends_with_ascii_ci(path, "/directory")
+                if is_face_tess
+                    || typeo_core.str_contains_ascii_ci(path, "displaylists")
+                    || typeo_core.str_ends_with_ascii_ci(path, "tessellation") {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
 /// Checks an already-parsed OLE2 archive for embedded Modern SOLIDWORKS chunk streams
 /// (`14 00 06 00 08 00` within the first 64 bytes of any stream). If found, promotes the archive
 /// to `ContainerKind.HybridOle2Modern` and unpacks the inner streams alongside the outer OLE2 entries.
 priv fn unpack_hybrid_ole2_if_present(
     mut archive: typeo_core.ContainerArchive,
     max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    filter: StreamFilter,
+    mut total_extracted: u64,
 ) fails { typeo_core.ContainerError } {
     let entry_count = archive.len()
     let embedded_indices: Vec<u64> = []
@@ -53,7 +164,15 @@ priv fn unpack_hybrid_ole2_if_present(
         }
         if copy_buf.len() >= 22u64 {
             let shift = modern_rol_shift(copy_buf.view_of())
-            let count = scan_modern_chunks_into(copy_buf.view_of(), shift, max_stream_bytes, mut archive)?
+            let count = scan_modern_chunks_with_budget(
+                copy_buf.view_of(),
+                shift,
+                max_stream_bytes,
+                max_archive_bytes,
+                filter,
+                mut total_extracted,
+                mut archive,
+            )?
             total_unpacked += count
         }
     }
@@ -66,7 +185,55 @@ priv fn unpack_hybrid_ole2_if_present(
     }
 }
 
-/// Opens and parses a SOLIDWORKS container with an explicit per-stream byte cap (`max_stream_bytes`).
+/// Opens and parses a SOLIDWORKS container with explicit per-stream (`max_stream_bytes`),
+/// cumulative archive (`max_archive_bytes`), and stream payload `filter` settings.
+pub fn open_container_with_options(
+    bytes: [u8],
+    max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    filter: StreamFilter,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    if bytes.len() < 4u64 {
+        fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: 8u64 }
+    }
+    if is_cfb_magic(bytes) {
+        let total_extracted: u64 = 0u64
+        let archive = parse_cfb_with_budget(bytes, max_stream_bytes, max_archive_bytes, filter, mut total_extracted)?
+        unpack_hybrid_ole2_if_present(mut archive, max_stream_bytes, max_archive_bytes, filter, mut total_extracted)?
+        return archive
+    }
+    if is_zip_magic(bytes) {
+        return parse_zip_opc_with_archive_limit(bytes, max_stream_bytes, max_archive_bytes, filter)?
+    }
+    if has_modern_marker(bytes) {
+        return parse_modern_with_archive_limit(bytes, max_stream_bytes, max_archive_bytes, filter)?
+    }
+    if bytes.len() < 22u64 {
+        fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: 22u64 }
+    }
+    fail typeo_core.ContainerError.BadMagic
+}
+
+/// Opens and parses a SOLIDWORKS container with a selective [[StreamFilter]] under default byte caps.
+pub fn open_container_filtered(
+    bytes: [u8],
+    filter: StreamFilter,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    open_container_with_options(bytes, DEFAULT_MAX_STREAM_BYTES, DEFAULT_MAX_ARCHIVE_BYTES, filter)?
+}
+
+/// Opens and parses a SOLIDWORKS container with explicit per-stream (`max_stream_bytes`) and
+/// cumulative archive (`max_archive_bytes`) byte caps.
+pub fn open_container_with_limits(
+    bytes: [u8],
+    max_stream_bytes: u64,
+    max_archive_bytes: u64,
+) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
+    open_container_with_options(bytes, max_stream_bytes, max_archive_bytes, StreamFilter.All)?
+}
+
+/// Opens and parses a SOLIDWORKS container with an explicit per-stream byte cap (`max_stream_bytes`)
+/// and a derived cumulative archive cap (`4 * max_stream_bytes`).
 /// Auto-detection order:
 /// 1. Classic MS-CFB / OLE2 (`D0 CF 11 E0 A1 B1 1A E1`), promoting to `HybridOle2Modern` if
 ///    inner streams contain Modern SW chunk framing.
@@ -76,29 +243,13 @@ pub fn open_container_with_limit(
     bytes: [u8],
     max_stream_bytes: u64,
 ) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
-    if bytes.len() < 4u64 {
-        fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: 8u64 }
-    }
-    if is_cfb_magic(bytes) {
-        let archive = parse_cfb(bytes, max_stream_bytes)?
-        unpack_hybrid_ole2_if_present(mut archive, max_stream_bytes)?
-        return archive
-    }
-    if is_zip_magic(bytes) {
-        return parse_zip_opc(bytes, max_stream_bytes)?
-    }
-    if has_modern_marker(bytes) {
-        return parse_modern(bytes, max_stream_bytes)?
-    }
-    if bytes.len() < 22u64 {
-        fail typeo_core.ContainerError.TooShort { actual: bytes.len(), needed: 22u64 }
-    }
-    fail typeo_core.ContainerError.BadMagic
+    open_container_with_limits(bytes, max_stream_bytes, default_archive_cap(max_stream_bytes))?
 }
 
-/// Opens and parses a SOLIDWORKS container using [[DEFAULT_MAX_STREAM_BYTES]] (256 MiB cap).
+/// Opens and parses a SOLIDWORKS container using [[DEFAULT_MAX_STREAM_BYTES]] (256 MiB per stream)
+/// and [[DEFAULT_MAX_ARCHIVE_BYTES]] (1 GiB total).
 pub fn open_container(bytes: [u8]) -> typeo_core.ContainerArchive fails { typeo_core.ContainerError } {
-    open_container_with_limit(bytes, DEFAULT_MAX_STREAM_BYTES)?
+    open_container_with_limits(bytes, DEFAULT_MAX_STREAM_BYTES, DEFAULT_MAX_ARCHIVE_BYTES)?
 }
 
 /// Alias for [[open_container]].

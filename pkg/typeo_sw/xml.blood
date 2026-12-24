@@ -75,9 +75,8 @@ pub fn XmlNode.attr_local(node: XmlNode, local_name: str) -> Option<view str> {
 
 /// Returns the value of the first attribute matching `local_name` (ASCII case-insensitive).
 pub fn XmlNode.attr_local_ci(node: XmlNode, local_name: str) -> Option<view str> {
-    let want = typeo_core.ascii_lower(local_name)
     for i in 0..node.attrs.len() {
-        if typeo_core.ascii_lower(node.attrs[i].local_name) == want {
+        if typeo_core.str_eq_ascii_ci(node.attrs[i].local_name, local_name) {
             return .Some(node.attrs[i].value)
         }
     }
@@ -110,12 +109,11 @@ pub fn XmlDoc.children_named(doc: XmlDoc, parent_id: u32, local_tag: str) -> Vec
 
 /// Returns child element indices of `parent_id` whose `local_tag` matches `local_tag` (ASCII CI).
 pub fn XmlDoc.children_named_ci(doc: XmlDoc, parent_id: u32, local_tag: str) -> Vec<u32> {
-    let want = typeo_core.ascii_lower(local_tag)
     let out: Vec<u32> = []
     let .Some(parent) = doc.nodes.get_view(parent_id.to_u64()) else { return out }
     for cid in parent.children {
         if doc.nodes.get_view(cid.to_u64()) is .Some(child) {
-            if typeo_core.ascii_lower(child.local_tag) == want {
+            if typeo_core.str_eq_ascii_ci(child.local_tag, local_tag) {
                 out.push(cid)
             }
         }
@@ -136,10 +134,9 @@ pub fn XmlDoc.find_all_local(doc: XmlDoc, local_tag: str) -> Vec<u32> {
 
 /// Returns all element indices in document order matching `local_tag` (ASCII case-insensitive).
 pub fn XmlDoc.find_all_local_ci(doc: XmlDoc, local_tag: str) -> Vec<u32> {
-    let want = typeo_core.ascii_lower(local_tag)
     let out: Vec<u32> = []
     for i in 0..doc.nodes.len() {
-        if typeo_core.ascii_lower(doc.nodes[i].local_tag) == want {
+        if typeo_core.str_eq_ascii_ci(doc.nodes[i].local_tag, local_tag) {
             out.push(i.to_u32())
         }
     }

@@ -16,13 +16,23 @@ pub struct SwDocument {
     pub diagnostics: typeo_core.DiagnosticLog
 }
 
+/// Controls which heavy document subsystems [[parse_document_with_options]] decodes.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    pub need_thumbnail: bool = true
+    pub need_bom: bool = true
+    pub need_parasolid: bool = true
+    pub need_scene: bool = true
+}
+
 /// Parses a SOLIDWORKS document from an already-unpacked [[typeo_core.ContainerArchive]] and
-/// optional `[MS-OLEPS]` property sets (`ole_props`), collecting structured diagnostics rather
-/// than failing hard on partial or unfamiliar streams.
-pub fn parse_document(
+/// optional `[MS-OLEPS]` property sets (`ole_props`), decoding only the subsystems enabled in
+/// `options` and collecting structured diagnostics rather than failing hard on partial streams.
+pub fn parse_document_with_options(
     archive: typeo_core.ContainerArchive,
     ole_props: [typeo_core.PropertySet],
     file_path: str,
+    options: ParseOptions,
 ) -> SwDocument {
     let diag = typeo_core.DiagnosticLog.new()
     for d in archive.diagnostics.entries_view() {
@@ -52,8 +62,10 @@ pub fn parse_document(
         }
     }
 
-    if archive.get_bytes_ci("swXmlContents/MATERIALTREE") is .Some(mat_bytes) {
-        meta.materials = parse_material_tree(mat_bytes, mut diag)
+    if options.need_scene || options.need_bom {
+        if archive.get_bytes_ci("swXmlContents/MATERIALTREE") is .Some(mat_bytes) {
+            meta.materials = parse_material_tree(mat_bytes, mut diag)
+        }
     }
 
     // 2. Parse assembly hierarchy (`swXmlContents/COMPINSTANCETREE`) if present
@@ -85,22 +97,27 @@ pub fn parse_document(
     merge_ole_properties(ole_props, mut meta)
 
     // 4. Extract preview thumbnail (with wrapper-byte PNG scan)
-    let active_idx: u32 = if tree_opt is .Some(tree) {
-        tree.active_config_id
-    } else {
-        for cfg in configs {
-            if meta.active_configuration is .Some(name) {
-                if cfg.name == name { break cfg.index }
-            }
+    let thumbnail: Option<typeo_core.Thumbnail> = if options.need_thumbnail {
+        let active_idx: u32 = if tree_opt is .Some(tree) {
+            tree.active_config_id
         } else {
-            if configs.is_empty() { 0u32 } else { configs[0].index }
+            for cfg in configs {
+                if meta.active_configuration is .Some(name) {
+                    if cfg.name == name { break cfg.index }
+                }
+            } else {
+                if configs.is_empty() { 0u32 } else { configs[0].index }
+            }
         }
-    }
-    let thumbnail = extract_thumbnail(archive, active_idx, mut diag)
-    if thumbnail is .Some(thumb) {
-        meta.has_thumbnail = true
-        meta.thumbnail_format = .Some(thumb.format)
-        meta.thumbnail_bytes_len = thumb.bytes.len()
+        let thumb_opt = extract_thumbnail(archive, active_idx, mut diag)
+        if thumb_opt is .Some(thumb) {
+            meta.has_thumbnail = true
+            meta.thumbnail_format = .Some(thumb.format)
+            meta.thumbnail_bytes_len = thumb.bytes.len()
+        }
+        move thumb_opt
+    } else {
+        .None
     }
 
     // 5. Extract external references & build BOM
@@ -108,18 +125,31 @@ pub fn parse_document(
         .Some(t) => .Some(t),
         .None => .None,
     }
-    let external_refs = extract_external_references(archive, tree_view)
-    for r in external_refs {
-        meta.external_references.push(r.clone())
-    }
     let doc_name = if !file_path.is_empty() { path_basename(file_path) } else { "document" }
-    let bom = build_bom(doc_name, tree_view, external_refs.view_of(), mut diag)
+    let (external_refs, bom): (Vec<str>, typeo_core.BomReport) = if options.need_bom {
+        let refs = extract_external_references(archive, tree_view)
+        for r in refs {
+            meta.external_references.push(r.clone())
+        }
+        let report = build_bom(doc_name, tree_view, refs.view_of(), mut diag)
+        (move refs, move report)
+    } else {
+        ([], typeo_core.BomReport.new(doc_name.clone()))
+    }
 
     // 6. Locate & unpack embedded Parasolid XT payloads (with LocalBodies fallback)
-    let parasolid_blobs = extract_parasolid_blobs(archive, configs.view_of(), mut diag)
+    let parasolid_blobs: Vec<ExtractedParasolid> = if options.need_parasolid {
+        extract_parasolid_blobs(archive, configs.view_of(), mut diag)
+    } else {
+        []
+    }
 
     // 7. Decode cached tessellations & assemble SceneIR
-    let scene = build_scene(archive, meta.materials.view_of(), tree_view, doc_name, mut diag)
+    let scene: typeo_core.SceneIR = if options.need_scene {
+        build_scene(archive, meta.materials.view_of(), tree_view, doc_name, mut diag)
+    } else {
+        typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    }
 
     // Copy final diagnostics into meta summary as well
     for d in diag.entries_view() {
@@ -137,9 +167,25 @@ pub fn parse_document(
     }
 }
 
+/// Parses a SOLIDWORKS document from an already-unpacked [[typeo_core.ContainerArchive]] and
+/// optional `[MS-OLEPS]` property sets (`ole_props`), collecting structured diagnostics rather
+/// than failing hard on partial or unfamiliar streams.
+pub fn parse_document(
+    archive: typeo_core.ContainerArchive,
+    ole_props: [typeo_core.PropertySet],
+    file_path: str,
+) -> SwDocument {
+    parse_document_with_options(archive, ole_props, file_path, ParseOptions {})
+}
+
 /// Convenience entry point returning only [[typeo_core.DocumentMeta]] (used by `app` CLI inspect).
 pub fn inspect_meta(archive: typeo_core.ContainerArchive, path_hint: str) -> typeo_core.DocumentMeta {
     let empty_props: [typeo_core.PropertySet; 0] = []
-    let doc = parse_document(archive, empty_props, path_hint)
+    let doc = parse_document_with_options(
+        archive,
+        empty_props,
+        path_hint,
+        ParseOptions { need_thumbnail: true, need_bom: true, need_parasolid: false, need_scene: false },
+    )
     doc.meta
 }

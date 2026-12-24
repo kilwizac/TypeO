@@ -77,9 +77,25 @@ pub fn read_xt_short_string(mut r: std.bytes.Reader, stream: str) -> str fails {
     latin1_to_utf8(raw)
 }
 
+/// Maximum node index served by the O(1) direct slot table on [[XtDocument]] before falling back
+/// to the HashDoS-safe `SecureMap` (caps direct table memory at 4 MiB even for adversarial indices).
+priv const DIRECT_SLOT_CAP: u32 = 1_048_576u32
+
 /// Typed decoded value of one Parasolid node field.
+/// Fixed single-element fields (`Fixed(1)`) are stored inline (`Byte1`, `Int1`, `Double1`,
+/// `Vec3Val`, `Ptr1`) with zero heap allocation; array and variable-length fields use `Vec`.
 @derive(Eq, Show)
 pub enum XtValue {
+    /// Inline single byte/char/bool (`u`, `c`, `l` with `Fixed(1)`).
+    Byte1 { value: u8 }
+    /// Inline single signed/unsigned integer (`n`, `w`, `d`, `t` with `Fixed(1)`).
+    Int1 { value: i32 }
+    /// Inline single IEEE-754 double (`f` with `Fixed(1)`).
+    Double1 { value: f64 }
+    /// Inline single 3D vector/position (`v`, `h` with `Fixed(1)`).
+    Vec3Val { x: f64, y: f64, z: f64 }
+    /// Inline single node pointer index (`p` with `Fixed(1)`; `0` = NULL).
+    Ptr1 { value: u32 }
     /// Raw byte/char/bool array (`u`, `c`, `l`).
     Bytes { values: Vec<u8> }
     /// Signed/unsigned integer array (`n`, `w`, `d`, `t`).
@@ -126,6 +142,7 @@ pub fn XtNode.ptr(n: XtNode, name: str) -> u32 {
 pub fn XtNode.ptr_at(n: XtNode, name: str, i: u64) -> u32 {
     let .Some(f) = n.field_view(name) else { return 0u32 }
     match f.value {
+        .Ptr1 { value } => if i == 0u64 { value } else { 0u32 },
         .Ptrs { values } => if i < values.len() { values[i] } else { 0u32 },
         _ => 0u32,
     }
@@ -144,6 +161,7 @@ pub fn XtNode.ptrs(n: XtNode, name: str) -> Option<[u32]> {
 pub fn XtNode.int(n: XtNode, name: str) -> Option<i32> {
     let .Some(f) = n.field_view(name) else { return .None }
     match f.value {
+        .Int1 { value } => if is_null_int(value) { .None } else { .Some(value) },
         .Ints { values } => {
             if values.is_empty() || is_null_int(values[0]) { .None } else { .Some(values[0]) }
         },
@@ -164,6 +182,7 @@ pub fn XtNode.ints(n: XtNode, name: str) -> Option<[i32]> {
 pub fn XtNode.bool_val(n: XtNode, name: str) -> bool {
     let .Some(f) = n.field_view(name) else { return false }
     match f.value {
+        .Byte1 { value } => value != 0u8,
         .Bytes { values } => !values.is_empty() && values[0] != 0u8,
         _ => false,
     }
@@ -173,6 +192,7 @@ pub fn XtNode.bool_val(n: XtNode, name: str) -> bool {
 pub fn XtNode.byte_val(n: XtNode, name: str) -> u8 {
     let .Some(f) = n.field_view(name) else { return 0u8 }
     match f.value {
+        .Byte1 { value } => value,
         .Bytes { values } => if values.is_empty() { 0u8 } else { values[0] },
         _ => 0u8,
     }
@@ -182,6 +202,9 @@ pub fn XtNode.byte_val(n: XtNode, name: str) -> u8 {
 pub fn XtNode.double(n: XtNode, name: str) -> Option<f64> {
     let .Some(f) = n.field_view(name) else { return .None }
     match f.value {
+        .Double1 { value } => {
+            if !value.is_finite() || is_null_double(value) { .None } else { .Some(value) }
+        },
         .Doubles { values } => {
             if values.is_empty() || !values[0].is_finite() || is_null_double(values[0]) {
                 .None
@@ -204,11 +227,21 @@ pub fn XtNode.doubles(n: XtNode, name: str) -> Option<[f64]> {
 
 /// Reads a 3D vector/position (`v` or `h`) field as [[typeo_core.Vec3]].
 pub fn XtNode.vec3(n: XtNode, name: str) -> Option<typeo_core.Vec3> {
-    let .Some(ds) = n.doubles(name) else { return .None }
-    if ds.len() < 3u64 { return .None }
-    if is_null_double(ds[0]) || is_null_double(ds[1]) || is_null_double(ds[2]) { return .None }
-    if !ds[0].is_finite() || !ds[1].is_finite() || !ds[2].is_finite() { return .None }
-    .Some(typeo_core.Vec3.new(ds[0], ds[1], ds[2]))
+    let .Some(f) = n.field_view(name) else { return .None }
+    match f.value {
+        .Vec3Val { x, y, z } => {
+            if is_null_double(x) || is_null_double(y) || is_null_double(z) { return .None }
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() { return .None }
+            .Some(typeo_core.Vec3.new(x, y, z))
+        },
+        .Doubles { values } => {
+            if values.len() < 3u64 { return .None }
+            if is_null_double(values[0]) || is_null_double(values[1]) || is_null_double(values[2]) { return .None }
+            if !values[0].is_finite() || !values[1].is_finite() || !values[2].is_finite() { return .None }
+            .Some(typeo_core.Vec3.new(values[0], values[1], values[2]))
+        },
+        _ => .None,
+    }
 }
 
 /// Decodes a `Bytes` (`c[VAR]`) field as Latin-1 text (used by `ATT_DEF_ID`, `CHAR_VALUES`, `KEY`).
@@ -216,24 +249,39 @@ pub fn XtNode.string_val(n: XtNode, name: str) -> str {
     let .Some(f) = n.field_view(name) else { return "" }
     match f.value {
         .Bytes { values } => latin1_to_utf8(values.view_of()),
+        .Byte1 { value } => latin1_to_utf8([value]),
         _ => "",
     }
 }
 
-/// Arena-backed decoded Parasolid XT document with O(1) SipHash node-index lookup.
+/// Arena-backed decoded Parasolid XT document with O(1) direct-slot lookup (`index < 1M`) and
+/// HashDoS-safe `SecureMap` fallback for large/sparse node indices.
 pub struct XtDocument {
     pub header: XtHeader
     pub root_index: u32 = 0u32
     pub nodes: Vec<XtNode> = []
+    priv direct_slots: Vec<u32> = []
     priv index_map: std.SecureMap<u32, u64>
     pub diagnostics: typeo_core.DiagnosticLog
 }
 
+/// Returns the dense `0..doc.node_count()` slot of node `index`, or `.None` if absent.
+pub fn XtDocument.node_slot(doc: XtDocument, index: u32) -> Option<u64> {
+    if index == 0u32 { return .None }
+    let idx = index.to_u64()
+    if idx < doc.direct_slots.len() {
+        let slot1 = doc.direct_slots[idx]
+        if slot1 == 0u32 { return .None }
+        return .Some((slot1 - 1u32).to_u64())
+    }
+    if index < DIRECT_SLOT_CAP { return .None }
+    doc.index_map.get_cloned(index)
+}
+
 /// Returns a zero-copy view of node `index`, or `.None` if `index == 0` or missing.
 pub fn XtDocument.node_view(doc: XtDocument, index: u32) -> Option<view XtNode> {
-    if index == 0u32 { return .None }
-    let .Some(pos) = doc.index_map.get_cloned(index) else { return .None }
-    doc.nodes.get_view(pos)
+    let .Some(slot) = doc.node_slot(index) else { return .None }
+    doc.nodes.get_view(slot)
 }
 
 pub fn XtDocument.node_count(doc: XtDocument) -> u64 {
@@ -241,7 +289,7 @@ pub fn XtDocument.node_count(doc: XtDocument) -> u64 {
 }
 
 pub fn XtDocument.contains_node(doc: XtDocument, index: u32) -> bool {
-    index != 0u32 && doc.index_map.contains(index)
+    doc.node_slot(index) is .Some(_)
 }
 
 /// Returns all node indices matching `ntype` in stream order.
@@ -270,6 +318,11 @@ pub fn XtDocument.validate_pointers(doc: XtDocument) fails { typeo_core.ParseErr
         for f in n.fields {
             if is_session_link(n.node_type, f.name) { continue }
             match f.value {
+                .Ptr1 { value } => {
+                    if value != 0u32 && !doc.contains_node(value) {
+                        fail typeo_core.ParseError.EntityNotFound { id: value.to_u64() }
+                    }
+                },
                 .Ptrs { values } => {
                     for p in values {
                         if p != 0u32 && !doc.contains_node(p) {
@@ -311,8 +364,11 @@ pub fn XtDocument.extract_entity_color(doc: XtDocument, entity_idx: u32) -> Opti
     let cur: u32 = ent.ptr("attributes_features")
     if cur == 0u32 { return .None }
 
-    let key = std.crypto.SipKey.from_bytes(DOC_SIP_KEY)
-    let visited: std.SecureMap<u32, ()> = std.SecureMap.with_key(key)
+    // Stack-allocated fast-path cycle guard for short attribute chains (avoids per-face SecureMap alloc).
+    let small_vis: [u32; 16] = [0u32; 16]
+    let small_len: u64 = 0u64
+    let overflow_vis: Vec<std.SecureMap<u32, ()>> = []
+
     let has_rgb: bool = false
     let r: f32 = 0.8f32
     let g: f32 = 0.8f32
@@ -321,8 +377,26 @@ pub fn XtDocument.extract_entity_color(doc: XtDocument, entity_idx: u32) -> Opti
     let steps: u64 = 0u64
 
     while cur != 0u32 && steps < MAX_CHAIN_STEPS {
-        if visited.contains(cur) { break }
-        visited.insert(cur, ())
+        if !overflow_vis.is_empty() {
+            if overflow_vis[0].contains(cur) { break }
+            overflow_vis[0].insert(cur, ())
+        } else {
+            let dup = for k in 0..small_len {
+                if small_vis[k] == cur { break true }
+            } else {
+                false
+            }
+            if dup { break }
+            if small_len < 16u64 {
+                small_vis[small_len] = cur
+                small_len += 1u64
+            } else {
+                let ov = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(DOC_SIP_KEY))
+                for k in 0..16u64 { ov.insert(small_vis[k], ()) }
+                ov.insert(cur, ())
+                overflow_vis.push(move ov)
+            }
+        }
         steps += 1u64
         let .Some(node) = doc.node_view(cur) else { break }
         if node.node_type == NT_ATTRIBUTE {
@@ -366,10 +440,12 @@ pub fn XtDocument.extract_entity_color(doc: XtDocument, entity_idx: u32) -> Opti
 }
 
 /// Reads `count` elements of `kind` from BIG-ENDIAN Neutral Binary reader `r`.
+/// When `fixed_scalar` is true (`FieldCount.Fixed(1)`), stores scalar values inline with zero heap allocation.
 priv fn read_field_value(
     mut r: std.bytes.Reader,
     kind: FieldKind,
     count: u64,
+    fixed_scalar: bool,
     stream: str,
 ) -> XtValue fails { typeo_core.ParseError } {
     if count > DEFAULT_MAX_VAR_ELEMENTS {
@@ -379,6 +455,65 @@ priv fn read_field_value(
             detail: "Parasolid field element count ${count} exceeds safety cap",
         }
     }
+    if fixed_scalar && count == 1u64 {
+        match kind {
+            .ByteU | .CharC | .BoolL => {
+                let off = r.pos()
+                let .Some(v) = r.u8() else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: off }
+                }
+                return XtValue.Byte1 { value: v }
+            },
+            .ShortN => {
+                let off = r.pos()
+                let .Some(v) = r.i16_be() else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: off }
+                }
+                return XtValue.Int1 { value: v.to_i32() }
+            },
+            .WordW => {
+                let off = r.pos()
+                let .Some(v) = r.u16_be() else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: off }
+                }
+                return XtValue.Int1 { value: v.to_u32().to_i32() }
+            },
+            .IntD | .TagT => {
+                let off = r.pos()
+                let .Some(v) = r.i32_be() else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: off }
+                }
+                return XtValue.Int1 { value: v }
+            },
+            .DoubleF => {
+                let off = r.pos()
+                let .Some(v) = typeo_core.read_f64_be(mut r) else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: off }
+                }
+                return XtValue.Double1 { value: v }
+            },
+            .VecV | .HVecH => {
+                let o0 = r.pos()
+                let .Some(x) = typeo_core.read_f64_be(mut r) else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: o0 }
+                }
+                let o1 = r.pos()
+                let .Some(y) = typeo_core.read_f64_be(mut r) else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: o1 }
+                }
+                let o2 = r.pos()
+                let .Some(z) = typeo_core.read_f64_be(mut r) else {
+                    fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: o2 }
+                }
+                return XtValue.Vec3Val { x, y, z }
+            },
+            .PtrP => {
+                let idx = read_xt_index(mut r, stream)?
+                return XtValue.Ptr1 { value: idx }
+            },
+            .IntervalI | .BoxB => {},
+        }
+    }
     match kind {
         .ByteU | .CharC | .BoolL => {
             let off = r.pos()
@@ -386,7 +521,7 @@ priv fn read_field_value(
                 fail typeo_core.ParseError.UnexpectedEof { stream: stream.clone(), offset: off }
             }
             let out: Vec<u8> = Vec.with_capacity(count)
-            for b in raw { out.push(b) }
+            out.push_bytes(raw)
             XtValue.Bytes { values: out }
         },
         .ShortN => {
@@ -509,6 +644,7 @@ pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { t
             header,
             root_index: 0u32,
             nodes: [],
+            direct_slots: [],
             index_map: std.SecureMap.with_key(key),
             diagnostics: diag,
         }
@@ -521,7 +657,9 @@ pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { t
 
     let has_embedded_schema = header.base_schema is .Some(_)
     let registry = SchemaRegistry.sch_13006()
-    let nodes: Vec<XtNode> = []
+    let est_nodes = std.num.min<u64>(bytes.len() / 32u64 + 16u64, max_nodes)
+    let nodes: Vec<XtNode> = Vec.with_capacity(est_nodes)
+    let direct_slots: Vec<u32> = Vec.with_capacity(std.num.min<u64>(est_nodes + 16u64, DIRECT_SLOT_CAP.to_u64()))
     let index_map: std.SecureMap<u32, u64> = std.SecureMap.with_key(key)
     let root_index: u32 = 0u32
     let saw_terminator: bool = false
@@ -595,7 +733,13 @@ pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { t
                 detail: "non-terminator Parasolid node cannot have index 0",
             }
         }
-        if index_map.contains(node_index) {
+        let is_dup = if node_index < DIRECT_SLOT_CAP {
+            let ni = node_index.to_u64()
+            ni < direct_slots.len() && direct_slots[ni] != 0u32
+        } else {
+            index_map.contains(node_index)
+        }
+        if is_dup {
             fail typeo_core.ParseError.MalformedStream {
                 stream,
                 offset: idx_off,
@@ -608,11 +752,11 @@ pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { t
 
         let fields: Vec<XtField> = Vec.with_capacity(layout.fields.len())
         for fd in layout.fields {
-            let elem_count: u64 = match fd.count {
-                .Fixed(c) => c.to_u64(),
-                .Variable => var_count,
+            let (elem_count, is_fixed_scalar): (u64, bool) = match fd.count {
+                .Fixed(c) => (c.to_u64(), c == 1u32),
+                .Variable => (var_count, false),
             }
-            let val = read_field_value(mut r, fd.kind, elem_count, stream)?
+            let val = read_field_value(mut r, fd.kind, elem_count, is_fixed_scalar, stream)?
             fields.push(XtField {
                 name: fd.name.clone(),
                 kind: fd.kind,
@@ -635,7 +779,18 @@ pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { t
             type_name: layout.name.clone(),
             fields,
         })
-        index_map.insert(node_index, slot)
+        if node_index < DIRECT_SLOT_CAP {
+            let ni = node_index.to_u64()
+            if ni >= direct_slots.len() {
+                direct_slots.reserve(ni + 1u64 - direct_slots.len())
+                while direct_slots.len() <= ni {
+                    direct_slots.push(0u32)
+                }
+            }
+            direct_slots[ni] = (slot + 1u64).to_u32()
+        } else {
+            index_map.insert(node_index, slot)
+        }
     }
 
     if !saw_terminator {
@@ -649,6 +804,7 @@ pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { t
         header,
         root_index,
         nodes,
+        direct_slots,
         index_map,
         diagnostics: diag,
     }

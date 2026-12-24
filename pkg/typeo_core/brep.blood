@@ -297,7 +297,7 @@ pub fn BRepModel.add_body(mut m: BRepModel, move b: BRepBody) -> BodyId {
 }
 
 /// Vertex positions quantised to 1e-3 model units, sorted for lookup. Out-of-range points are skipped.
-priv fn BRepModel.sorted_vertex_keys(m: BRepModel) -> Vec<(i64, i64, i64)> {
+pub fn BRepModel.sorted_vertex_keys(m: BRepModel) -> Vec<(i64, i64, i64)> {
     let keys: Vec<(i64, i64, i64)> = Vec.with_capacity(m.vertices.len())
     for v in m.vertices {
         let p = v.point.scale(1000.0f64)
@@ -308,12 +308,11 @@ priv fn BRepModel.sorted_vertex_keys(m: BRepModel) -> Vec<(i64, i64, i64)> {
     keys
 }
 
-/// Fraction (`0..=1`) of the vertices of `m` that coincide with a vertex of `other`. Tells an earlier
-/// state of a body, which shares most of its vertices with the edited one, from a separate body.
-pub fn BRepModel.vertex_overlap(m: BRepModel, other: BRepModel) -> f64 {
+/// Fraction (`0..=1`) of the vertices of `m` that coincide with a pre-sorted vertex key list
+/// produced by [[BRepModel.sorted_vertex_keys]].
+pub fn BRepModel.vertex_overlap_with_keys(m: BRepModel, theirs: [(i64, i64, i64)]) -> f64 {
     let mine = m.sorted_vertex_keys()
-    if mine.is_empty() { return 0.0f64 }
-    let theirs = other.sorted_vertex_keys()
+    if mine.is_empty() || theirs.is_empty() { return 0.0f64 }
     let shared: u64 = 0u64
     let at: u64 = 0u64
     for key in mine {
@@ -321,6 +320,13 @@ pub fn BRepModel.vertex_overlap(m: BRepModel, other: BRepModel) -> f64 {
         if at < theirs.len() && theirs[at] == key { shared += 1u64 }
     }
     shared.to_f64() / mine.len().to_f64()
+}
+
+/// Fraction (`0..=1`) of the vertices of `m` that coincide with a vertex of `other`. Tells an earlier
+/// state of a body, which shares most of its vertices with the edited one, from a separate body.
+pub fn BRepModel.vertex_overlap(m: BRepModel, other: BRepModel) -> f64 {
+    let theirs = other.sorted_vertex_keys()
+    m.vertex_overlap_with_keys(theirs.view_of())
 }
 
 /// Validates arena referential integrity and core B-spline array invariants, returning any

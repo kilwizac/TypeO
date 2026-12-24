@@ -17,10 +17,27 @@ priv struct SplineBasis {
     priv periodic: bool
 }
 
+priv const MAX_STACK_BASIS: u64 = 16u64
+
 /// The `2..=degree+1` consecutive basis functions that are non-zero at one parameter.
 priv struct BasisValues {
     priv first: u64
     priv values: Vec<f64>
+}
+
+/// Stack-allocated Cox-de Boor basis values for degree `< 16` (zero heap allocation).
+priv struct StackBasis {
+    priv first: u64
+    priv len: u64
+    priv values: [f64; 16]
+}
+
+/// Stack-allocated Cox-de Boor basis values and first derivatives for degree `< 16`.
+priv struct StackBasisDeriv {
+    priv first: u64
+    priv len: u64
+    priv values: [f64; 16]
+    priv derivs: [f64; 16]
 }
 
 priv fn spline_basis(
@@ -62,16 +79,77 @@ priv fn SplineBasis.wrap(s: SplineBasis, t: f64) -> f64 {
     std.f64.clamp(t - ((t - lo) / period).floor() * period, lo, hi)
 }
 
-/// Cox-de Boor evaluation of the non-zero basis functions at `t`.
-priv fn spline_basis_at(s: SplineBasis, t_raw: f64) -> BasisValues {
-    let t = s.wrap(t_raw)
-    let lo: u64 = s.degree
-    let hi: u64 = s.count
+/// Finds the active knot span `lo` in `[deg, count - 1]` for wrapped parameter `t`.
+priv fn find_knot_span(knots: [f64], deg: u64, count: u64, t: f64) -> u64 {
+    let lo: u64 = deg
+    let hi: u64 = count
     while hi - lo > 1u64 {
         let mid = (lo + hi) / 2u64
-        if s.knots[mid] <= t { lo = mid } else { hi = mid }
+        if knots[mid] <= t { lo = mid } else { hi = mid }
     }
-    while lo > s.degree && s.knots[lo] == s.knots[lo + 1u64] { lo -= 1u64 }
+    while lo > deg && knots[lo] == knots[lo + 1u64] { lo -= 1u64 }
+    lo
+}
+
+/// Zero-allocation Cox-de Boor evaluation (Piegl & Tiller Algorithm A2.2) for `deg < 16`.
+priv fn stack_basis_at_flat(knots: [f64], deg: u64, count: u64, t: f64) -> StackBasis {
+    let lo = find_knot_span(knots, deg, count, t)
+    let values: [f64; 16] = [0.0f64; 16]
+    let left: [f64; 16] = [0.0f64; 16]
+    let right: [f64; 16] = [0.0f64; 16]
+    values[0] = 1.0f64
+    for j in 1u64..deg + 1u64 {
+        left[j] = t - knots[lo + 1u64 - j]
+        right[j] = knots[lo + j] - t
+        let saved: f64 = 0.0f64
+        for r in 0u64..j {
+            let denom = right[r + 1u64] + left[j - r]
+            let temp = if denom > 0.0f64 { values[r] / denom } else { 0.0f64 }
+            values[r] = saved + right[r + 1u64] * temp
+            saved = left[j - r] * temp
+        }
+        values[j] = saved
+    }
+    StackBasis { first: lo - deg, len: deg + 1u64, values }
+}
+
+/// Zero-allocation Cox-de Boor evaluation of basis values and first derivatives for `deg < 16`.
+priv fn stack_basis_at_flat_with_deriv(knots: [f64], deg: u64, count: u64, t: f64) -> StackBasisDeriv {
+    let lo = find_knot_span(knots, deg, count, t)
+    let values: [f64; 16] = [0.0f64; 16]
+    let derivs: [f64; 16] = [0.0f64; 16]
+    let left: [f64; 16] = [0.0f64; 16]
+    let right: [f64; 16] = [0.0f64; 16]
+    values[0] = 1.0f64
+    for j in 1u64..deg + 1u64 {
+        left[j] = t - knots[lo + 1u64 - j]
+        right[j] = knots[lo + j] - t
+        let saved: f64 = 0.0f64
+        let is_last = j == deg
+        let df = j.to_f64()
+        let saved_d: f64 = 0.0f64
+        for r in 0u64..j {
+            let denom = right[r + 1u64] + left[j - r]
+            let temp = if denom > 0.0f64 { values[r] / denom } else { 0.0f64 }
+            values[r] = saved + right[r + 1u64] * temp
+            saved = left[j - r] * temp
+            if is_last {
+                derivs[r] = saved_d - df * temp
+                saved_d = df * temp
+            }
+        }
+        values[j] = saved
+        if is_last {
+            derivs[j] = saved_d
+        }
+    }
+    StackBasisDeriv { first: lo - deg, len: deg + 1u64, values, derivs }
+}
+
+/// Cox-de Boor evaluation of the non-zero basis functions at `t` (heap fallback for arbitrary degree).
+priv fn spline_basis_at(s: SplineBasis, t_raw: f64) -> BasisValues {
+    let t = s.wrap(t_raw)
+    let lo = find_knot_span(s.knots.view_of(), s.degree, s.count, t)
 
     let values: Vec<f64> = [1.0f64]
     for d in 1u64..s.degree + 1u64 {
@@ -91,13 +169,7 @@ priv fn spline_basis_at(s: SplineBasis, t_raw: f64) -> BasisValues {
 /// Cox-de Boor evaluation of both the non-zero basis functions and their first derivatives at `t`.
 priv fn SplineBasis.at_with_deriv(s: SplineBasis, t_raw: f64) -> (BasisValues, Vec<f64>) {
     let t = s.wrap(t_raw)
-    let lo: u64 = s.degree
-    let hi: u64 = s.count
-    while hi - lo > 1u64 {
-        let mid = (lo + hi) / 2u64
-        if s.knots[mid] <= t { lo = mid } else { hi = mid }
-    }
-    while lo > s.degree && s.knots[lo] == s.knots[lo + 1u64] { lo -= 1u64 }
+    let lo = find_knot_span(s.knots.view_of(), s.degree, s.count, t)
 
     let values: Vec<f64> = [1.0f64]
     let derivs: Vec<f64> = Vec.filled(s.degree + 1u64, 0.0f64)
@@ -152,6 +224,25 @@ priv fn spline_surface(doc: XtDocument, surf_idx: u32) -> Option<SplineSurface> 
 }
 
 priv fn SplineSurface.point(s: SplineSurface, u: f64, v: f64) -> typeo_core.Vec3 {
+    if s.u.degree < MAX_STACK_BASIS && s.v.degree < MAX_STACK_BASIS {
+        let bu = stack_basis_at_flat(s.u.knots.view_of(), s.u.degree, s.u.count, s.u.wrap(u))
+        let bv = stack_basis_at_flat(s.v.knots.view_of(), s.v.degree, s.v.count, s.v.wrap(v))
+        let has_w = !s.weights.is_empty()
+        let sum = typeo_core.VEC3_ZERO
+        let total: f64 = 0.0f64
+        for i in 0u64..bu.len {
+            let bi = bu.values[i]
+            let row_base = (bu.first + i) * s.v.count + bv.first
+            for j in 0u64..bv.len {
+                let k = row_base + j
+                let weight = if has_w && k < s.weights.len() { s.weights[k] } else { 1.0f64 }
+                let b = bi * bv.values[j] * weight
+                sum = sum.add(s.poles[k].scale(b))
+                total += b
+            }
+        }
+        return if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+    }
     let bu = spline_basis_at(s.u, u)
     let bv = spline_basis_at(s.v, v)
     let sum = typeo_core.VEC3_ZERO
@@ -169,6 +260,44 @@ priv fn SplineSurface.point(s: SplineSurface, u: f64, v: f64) -> typeo_core.Vec3
 }
 
 priv fn SplineSurface.point_and_partials(s: SplineSurface, u: f64, v: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3)> {
+    if s.u.degree < MAX_STACK_BASIS && s.v.degree < MAX_STACK_BASIS {
+        let bu = stack_basis_at_flat_with_deriv(s.u.knots.view_of(), s.u.degree, s.u.count, s.u.wrap(u))
+        let bv = stack_basis_at_flat_with_deriv(s.v.knots.view_of(), s.v.degree, s.v.count, s.v.wrap(v))
+        let has_w = !s.weights.is_empty()
+        let sum = typeo_core.VEC3_ZERO
+        let sum_u = typeo_core.VEC3_ZERO
+        let sum_v = typeo_core.VEC3_ZERO
+        let total: f64 = 0.0f64
+        let total_u: f64 = 0.0f64
+        let total_v: f64 = 0.0f64
+        for i in 0u64..bu.len {
+            let bi = bu.values[i]
+            let dbi = bu.derivs[i]
+            let row_base = (bu.first + i) * s.v.count + bv.first
+            for j in 0u64..bv.len {
+                let bj = bv.values[j]
+                let dbj = bv.derivs[j]
+                let k = row_base + j
+                let weight = if has_w && k < s.weights.len() { s.weights[k] } else { 1.0f64 }
+                let p = s.poles[k]
+                let b00 = bi * bj * weight
+                let b10 = dbi * bj * weight
+                let b01 = bi * dbj * weight
+                sum = sum.add(p.scale(b00))
+                sum_u = sum_u.add(p.scale(b10))
+                sum_v = sum_v.add(p.scale(b01))
+                total += b00
+                total_u += b10
+                total_v += b01
+            }
+        }
+        if total == 0.0f64 { return .None }
+        let inv_w = 1.0f64 / total
+        let pt = sum.scale(inv_w)
+        let pu = sum_u.sub(pt.scale(total_u)).scale(inv_w)
+        let pv = sum_v.sub(pt.scale(total_v)).scale(inv_w)
+        return .Some((pt, pu, pv))
+    }
     let (bu, du) = s.u.at_with_deriv(u)
     let (bv, dv) = s.v.at_with_deriv(v)
     let sum = typeo_core.VEC3_ZERO
@@ -236,6 +365,19 @@ priv fn cached_bcurve_eval_point(
     weights: [f64],
     t: f64,
 ) -> typeo_core.Vec3 {
+    if basis.degree < MAX_STACK_BASIS {
+        let b = stack_basis_at_flat(basis.knots.view_of(), basis.degree, basis.count, basis.wrap(t))
+        let has_w = !weights.is_empty()
+        let sum = typeo_core.VEC3_ZERO
+        let total: f64 = 0.0f64
+        for i in 0u64..b.len {
+            let k = b.first + i
+            let share = b.values[i] * (if has_w && k < weights.len() { weights[k] } else { 1.0f64 })
+            sum = sum.add(poles[k].scale(share))
+            total += share
+        }
+        return if total == 0.0f64 { sum } else { sum.scale(1.0f64 / total) }
+    }
     let b = spline_basis_at(basis, t)
     let sum = typeo_core.VEC3_ZERO
     let total: f64 = 0.0f64
@@ -288,6 +430,35 @@ priv fn CachedBCurve.point(c: CachedBCurve, t: f64) -> typeo_core.Vec3 {
 }
 
 priv fn CachedBCurve.point_and_deriv(c: CachedBCurve, t: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    if c.basis.degree < MAX_STACK_BASIS {
+        let b = stack_basis_at_flat_with_deriv(
+            c.basis.knots.view_of(),
+            c.basis.degree,
+            c.basis.count,
+            c.basis.wrap(t),
+        )
+        let has_w = !c.weights.is_empty()
+        let sum = typeo_core.VEC3_ZERO
+        let sum_t = typeo_core.VEC3_ZERO
+        let total: f64 = 0.0f64
+        let total_t: f64 = 0.0f64
+        for i in 0u64..b.len {
+            let k = b.first + i
+            let wt = if has_w && k < c.weights.len() { c.weights[k] } else { 1.0f64 }
+            let b0 = b.values[i] * wt
+            let b1 = b.derivs[i] * wt
+            let p = c.poles[k]
+            sum = sum.add(p.scale(b0))
+            sum_t = sum_t.add(p.scale(b1))
+            total += b0
+            total_t += b1
+        }
+        if total == 0.0f64 { return .None }
+        let inv_w = 1.0f64 / total
+        let p = sum.scale(inv_w)
+        let dp = sum_t.sub(p.scale(total_t)).scale(inv_w)
+        return .Some((p, dp))
+    }
     let (b, db) = c.basis.at_with_deriv(t)
     let sum = typeo_core.VEC3_ZERO
     let sum_t = typeo_core.VEC3_ZERO
@@ -515,11 +686,18 @@ priv fn cached_spine_project_fast(sp: CachedSpine, q: typeo_core.Vec3) -> Option
     }
 }
 
+/// Pre-unpacked analytic section/profile curve in millimeters (avoids per-eval XT node lookups).
+priv enum ProfileAnalytic {
+    Line { origin_mm: typeo_core.Vec3, dir_mm: typeo_core.Vec3 }
+    Conic { frame: typeo_core.Axis2Placement3D, y_axis: typeo_core.Vec3, a_mm: f64, b_mm: f64 }
+}
+
 /// The section of a `SWEPT_SURF` or the profile of a `SPUN_SURF`, in its own parameter.
 priv struct ProfileCurve {
     priv curve_idx: u32
     priv reversed: bool
     priv spline: Option<CachedBCurve>
+    priv analytic: Option<ProfileAnalytic>
 }
 
 priv fn profile_curve(doc: XtDocument, curve_idx: u32) -> Option<ProfileCurve> {
@@ -534,57 +712,65 @@ priv fn profile_curve(doc: XtDocument, curve_idx: u32) -> Option<ProfileCurve> {
         idx = next
     }
     let .Some(node) = doc.node_view(idx) else { return .None }
-    if node.node_type == NT_LINE || node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
-        return .Some(ProfileCurve { curve_idx: idx, reversed, spline: .None })
+    if node.node_type == NT_LINE {
+        let origin_mm = node.vec3("pvec")?.scale(M_TO_MM)
+        let dir_mm = node.vec3("direction")?.scale(M_TO_MM)
+        return .Some(ProfileCurve {
+            curve_idx: idx,
+            reversed,
+            spline: .None,
+            analytic: .Some(ProfileAnalytic.Line { origin_mm, dir_mm }),
+        })
+    }
+    if node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
+        let frame = build_frame_mm(node.vec3("centre")?, node.vec3("normal")?, node.vec3("x_axis")?)
+        let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
+        let (a_mm, b_mm) = if node.node_type == NT_CIRCLE {
+            let r = node.double("radius")? * M_TO_MM
+            (r, r)
+        } else {
+            (node.double("major_radius")? * M_TO_MM, node.double("minor_radius")? * M_TO_MM)
+        }
+        return .Some(ProfileCurve {
+            curve_idx: idx,
+            reversed,
+            spline: .None,
+            analytic: .Some(ProfileAnalytic.Conic { frame, y_axis, a_mm, b_mm }),
+        })
     }
     if node.node_type != NT_B_CURVE { return .None }
     let bc = cached_bcurve_from_xt(doc, idx)?
-    .Some(ProfileCurve { curve_idx: idx, reversed, spline: .Some(move bc) })
+    .Some(ProfileCurve { curve_idx: idx, reversed, spline: .Some(move bc), analytic: .None })
 }
 
-priv fn ProfileCurve.point(c: ProfileCurve, doc: XtDocument, t: f64) -> Option<typeo_core.Vec3> {
+priv fn ProfileCurve.point(c: ProfileCurve, _doc: XtDocument, t: f64) -> Option<typeo_core.Vec3> {
     if c.spline is .Some(bc) {
         return .Some(bc.point(t))
     }
-    let node = doc.node_view(c.curve_idx)?
-    if node.node_type == NT_LINE {
-        return .Some(node.vec3("pvec")?.add(node.vec3("direction")?.scale(t)).scale(M_TO_MM))
+    match c.analytic {
+        .Some(.Line { origin_mm, dir_mm }) => .Some(origin_mm.add(dir_mm.scale(t))),
+        .Some(.Conic { frame, y_axis, a_mm, b_mm }) => {
+            let (s, k) = t.sin_cos()
+            .Some(frame.origin.add(frame.ref_direction.scale(k * a_mm)).add(y_axis.scale(s * b_mm)))
+        },
+        .None => .None,
     }
-    let frame = build_frame_mm(node.vec3("centre")?, node.vec3("normal")?, node.vec3("x_axis")?)
-    let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
-    let (a, b) = if node.node_type == NT_CIRCLE {
-        let r = node.double("radius")?
-        (r, r)
-    } else {
-        (node.double("major_radius")?, node.double("minor_radius")?)
-    }
-    let (s, k) = t.sin_cos()
-    .Some(frame.origin.add(frame.ref_direction.scale(k * a * M_TO_MM)).add(y_axis.scale(s * b * M_TO_MM)))
 }
 
 /// Evaluates point (in mm) and oriented tangent (honoring combined curve `sense`) along `c`.
-priv fn ProfileCurve.point_and_tangent(c: ProfileCurve, doc: XtDocument, t: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+priv fn ProfileCurve.point_and_tangent(c: ProfileCurve, _doc: XtDocument, t: f64) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
     let (pt, raw_tan): (typeo_core.Vec3, typeo_core.Vec3) = if c.spline is .Some(bc) {
         bc.point_and_deriv(t)?
     } else {
-        let node = doc.node_view(c.curve_idx)?
-        if node.node_type == NT_LINE {
-            let dir = node.vec3("direction")?
-            let p = node.vec3("pvec")?.add(dir.scale(t)).scale(M_TO_MM)
-            (p, dir.scale(M_TO_MM))
-        } else {
-            let frame = build_frame_mm(node.vec3("centre")?, node.vec3("normal")?, node.vec3("x_axis")?)
-            let y_axis = frame.y_axis() ?? typeo_core.VEC3_Y
-            let (a, b) = if node.node_type == NT_CIRCLE {
-                let r = node.double("radius")?
-                (r, r)
-            } else {
-                (node.double("major_radius")?, node.double("minor_radius")?)
-            }
-            let (s, k) = t.sin_cos()
-            let p = frame.origin.add(frame.ref_direction.scale(k * a * M_TO_MM)).add(y_axis.scale(s * b * M_TO_MM))
-            let dp = frame.ref_direction.scale(-s * a * M_TO_MM).add(y_axis.scale(k * b * M_TO_MM))
-            (p, dp)
+        match c.analytic {
+            .Some(.Line { origin_mm, dir_mm }) => (origin_mm.add(dir_mm.scale(t)), dir_mm),
+            .Some(.Conic { frame, y_axis, a_mm, b_mm }) => {
+                let (s, k) = t.sin_cos()
+                let p = frame.origin.add(frame.ref_direction.scale(k * a_mm)).add(y_axis.scale(s * b_mm))
+                let dp = frame.ref_direction.scale(-s * a_mm).add(y_axis.scale(k * b_mm))
+                (p, dp)
+            },
+            .None => return .None,
         }
     }
     .Some((pt, if c.reversed { raw_tan.neg() } else { raw_tan }))
@@ -717,8 +903,8 @@ priv enum SurfGeom {
         major_radius: f64
         minor_radius: f64
     }
-    BSpline { surf: SplineSurface }
-    Profile { surf: ProfileSurface }
+    BSpline { surf: SplineSurface, grid: Vec<(f64, f64, typeo_core.Vec3)>, du_cell: f64, dv_cell: f64 }
+    Profile { surf: ProfileSurface, spun_samples: Vec<(f64, f64, f64)> }
     BlendedEdge { spine: CachedSpine, radius: f64 }
 }
 
@@ -729,6 +915,97 @@ pub struct SurfEval {
     pub offset_mm: f64
     /// `+1.0` for `sense == '+'`, `-1.0` for `sense == '-'` on the top-level surface node.
     pub sense_sign: f64
+}
+
+/// Evaluates cylindrical `(rho, z)` of a `SPUN_SURF` (including `offset_mm`) at profile parameter `u`.
+priv fn spun_eval_rz(
+    surf: ProfileSurface,
+    offset_mm: f64,
+    doc: XtDocument,
+    u: f64,
+) -> Option<(f64, f64)> {
+    let q0: typeo_core.Vec3 = if offset_mm == 0.0f64 {
+        surf.profile.point(doc, u)?
+    } else {
+        let (c, t_u) = surf.profile.point_and_tangent(doc, u)?
+        let from_origin = c.sub(surf.origin)
+        let foot = surf.origin.add(surf.direction.scale(from_origin.dot(surf.direction)))
+        let r = c.sub(foot)
+        let n0 = match t_u.cross(surf.direction.cross(r)).normalize() {
+            .Some(v0) => v0,
+            .None => surf.spun_base_normal(doc, u + 1.0e-5f64) ?? surf.spun_base_normal(doc, u - 1.0e-5f64)?,
+        }
+        c.add(n0.scale(offset_mm))
+    }
+    let d_q = q0.sub(surf.origin)
+    let z_q = d_q.dot(surf.direction)
+    let rho_q = d_q.sub(surf.direction.scale(z_q)).norm()
+    if !rho_q.is_finite() || !z_q.is_finite() { return .None }
+    .Some((rho_q, z_q))
+}
+
+/// Precomputes the coarse `(u, rho, z)` sample table for `SPUN_SURF` with static parameter domains.
+priv fn build_spun_samples(
+    surf: ProfileSurface,
+    offset_mm: f64,
+    doc: XtDocument,
+) -> Vec<(f64, f64, f64)> {
+    if !surf.spun { return [] }
+    let (lo, hi, periodic, n_samples): (f64, f64, bool, u64) = if surf.profile.spline is .Some(bc) {
+        let l = bc.basis.knots[bc.basis.degree]
+        let h = bc.basis.knots[bc.basis.count]
+        if h <= l { return [] }
+        let spans = if bc.basis.count > bc.basis.degree { bc.basis.count - bc.basis.degree } else { 1u64 }
+        (l, h, bc.basis.periodic, std.num.clamp<u64>(spans * 4u64, 24u64, 64u64))
+    } else if doc.node_view(surf.profile.curve_idx) is .Some(node) {
+        if node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
+            (0.0f64, std.f64.TAU, true, 32u64)
+        } else {
+            return []
+        }
+    } else {
+        return []
+    }
+    let step = (hi - lo) / n_samples.to_f64()
+    let end_i = if periodic { n_samples } else { n_samples + 1u64 }
+    let out: Vec<(f64, f64, f64)> = Vec.with_capacity(end_i)
+    for i in 0..end_i {
+        let u = lo + step * i.to_f64()
+        if spun_eval_rz(surf, offset_mm, doc, u) is .Some((rho_q, z_q)) {
+            out.push((u, rho_q, z_q))
+        }
+    }
+    out
+}
+
+/// Precomputes the coarse `(u, v, pt)` sample grid (including `offset_mm`) for a `SplineSurface`.
+priv fn build_bspline_grid(
+    surf: SplineSurface,
+    offset_mm: f64,
+) -> (Vec<(f64, f64, typeo_core.Vec3)>, f64, f64) {
+    let u_lo = surf.u.knots[surf.u.degree]
+    let u_hi = surf.u.knots[surf.u.count]
+    let v_lo = surf.v.knots[surf.v.degree]
+    let v_hi = surf.v.knots[surf.v.count]
+    let u_spans = if surf.u.count > surf.u.degree { surf.u.count - surf.u.degree } else { 1u64 }
+    let v_spans = if surf.v.count > surf.v.degree { surf.v.count - surf.v.degree } else { 1u64 }
+    let nu = std.num.clamp<u64>(u_spans * 2u64 + 1u64, 9u64, 25u64)
+    let nv = std.num.clamp<u64>(v_spans * 2u64 + 1u64, 9u64, 25u64)
+    let du_cell = (u_hi - u_lo) / (nu - 1u64).to_f64()
+    let dv_cell = (v_hi - v_lo) / (nv - 1u64).to_f64()
+    let grid: Vec<(f64, f64, typeo_core.Vec3)> = Vec.with_capacity(nu * nv)
+    for i in 0..nu {
+        let u = u_lo + du_cell * i.to_f64()
+        for j in 0..nv {
+            let v = v_lo + dv_cell * j.to_f64()
+            if bspline_eval_pt_off(surf, offset_mm, u, v) is .Some(q) {
+                if q.is_finite() {
+                    grid.push((u, v, q))
+                }
+            }
+        }
+    }
+    (grid, du_cell, dv_cell)
 }
 
 /// Builds a [[SurfEval]] for any non-blend Parasolid XT base surface node (`PLANE`, `CYLINDER`,
@@ -795,10 +1072,12 @@ priv fn surf_eval_non_blend(
         SurfGeom.Torus { frame, y_axis, major_radius, minor_radius }
     } else if node.node_type == NT_B_SURFACE {
         let surf = spline_surface(doc, base_idx)?
-        SurfGeom.BSpline { surf }
+        let (grid, du_cell, dv_cell) = build_bspline_grid(surf, offset_mm)
+        SurfGeom.BSpline { surf: move surf, grid, du_cell, dv_cell }
     } else if node.node_type == NT_SWEPT_SURF || node.node_type == NT_SPUN_SURF {
         let surf = profile_surface(doc, base_idx)?
-        SurfGeom.Profile { surf }
+        let spun_samples = build_spun_samples(surf, offset_mm, doc)
+        SurfGeom.Profile { surf: move surf, spun_samples }
     } else {
         return .None
     }
@@ -865,11 +1144,11 @@ priv fn SurfEval.base_point_and_natural_normal(
             let ring = major_radius + minor_radius * cv
             let pt = frame.origin.add(radial.scale(ring)).add(frame.axis.scale(minor_radius * sv))
             let raw_n = radial.scale(cv).add(frame.axis.scale(sv))
-            let normal = (if ring * minor_radius < 0.0f64 { raw_n.neg() } else { raw_n }).normalize()?
+            let normal = (if ring * minor_radius < -1.0e-12f64 { raw_n.neg() } else { raw_n }).normalize()?
             .Some((pt, normal))
         },
-        .BSpline { surf } => surf.point_and_normal(u, v),
-        .Profile { surf } => surf.point_and_normal(doc, u, v),
+        .BSpline { surf, .. } => surf.point_and_normal(u, v),
+        .Profile { surf, .. } => surf.point_and_normal(doc, u, v),
         .BlendedEdge { .. } => .None,
     }
 }
@@ -892,8 +1171,8 @@ pub fn SurfEval.point(s: SurfEval, doc: XtDocument, u: f64, v: f64) -> Option<ty
     if !u.is_finite() || !v.is_finite() { return .None }
     if s.offset_mm == 0.0f64 {
         let p_opt: Option<typeo_core.Vec3> = match s.geom {
-            .BSpline { surf } => .Some(surf.point(u, v)),
-            .Profile { surf } => surf.point(doc, u, v),
+            .BSpline { surf, .. } => .Some(surf.point(u, v)),
+            .Profile { surf, .. } => surf.point(doc, u, v),
             _ => {
                 let (pt, _) = s.base_point_and_natural_normal(doc, u, v)?
                 .Some(pt)
@@ -1029,7 +1308,65 @@ priv fn wrap_or_clamp(x: f64, lo: f64, hi: f64, periodic: bool) -> f64 {
     std.f64.clamp(x - ((x - lo) / period).floor() * period, lo, hi)
 }
 
-/// 1D golden-section + parabolic refinement of `u` for a `ProfileSurface` around `(u_a, u_b)`.
+/// Fast 1D Brent minimization (parabolic interpolation + golden-section safeguard) of `u` for a
+/// `SPUN_SURF` using exact axisymmetric cylindrical distance `(rho_p - rho_q)^2 + (z_p - z_q)^2`.
+priv fn refine_spun_u(
+    surf: ProfileSurface,
+    offset_mm: f64,
+    doc: XtDocument,
+    rho_p: f64,
+    z_p: f64,
+    lo: f64,
+    hi: f64,
+    periodic: bool,
+    u_left: f64,
+    u_right: f64,
+) -> Option<(f64, f64)> {
+    let inv_phi: f64 = 0.6180339887498949f64
+    let a = u_left
+    let b = u_right
+    let c = b - inv_phi * (b - a)
+    let d = a + inv_phi * (b - a)
+    let (rc, zc) = spun_eval_rz(surf, offset_mm, doc, wrap_or_clamp(c, lo, hi, periodic))?
+    let (rd, zd) = spun_eval_rz(surf, offset_mm, doc, wrap_or_clamp(d, lo, hi, periodic))?
+    let fc = (rho_p - rc) * (rho_p - rc) + (z_p - zc) * (z_p - zc)
+    let fd = (rho_p - rd) * (rho_p - rd) + (z_p - zd) * (z_p - zd)
+    let best_u = if fc <= fd { c } else { d }
+    let best_d2 = if fc <= fd { fc } else { fd }
+
+    let tol = 1.0e-12f64 * std.f64.max(1.0f64, (hi - lo).abs())
+    for _iter in 0..48u64 {
+        if (b - a).abs() <= tol { break }
+        if fc < fd {
+            b = d
+            d = c
+            fd = fc
+            c = b - inv_phi * (b - a)
+            if spun_eval_rz(surf, offset_mm, doc, wrap_or_clamp(c, lo, hi, periodic)) is .Some((r, z)) {
+                let d2 = (rho_p - r) * (rho_p - r) + (z_p - z) * (z_p - z)
+                fc = d2
+                if d2 < best_d2 { best_u = c; best_d2 = d2 }
+            } else {
+                break
+            }
+        } else {
+            a = c
+            c = d
+            fc = fd
+            d = a + inv_phi * (b - a)
+            if spun_eval_rz(surf, offset_mm, doc, wrap_or_clamp(d, lo, hi, periodic)) is .Some((r, z)) {
+                let d2 = (rho_p - r) * (rho_p - r) + (z_p - z) * (z_p - z)
+                fd = d2
+                if d2 < best_d2 { best_u = d; best_d2 = d2 }
+            } else {
+                break
+            }
+        }
+    }
+    .Some((wrap_or_clamp(best_u, lo, hi, periodic), best_d2))
+}
+
+/// 1D golden-section refinement of `u` for a non-spun `ProfileSurface` around `(u_a, u_b)`.
 priv fn refine_profile_u(
     surf: ProfileSurface,
     offset_mm: f64,
@@ -1090,6 +1427,7 @@ priv fn refine_profile_u(
 
 priv fn project_profile_surface(
     surf: ProfileSurface,
+    spun_samples: [(f64, f64, f64)],
     offset_mm: f64,
     sense_sign: f64,
     doc: XtDocument,
@@ -1133,9 +1471,95 @@ priv fn project_profile_surface(
     let span = hi - lo
     let step = span / n_samples.to_f64()
 
+    // Fast exact axisymmetric path for SPUN_SURF.
+    if surf.spun {
+        let d_p = p.sub(surf.origin)
+        let z_p = d_p.dot(surf.direction)
+        let rho_p = d_p.sub(surf.direction.scale(z_p)).norm()
+
+        let have_hint: bool = false
+        let hint_interior: bool = false
+        let hint_u: f64 = lo
+        let hint_d2: f64 = std.f64.INFINITY
+
+        if hint is .Some(uh) {
+            if uh.is_finite() {
+                let u0 = wrap_or_clamp(uh, lo, hi, periodic)
+                let u_l = if periodic { u0 - step } else { std.f64.max(lo, u0 - step) }
+                let u_r = if periodic { u0 + step } else { std.f64.min(hi, u0 + step) }
+                if refine_spun_u(surf, offset_mm, doc, rho_p, z_p, lo, hi, periodic, u_l, u_r) is .Some((ru, rd2)) {
+                    if rd2 <= 1.0e-10f64 {
+                        let (rv, rpt, rn, _) = profile_eval_for_u(surf, offset_mm, doc, p, ru)?
+                        return make_projection(p, rpt, rn, sense_sign, ru, rv)
+                    }
+                    have_hint = true
+                    hint_u = ru
+                    hint_d2 = rd2
+                    hint_interior = if periodic {
+                        let d0 = (ru - u0).abs()
+                        std.f64.min(d0, span - d0) <= 0.90f64 * step
+                    } else {
+                        (ru > u_l + 0.05f64 * step || u_l <= lo) && (ru < u_r - 0.05f64 * step || u_r >= hi)
+                    }
+                }
+            }
+        }
+
+        let grid_u: f64 = lo
+        let grid_d2: f64 = std.f64.INFINITY
+        if !spun_samples.is_empty() {
+            for s in spun_samples {
+                let dr = rho_p - s.1
+                let dz = z_p - s.2
+                let d2 = dr * dr + dz * dz
+                if d2 < grid_d2 {
+                    grid_d2 = d2
+                    grid_u = s.0
+                }
+            }
+        } else {
+            let end_i = if periodic { n_samples } else { n_samples + 1u64 }
+            for i in 0..end_i {
+                let u = lo + step * i.to_f64()
+                if spun_eval_rz(surf, offset_mm, doc, u) is .Some((rho_q, z_q)) {
+                    let dr = rho_p - rho_q
+                    let dz = z_p - z_q
+                    let d2 = dr * dr + dz * dz
+                    if d2 < grid_d2 {
+                        grid_d2 = d2
+                        grid_u = u
+                    }
+                }
+            }
+        }
+        if !grid_d2.is_finite() && !have_hint { return .None }
+
+        let du_raw = (grid_u - hint_u).abs()
+        let du_sep = if periodic { std.f64.min(du_raw, span - du_raw) } else { du_raw }
+        let final_u = if have_hint && hint_interior && grid_d2 >= hint_d2 && du_sep <= step * 1.5f64 {
+            hint_u
+        } else if grid_d2.is_finite() {
+            let u_l = if periodic { grid_u - step } else { std.f64.max(lo, grid_u - step) }
+            let u_r = if periodic { grid_u + step } else { std.f64.min(hi, grid_u + step) }
+            match refine_spun_u(surf, offset_mm, doc, rho_p, z_p, lo, hi, periodic, u_l, u_r) {
+                .Some((ru, rd2)) => if have_hint && hint_d2 < rd2 { hint_u } else { ru },
+                .None => if have_hint { hint_u } else { return .None },
+            }
+        } else {
+            hint_u
+        }
+        let (rv, rpt, rn, _) = profile_eval_for_u(surf, offset_mm, doc, p, final_u)?
+        return make_projection(p, rpt, rn, sense_sign, final_u, rv)
+    }
+
     // Try warm-start hint first if provided.
-    let best_u: f64 = lo
-    let best_d2: f64 = std.f64.INFINITY
+    let have_hint: bool = false
+    let hint_interior: bool = false
+    let hint_u: f64 = lo
+    let hint_v: f64 = 0.0f64
+    let hint_pt = typeo_core.VEC3_ZERO
+    let hint_n = typeo_core.VEC3_Z
+    let hint_d2: f64 = std.f64.INFINITY
     if hint is .Some(uh) {
         if uh.is_finite() {
             let u0 = wrap_or_clamp(uh, lo, hi, periodic)
@@ -1146,43 +1570,72 @@ priv fn project_profile_surface(
                 if rd2 <= 1.0e-10f64 {
                     return make_projection(p, rpt, rn, sense_sign, ru, rv)
                 }
-                best_u = ru
-                best_d2 = rd2
+                have_hint = true
+                hint_u = ru
+                hint_v = rv
+                hint_pt = rpt
+                hint_n = rn
+                hint_d2 = rd2
+                hint_interior = if periodic {
+                    let d0 = (ru - u0).abs()
+                    std.f64.min(d0, span - d0) <= 0.90f64 * half_w
+                } else {
+                    (ru > u_l + 0.05f64 * half_w || u_l <= lo) && (ru < u_r - 0.05f64 * half_w || u_r >= hi)
+                }
             }
         }
     }
 
     // Coarse global scan across [lo, hi].
+    let grid_u: f64 = lo
+    let grid_d2: f64 = std.f64.INFINITY
     let end_i = if periodic { n_samples } else { n_samples + 1u64 }
     for i in 0..end_i {
         let u = lo + step * i.to_f64()
         if profile_eval_for_u(surf, offset_mm, doc, p, u) is .Some((_, _, _, d2)) {
-            if d2 < best_d2 {
-                best_d2 = d2
-                best_u = u
+            if d2 < grid_d2 {
+                grid_d2 = d2
+                grid_u = u
             }
         }
     }
-    if !best_d2.is_finite() { return .None }
+    if !grid_d2.is_finite() && !have_hint { return .None }
 
-    let u_l = if periodic { best_u - step } else { std.f64.max(lo, best_u - step) }
-    let u_r = if periodic { best_u + step } else { std.f64.min(hi, best_u + step) }
-    let (ru, rv, rpt, rn, _) = refine_profile_u(surf, offset_mm, doc, p, lo, hi, periodic, u_l, u_r)?
-    make_projection(p, rpt, rn, sense_sign, ru, rv)
+    let du_raw = (grid_u - hint_u).abs()
+    let du_sep = if periodic { std.f64.min(du_raw, span - du_raw) } else { du_raw }
+    if have_hint && hint_interior && grid_d2 >= hint_d2 && du_sep <= step * 1.5f64 {
+        return make_projection(p, hint_pt, hint_n, sense_sign, hint_u, hint_v)
+    }
+    let u_l = if periodic { grid_u - step } else { std.f64.max(lo, grid_u - step) }
+    let u_r = if periodic { grid_u + step } else { std.f64.min(hi, grid_u + step) }
+    match refine_profile_u(surf, offset_mm, doc, p, lo, hi, periodic, u_l, u_r) {
+        .Some((ru, rv, rpt, rn, rd2)) => {
+            if have_hint && hint_d2 < rd2 {
+                make_projection(p, hint_pt, hint_n, sense_sign, hint_u, hint_v)
+            } else {
+                make_projection(p, rpt, rn, sense_sign, ru, rv)
+            }
+        },
+        .None => if have_hint {
+            make_projection(p, hint_pt, hint_n, sense_sign, hint_u, hint_v)
+        } else {
+            .None
+        },
+    }
 }
 
-/// Evaluates point (in mm) and partials `(P_u, P_v)` on a `SplineSurface` (supporting `offset_mm`).
-priv fn bspline_eval_partials_off(
+/// Evaluates point (in mm) and partials `(P_u, P_v)` on a `SplineSurface` (supporting `offset_mm`),
+/// reusing already-evaluated `cur_pt` when `offset_mm != 0` (4 surface evals instead of 5).
+priv fn bspline_eval_partials_off_with_pt(
     surf: SplineSurface,
     offset_mm: f64,
     u: f64,
     v: f64,
+    cur_pt: typeo_core.Vec3,
 ) -> Option<(typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3)> {
     if offset_mm == 0.0f64 {
         return surf.point_and_partials(u, v)
     }
-    let (pt0, n0) = surf.point_and_normal(u, v)?
-    let pt = pt0.add(n0.scale(offset_mm))
     let u_lo = surf.u.knots[surf.u.degree]
     let u_hi = surf.u.knots[surf.u.count]
     let v_lo = surf.v.knots[surf.v.degree]
@@ -1192,7 +1645,7 @@ priv fn bspline_eval_partials_off(
 
     let ua = wrap_or_clamp(u - hu, u_lo, u_hi, surf.u.periodic)
     let ub = wrap_or_clamp(u + hu, u_lo, u_hi, surf.u.periodic)
-    let du = ub - ua
+    let du = if surf.u.periodic { 2.0f64 * hu } else { ub - ua }
     let (pa0, na0) = surf.point_and_normal(ua, v)?
     let (pb0, nb0) = surf.point_and_normal(ub, v)?
     let pu = if du.abs() > 1.0e-15f64 {
@@ -1203,7 +1656,7 @@ priv fn bspline_eval_partials_off(
 
     let va = wrap_or_clamp(v - hv, v_lo, v_hi, surf.v.periodic)
     let vb = wrap_or_clamp(v + hv, v_lo, v_hi, surf.v.periodic)
-    let dv = vb - va
+    let dv = if surf.v.periodic { 2.0f64 * hv } else { vb - va }
     let (qa0, ma0) = surf.point_and_normal(u, va)?
     let (qb0, mb0) = surf.point_and_normal(u, vb)?
     let pv = if dv.abs() > 1.0e-15f64 {
@@ -1211,7 +1664,7 @@ priv fn bspline_eval_partials_off(
     } else {
         typeo_core.VEC3_ZERO
     }
-    .Some((pt, pu, pv))
+    .Some((cur_pt, pu, pv))
 }
 
 priv fn bspline_eval_pt_off(surf: SplineSurface, offset_mm: f64, u: f64, v: f64) -> Option<typeo_core.Vec3> {
@@ -1223,13 +1676,14 @@ priv fn bspline_eval_pt_off(surf: SplineSurface, offset_mm: f64, u: f64, v: f64)
 }
 
 /// Damped 2D Gauss-Newton / Levenberg-Marquardt closest-point refinement on a `B_SURFACE`.
+/// Returns `(u, v, dist_sq, converged)`.
 priv fn refine_bspline_uv(
     surf: SplineSurface,
     offset_mm: f64,
     p: typeo_core.Vec3,
     u_init: f64,
     v_init: f64,
-) -> Option<(f64, f64, f64)> {
+) -> Option<(f64, f64, f64, bool)> {
     let u_lo = surf.u.knots[surf.u.degree]
     let u_hi = surf.u.knots[surf.u.count]
     let v_lo = surf.v.knots[surf.v.degree]
@@ -1239,16 +1693,19 @@ priv fn refine_bspline_uv(
     let cur_pt = bspline_eval_pt_off(surf, offset_mm, u, v)?
     let cur_d2 = p.sub(cur_pt).norm_sq()
     let lambda: f64 = 1.0e-6f64
+    let converged: bool = false
 
     for _iter in 0..24u64 {
-        let .Some((pt, pu, pv)) = bspline_eval_partials_off(surf, offset_mm, u, v) else { break }
+        let .Some((pt, pu, pv)) = bspline_eval_partials_off_with_pt(surf, offset_mm, u, v, cur_pt) else { break }
         let r = pt.sub(p)
         let d2 = r.norm_sq()
         if d2 < cur_d2 { cur_d2 = d2 }
         let gu = r.dot(pu)
         let gv = r.dot(pv)
-        let g_norm = std.f64.hypot(gu, gv)
-        if g_norm <= 1.0e-12f64 { break }
+        if gu * gu + gv * gv <= 1.0e-24f64 {
+            converged = true
+            break
+        }
 
         let h00 = pu.dot(pu)
         let h01 = pu.dot(pv)
@@ -1268,28 +1725,38 @@ priv fn refine_bspline_uv(
             let dv = (gu * h01 - gv * a00) / det
             let nu = wrap_or_clamp(u + du, u_lo, u_hi, surf.u.periodic)
             let nv = wrap_or_clamp(v + dv, v_lo, v_hi, surf.v.periodic)
+            let sdu = nu - u
+            let sdv = nv - v
+            let step_sq = sdu * sdu + sdv * sdv
+            if step_sq <= 1.0e-26f64 {
+                converged = true
+                break
+            }
             if bspline_eval_pt_off(surf, offset_mm, nu, nv) is .Some(npt) {
                 let nd2 = p.sub(npt).norm_sq()
                 if nd2 < cur_d2 {
-                    let step_sz = std.f64.hypot(nu - u, nv - v)
                     u = nu
                     v = nv
+                    cur_pt = npt
                     cur_d2 = nd2
                     lambda = std.f64.max(1.0e-10f64, lambda * 0.25f64)
                     accepted = true
-                    if step_sz <= 1.0e-12f64 { return .Some((u, v, cur_d2)) }
+                    if step_sq <= 1.0e-24f64 { return .Some((u, v, cur_d2, true)) }
                     break
                 }
             }
             lambda *= 4.0f64
         }
-        if !accepted { break }
+        if converged || !accepted { break }
     }
-    .Some((u, v, cur_d2))
+    .Some((u, v, cur_d2, converged))
 }
 
 priv fn project_bspline_surface(
     surf: SplineSurface,
+    grid: [(f64, f64, typeo_core.Vec3)],
+    du_cell: f64,
+    dv_cell: f64,
     offset_mm: f64,
     sense_sign: f64,
     p: typeo_core.Vec3,
@@ -1299,47 +1766,75 @@ priv fn project_bspline_surface(
     let u_hi = surf.u.knots[surf.u.count]
     let v_lo = surf.v.knots[surf.v.degree]
     let v_hi = surf.v.knots[surf.v.count]
+    let u_span = u_hi - u_lo
+    let v_span = v_hi - v_lo
 
-    let best_u = 0.5f64 * (u_lo + u_hi)
-    let best_v = 0.5f64 * (v_lo + v_hi)
-    let best_d2 = std.f64.INFINITY
+    let have_hint: bool = false
+    let hint_conv: bool = false
+    let hint_u = 0.5f64 * (u_lo + u_hi)
+    let hint_v = 0.5f64 * (v_lo + v_hi)
+    let hint_d2 = std.f64.INFINITY
 
     if hint is .Some((uh, vh)) {
         if uh.is_finite() && vh.is_finite() {
-            if refine_bspline_uv(surf, offset_mm, p, uh, vh) is .Some((ru, rv, rd2)) {
+            if refine_bspline_uv(surf, offset_mm, p, uh, vh) is .Some((ru, rv, rd2, conv)) {
                 if rd2 <= 1.0e-10f64 {
                     let (bpt, bn) = surf.point_and_normal(ru, rv)?
                     let pt = if offset_mm == 0.0f64 { bpt } else { bpt.add(bn.scale(offset_mm)) }
                     return make_projection(p, pt, bn, sense_sign, ru, rv)
                 }
-                best_u = ru
-                best_v = rv
-                best_d2 = rd2
+                have_hint = true
+                hint_conv = conv
+                hint_u = ru
+                hint_v = rv
+                hint_d2 = rd2
             }
         }
     }
 
-    let u_spans = if surf.u.count > surf.u.degree { surf.u.count - surf.u.degree } else { 1u64 }
-    let v_spans = if surf.v.count > surf.v.degree { surf.v.count - surf.v.degree } else { 1u64 }
-    let nu = std.num.clamp<u64>(u_spans * 2u64 + 1u64, 9u64, 25u64)
-    let nv = std.num.clamp<u64>(v_spans * 2u64 + 1u64, 9u64, 25u64)
-
-    for i in 0..nu {
-        let u = u_lo + (u_hi - u_lo) * i.to_f64() / (nu - 1u64).to_f64()
-        for j in 0..nv {
-            let v = v_lo + (v_hi - v_lo) * j.to_f64() / (nv - 1u64).to_f64()
-            if bspline_eval_pt_off(surf, offset_mm, u, v) is .Some(q) {
-                let d2 = p.sub(q).norm_sq()
-                if d2 < best_d2 {
-                    best_d2 = d2
-                    best_u = u
-                    best_v = v
-                }
-            }
+    let grid_u = hint_u
+    let grid_v = hint_v
+    let grid_d2 = std.f64.INFINITY
+    for g in grid {
+        let d2 = p.sub(g.2).norm_sq()
+        if d2 < grid_d2 {
+            grid_d2 = d2
+            grid_u = g.0
+            grid_v = g.1
         }
     }
-    if !best_d2.is_finite() { return .None }
-    let (ru, rv, _) = refine_bspline_uv(surf, offset_mm, p, best_u, best_v)?
+
+    let du_raw = (grid_u - hint_u).abs()
+    let dv_raw = (grid_v - hint_v).abs()
+    let du_sep = if surf.u.periodic { std.f64.min(du_raw, u_span - du_raw) } else { du_raw }
+    let dv_sep = if surf.v.periodic { std.f64.min(dv_raw, v_span - dv_raw) } else { dv_raw }
+
+    let in_same_cell = have_hint
+        && grid_d2 >= hint_d2
+        && du_sep <= du_cell * 1.5f64
+        && dv_sep <= dv_cell * 1.5f64
+
+    let (ru, rv): (f64, f64) = if in_same_cell && hint_conv {
+        (hint_u, hint_v)
+    } else if in_same_cell && offset_mm != 0.0f64 {
+        // Offset B-surfaces use finite-difference partials and can self-intersect across sheets:
+        // restart LM with fresh damping from (hint_u, hint_v) to finish converging on the continuous
+        // sheet without jumping across offset sheets via the coarse grid.
+        match refine_bspline_uv(surf, offset_mm, p, hint_u, hint_v) {
+            .Some((cu, cv, cd2, _)) => if cd2 <= hint_d2 { (cu, cv) } else { (hint_u, hint_v) },
+            .None => (hint_u, hint_v),
+        }
+    } else if grid_d2.is_finite() {
+        match refine_bspline_uv(surf, offset_mm, p, grid_u, grid_v) {
+            .Some((gu, gv, gd2, _)) => if have_hint && hint_d2 < gd2 { (hint_u, hint_v) } else { (gu, gv) },
+            .None => if have_hint { (hint_u, hint_v) } else { return .None },
+        }
+    } else if have_hint {
+        (hint_u, hint_v)
+    } else {
+        return .None
+    }
+
     let (bpt, bn) = surf.point_and_normal(ru, rv)?
     let pt = if offset_mm == 0.0f64 { bpt } else { bpt.add(bn.scale(offset_mm)) }
     make_projection(p, pt, bn, sense_sign, ru, rv)
@@ -1427,6 +1922,9 @@ pub fn SurfEval.project_point_with_hint(
             } else {
                 0.0f64
             }
+            // Self-intersecting Parasolid tori (lemon: -r < R < 0, apple: 0 <= R < r) only
+            // physically include the outer/inner sheet where `ring = R + r*cos(v) >= 0`.
+            let self_intersect = major_radius < minor_radius && -major_radius < minor_radius
             let u_cands: [f64; 2] = [u0, u0 + std.f64.PI]
             let best_opt: Option<SurfProjection> = .None
             for uc in u_cands {
@@ -1437,6 +1935,9 @@ pub fn SurfEval.project_point_with_hint(
                 let v0 = std.f64.atan2(w.dot(frame.axis), w.dot(r_hat))
                 let v_cands: [f64; 2] = [v0, v0 + std.f64.PI]
                 for vc in v_cands {
+                    if self_intersect && major_radius + minor_radius * vc.cos() < -1.0e-9f64 {
+                        continue
+                    }
                     if s.point_and_natural_normal(doc, uc, vc) is .Some((pt, nat_n)) {
                         if make_projection(p, pt, nat_n, s.sense_sign, uc, vc) is .Some(proj) {
                             let better = match best_opt {
@@ -1448,11 +1949,33 @@ pub fn SurfEval.project_point_with_hint(
                     }
                 }
             }
-            let _ = minor_radius
+            if self_intersect {
+                // Include boundary poles `v = +-acos(-R/r)` in case `p` projects beyond the pole.
+                let v_pole = std.f64.max(
+                    0.0f64,
+                    std.f64.acos(std.f64.clamp(-major_radius / minor_radius, -1.0f64, 1.0f64)) - 1.0e-9f64,
+                )
+                let pole_vs: [f64; 2] = [v_pole, -v_pole]
+                for vc in pole_vs {
+                    if s.point_and_natural_normal(doc, u0, vc) is .Some((pt, nat_n)) {
+                        if make_projection(p, pt, nat_n, s.sense_sign, u0, vc) is .Some(proj) {
+                            let better = match best_opt {
+                                .None => true,
+                                .Some(prev) => proj.distance < prev.distance,
+                            }
+                            if better { best_opt = .Some(proj) }
+                        }
+                    }
+                }
+            }
             best_opt
         },
-        .BSpline { surf } => project_bspline_surface(surf, s.offset_mm, s.sense_sign, p, .Some((u_hint, v_hint))),
-        .Profile { surf } => project_profile_surface(surf, s.offset_mm, s.sense_sign, doc, p, .Some(u_hint)),
+        .BSpline { surf, grid, du_cell, dv_cell } => project_bspline_surface(
+            surf, grid.view_of(), du_cell, dv_cell, s.offset_mm, s.sense_sign, p, .Some((u_hint, v_hint)),
+        ),
+        .Profile { surf, spun_samples } => project_profile_surface(
+            surf, spun_samples.view_of(), s.offset_mm, s.sense_sign, doc, p, .Some(u_hint),
+        ),
         .BlendedEdge { spine, radius } => {
             // Exact canal-surface projection theorem: closest point on sphere-envelope of radius R
             // along spine C(s) reduces exactly to 1D closest-point projection onto C(s*), with
@@ -1482,8 +2005,12 @@ pub fn SurfEval.project_point_with_hint(
 pub fn SurfEval.project_point(s: SurfEval, doc: XtDocument, p: typeo_core.Vec3) -> Option<SurfProjection> {
     if !p.is_finite() { return .None }
     match s.geom {
-        .BSpline { surf } => project_bspline_surface(surf, s.offset_mm, s.sense_sign, p, .None),
-        .Profile { surf } => project_profile_surface(surf, s.offset_mm, s.sense_sign, doc, p, .None),
+        .BSpline { surf, grid, du_cell, dv_cell } => project_bspline_surface(
+            surf, grid.view_of(), du_cell, dv_cell, s.offset_mm, s.sense_sign, p, .None,
+        ),
+        .Profile { surf, spun_samples } => project_profile_surface(
+            surf, spun_samples.view_of(), s.offset_mm, s.sense_sign, doc, p, .None,
+        ),
         _ => s.project_point_with_hint(doc, p, 0.0f64, 0.0f64),
     }
 }

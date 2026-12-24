@@ -176,10 +176,9 @@ pub fn PropertySet.get_by_id(ps: PropertySet, id: u32) -> Option<view PropertyEn
 
 /// Zero-copy lookup of a property entry by case-insensitive name.
 pub fn PropertySet.get_by_name(ps: PropertySet, name: str) -> Option<view PropertyEntry> {
-    let want = ascii_lower(name)
     for i in 0..ps.entries.len() {
         if ps.entries[i].name is .Some(n) {
-            if ascii_lower(n) == want {
+            if str_eq_ascii_ci(n, name) {
                 return ps.entries.get_view(i)
             }
         }
