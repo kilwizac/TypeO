@@ -362,10 +362,6 @@ priv fn sample_sp_curve_on_blend(
         }
     }
     let dt_du: f64 = if is_per && sp_period > 1.0e-12f64 {
-        // Periodic spines whose cached parameterization does not match Parasolid's native u
-        // (e.g. reparameterized [0, 1] INTERSECTION spines) cannot be disambiguated from endpoints
-        // alone; fall back to the adjacent face's SP_CURVE instead of guessing a complement arc.
-        if !has_native_u_scale { return .None }
         // Unwrap spine sense so periodic arcs > 180 deg and full 360 deg turns preserve their
         // exact winding rather than collapsing to the complement arc or a zero-length interval.
         let sp_sign: f64 = {
@@ -381,20 +377,43 @@ priv fn sample_sp_curve_on_blend(
             }
             sgn
         }
-        let per_tol = std.f64.min(0.05f64 * sp_period, std.f64.max(1.0e-2f64 * sp_period, 0.02f64))
-        let base_scale = sp_sign
-        let d_nat = (t_a + base_scale * du_ends) - t_b_raw
-        let res_nat = (d_nat - (d_nat / sp_period + 0.5f64).floor() * sp_period).abs()
-        let d_opp = (t_a - base_scale * du_ends) - t_b_raw
-        let res_opp = (d_opp - (d_opp / sp_period + 0.5f64).floor() * sp_period).abs()
-        if res_nat <= per_tol && res_opp <= per_tol {
-            if res_opp + 1.0e-4f64 * sp_period < res_nat { -base_scale } else { base_scale }
-        } else if res_nat <= per_tol {
-            base_scale
-        } else if res_opp <= per_tol {
-            -base_scale
+        if has_native_u_scale {
+            let per_tol = std.f64.min(0.05f64 * sp_period, std.f64.max(1.0e-2f64 * sp_period, 0.02f64))
+            let base_scale = sp_sign
+            let d_nat = (t_a + base_scale * du_ends) - t_b_raw
+            let res_nat = (d_nat - (d_nat / sp_period + 0.5f64).floor() * sp_period).abs()
+            let d_opp = (t_a - base_scale * du_ends) - t_b_raw
+            let res_opp = (d_opp - (d_opp / sp_period + 0.5f64).floor() * sp_period).abs()
+            if res_nat <= per_tol && res_opp <= per_tol {
+                if res_opp + 1.0e-4f64 * sp_period < res_nat { -base_scale } else { base_scale }
+            } else if res_nat <= per_tol {
+                base_scale
+            } else if res_opp <= per_tol {
+                -base_scale
+            } else {
+                return .None
+            }
         } else {
-            return .None
+            // Closed INTERSECTION spines are chord-length reparameterized onto [0, 1] in cache.spines
+            // (preserving raw chart order). Because Parasolid's blend u runs in direction `sp_sign`
+            // along the spine, `sign(sp_sign * du_ends)` uniquely selects the forward or backward
+            // lift of `t_b_raw - t_a` modulo `sp_period` across short arcs, >180 deg arcs, and full loops.
+            let desired_sign = if sp_sign * du_ends >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+            let diff = t_b_raw - t_a
+            let rem = diff - (diff / sp_period).floor() * sp_period
+            let seam_eps = 1.0e-6f64 * sp_period
+            let delta: f64 = if rem <= seam_eps || (sp_period - rem) <= seam_eps {
+                if p_t0.dist(p_t1) <= tol_r {
+                    desired_sign * sp_period
+                } else {
+                    return .None
+                }
+            } else if desired_sign > 0.0f64 {
+                rem
+            } else {
+                rem - sp_period
+            }
+            delta / du_ends
         }
     } else {
         (t_b_raw - t_a) / du_ends

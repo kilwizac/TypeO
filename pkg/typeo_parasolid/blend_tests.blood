@@ -1211,4 +1211,97 @@ test "SP_CURVE on periodic circular BLENDED_EDGE preserves 270-deg arc and full 
     assert (len_rev - expected_270_len).abs() < 0.2f64
 }
 
+test "SP_CURVE on closed periodic INTERSECTION-spine BLENDED_EDGE samples 90-deg, 270-deg, 360-deg, and reversed arcs" {
+    // Closed periodic INTERSECTION spine (cylinder R=12mm ∩ plane z=2mm) for blend between
+    // cylinder (R=10mm, +Z) and plane (z=0, +Z), r=2mm.
+    let b = xt_builder_new()
+    emit_cylinder(mut b, 40u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.010f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 41u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 42u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.012f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_plane(mut b, 43u32, '+', 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+
+    let ring_pts: Vec<typeo_core.Vec3> = []
+    for k in 0..9u64 {
+        let a = std.f64.TAU * k.to_f64() / 8.0f64
+        let (sa, ca) = a.sin_cos()
+        ring_pts.push(typeo_core.Vec3.new(0.012f64 * ca, 0.012f64 * sa, 0.002f64))
+    }
+    emit_chart_node(mut b, 44u32, 0.0001f64, ring_pts.view_of())
+    emit_intersection_node(mut b, 45u32, '+', 42u32, 43u32, 44u32, 0u32, 0u32)
+    emit_intersection_node(mut b, 46u32, '-', 42u32, 43u32, 44u32, 0u32, 0u32)
+    emit_blend_node(mut b, 50u32, '+', 'R', 40u32, 41u32, 45u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    emit_blend_node(mut b, 51u32, '+', 'R', 40u32, 41u32, 46u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+
+    // Helper 2D linear B_CURVE 231: u in [0, 2] at v=0.5 (positive du_ends = +2.0).
+    xt_begin_node(mut b, NT_B_CURVE, .None, 231u32)
+    xt_common_geom(mut b, 231i32, '+')
+    xt_ptr(mut b, 232u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 232u32)
+    b.w.push_u16_be(1u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+    xt_ptr(mut b, 233u32); xt_ptr(mut b, 234u32); xt_ptr(mut b, 235u32)
+    emit_bspline_vertices(mut b, 233u32, [0.0f64, 0.5f64, 2.0f64, 0.5f64])
+    emit_knot_mult(mut b, 234u32, [2i16, 2i16])
+    emit_knot_set(mut b, 235u32, [0.0f64, 1.0f64])
+
+    // SP_CURVE 230 on '+' blend 50, SP_CURVE 240 on '-' blend 51.
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 230u32)
+    xt_common_geom(mut b, 230i32, '+')
+    xt_ptr(mut b, 50u32); xt_ptr(mut b, 231u32); xt_ptr(mut b, 0u32); xt_f64(mut b, 1.0e-6f64)
+
+    xt_begin_node(mut b, NT_SP_CURVE, .None, 240u32)
+    xt_common_geom(mut b, 240i32, '+')
+    xt_ptr(mut b, 51u32); xt_ptr(mut b, 231u32); xt_ptr(mut b, 0u32); xt_f64(mut b, 1.0e-6f64)
+
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let cache = blend_cache_new()
+    let r_mid_mm = 12.0f64 - 2.0f64.sqrt()
+    let z_mid_mm = 2.0f64 - 2.0f64.sqrt()
+    let p0 = typeo_core.Vec3.new(r_mid_mm, 0.0f64, z_mid_mm)
+    let p90 = typeo_core.Vec3.new(0.0f64, r_mid_mm, z_mid_mm)
+    let p270 = typeo_core.Vec3.new(0.0f64, -r_mid_mm, z_mid_mm)
+    let s2 = 0.5f64.sqrt()
+
+    // 1. Short 90-deg arc (0 -> pi/2) on '+' closed INTERSECTION spine: midpoint at +pi/4 (x>0, y>0).
+    let .Some(pts_90) = sample_fin_curve_cached_mm(doc, 230u32, mut cache, .Some((p0, p90))) else {
+        assert false
+        return
+    }
+    let mid_90 = pts_90[pts_90.len() / 2u64]
+    assert (mid_90.x - r_mid_mm * s2).abs() < 0.1f64
+    assert (mid_90.y - r_mid_mm * s2).abs() < 0.1f64
+
+    // 2. Long 270-deg arc (0 -> 3*pi/2) on '+' closed INTERSECTION spine: midpoint at 3*pi/4 (x<0, y>0), NOT -pi/4.
+    let .Some(pts_270) = sample_fin_curve_cached_mm(doc, 230u32, mut cache, .Some((p0, p270))) else {
+        assert false
+        return
+    }
+    let mid_270 = pts_270[pts_270.len() / 2u64]
+    assert (mid_270.x + r_mid_mm * s2).abs() < 0.1f64
+    assert (mid_270.y - r_mid_mm * s2).abs() < 0.1f64
+
+    // 3. Full 360-deg closed turn on '+' closed INTERSECTION spine: midpoint at pi (x < 0, y ≈ 0).
+    let .Some(pts_360) = sample_fin_curve_cached_mm(doc, 230u32, mut cache, .Some((p0, p0))) else {
+        assert false
+        return
+    }
+    let mid_360 = pts_360[pts_360.len() / 2u64]
+    assert (mid_360.x + r_mid_mm).abs() < 0.1f64
+    assert mid_360.y.abs() < 0.1f64
+
+    // 4. 270-deg CW arc (0 -> -3*pi/2 == +pi/2) on '-' closed INTERSECTION spine: midpoint at -3*pi/4 (x<0, y<0).
+    let .Some(pts_rev) = sample_fin_curve_cached_mm(doc, 240u32, mut cache, .Some((p0, p90))) else {
+        assert false
+        return
+    }
+    let mid_rev = pts_rev[pts_rev.len() / 2u64]
+    assert (mid_rev.x + r_mid_mm * s2).abs() < 0.1f64
+    assert (mid_rev.y + r_mid_mm * s2).abs() < 0.1f64
+}
+
+
 
