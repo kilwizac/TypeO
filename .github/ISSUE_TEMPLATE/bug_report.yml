@@ -26,6 +26,6 @@ body:
     attributes:
       label: Environment
       description: OS, architecture, and `blood --version` / TypeO commit SHA.
-      placeholder: "e.g. macOS 15 arm64, blood 0.0.19, commit d5a10d1"
+      placeholder: "e.g. macOS 15 arm64, blood 0.0.22, commit d5a10d1"
     validations:
       required: true
