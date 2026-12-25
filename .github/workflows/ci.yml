@@ -21,7 +21,7 @@ jobs:
     name: Clean-Room & Capability Guard
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Reject forbidden proprietary/binary file types
         run: |
@@ -83,7 +83,7 @@ jobs:
             archive: blood-0.0.22-macos-arm64.tar.gz
             sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Ensure Clang 16+ on Linux
         if: runner.os == 'Linux'
