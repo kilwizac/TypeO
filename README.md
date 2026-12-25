@@ -36,7 +36,7 @@ $ typeo convert bracket.SLDPRT --to step -o bracket.step
 
 ## Quickstart
 
-There are no prebuilt binaries yet, so you build TypeO from source. You need the [Blood](https://blood-lang.org/) toolchain (v0.0.19 or later) and Clang 16 or later.
+There are no prebuilt binaries yet, so you build TypeO from source. You need the [Blood](https://blood-lang.org/) toolchain (v0.0.22 or later) and Clang 16 or later.
 
 ```bash
 git clone https://github.com/kilwizac/TypeO.git
