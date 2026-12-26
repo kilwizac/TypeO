@@ -985,7 +985,21 @@ priv fn align_tapered_intersection(
     for i in 0..5u64 {
         if !pa[i].is_finite() || !pb[4u64 - i].is_finite() || pa[i].dist(pb[4u64 - i]) > tol { return }
     }
-    let .BSplineCurve { control_points, knots, mults, .. } = model.curves_3d[fit.to_u64()] else { return }
+    reverse_intersection_fit(mut model, a.edge, fit)
+}
+
+/// Reverse only the private cubic carrier and its edge sense; all coedges still traverse the
+/// same subarc in the same direction.
+priv fn reverse_intersection_fit(
+    mut model: typeo_core.BRepModel,
+    edge: typeo_core.EdgeId,
+    fit: typeo_core.Curve3DId,
+) {
+    let .BSplineCurve { degree: 3u32, control_points, knots, mults, rational: false, closed: false, .. } =
+        model.curves_3d[fit.to_u64()] else { return }
+    if knots.len() < 2u64 || knots.len() != mults.len() || knots[0] != 0.0f64 || knots[knots.len() - 1u64] != 1.0f64 {
+        return
+    }
     let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(control_points.len())
     for i in 0..control_points.len() { pts.push(control_points[control_points.len() - 1u64 - i]) }
     let ks: Vec<f64> = Vec.with_capacity(knots.len())
@@ -993,14 +1007,81 @@ priv fn align_tapered_intersection(
     for i in 0..knots.len() {
         let j = knots.len() - 1u64 - i
         let k = 1.0f64 - knots[j]
-        if i != 0u64 && k <= ks[i - 1u64] { return }
+        if !k.is_finite() || (i != 0u64 && k <= ks[i - 1u64]) { return }
         ks.push(k)
         ms.push(mults[j])
     }
     model.curves_3d[fit.to_u64()] = typeo_core.Curve3D.BSplineCurve {
         degree: 3u32, control_points: pts, weights: [], knots: ks, mults: ms, closed: false, rational: false,
     }
-    model.edges[a.edge.to_u64()].same_sense = !ea.same_sense
+    model.edges[edge.to_u64()].same_sense = !model.edges[edge.to_u64()].same_sense
+}
+
+priv fn axial_intersection_end(
+    model: typeo_core.BRepModel,
+    edge: typeo_core.Edge,
+    apex: typeo_core.Vec3,
+    axis: typeo_core.Vec3,
+    at_start: bool,
+) -> Option<(typeo_core.Curve3DId, f64)> {
+    if edge.start_vertex == edge.end_vertex { return .None }
+    let cid = edge.curve?
+    let .ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fit) } = model.curves_3d[cid.to_u64()] else { return .None }
+    let .BSplineCurve { degree: 3u32, control_points, mults, rational: false, closed: false, .. } =
+        model.curves_3d[fit.to_u64()] else { return .None }
+    let n = control_points.len()
+    if n < 4u64 || mults.len() < 2u64 || mults[0] != 4u32 || mults[mults.len() - 1u64] != 4u32 { return .None }
+    let (a, b) = if at_start { (0u64, 1u64) } else { (n - 1u64, n - 2u64) }
+    if control_points[a] != apex { return .None }
+    let tangent = control_points[b].sub(apex)
+    let along = tangent.dot(axis)
+    let transverse = tangent.cross(axis).norm()
+    if !along.is_finite() || !transverse.is_finite() || along.abs() <= INTERSECTION_CHORD_TOL_MM
+        || transverse > INTERSECTION_CHORD_TOL_MM || transverse > 1.0e-5f64 * along.abs() { return .None }
+    .Some((fit, along))
+}
+
+/// At a cusp, two distinct trims leave the same vertex tangent to the same generator.
+/// Start both parameterizations there so discretization along the rims begins together.
+priv fn align_extrusion_cusp(
+    mut model: typeo_core.BRepModel,
+    axis: typeo_core.Vec3,
+    a: typeo_core.CoEdge,
+    b: typeo_core.CoEdge,
+) {
+    let ea = model.edges[a.edge.to_u64()]
+    let eb = model.edges[b.edge.to_u64()]
+    let incoming = ea.same_sense == a.forward
+    if incoming != (eb.same_sense == b.forward) || a.edge == b.edge { return }
+    let apex = if a.forward { ea.end_vertex } else { ea.start_vertex }
+    if apex != (if b.forward { eb.start_vertex } else { eb.end_vertex }) { return }
+    let p = model.vertices[apex.to_u64()].point
+    let .Some((fa, da)) = axial_intersection_end(model, ea, p, axis, !incoming) else { return }
+    let .Some((fb, db)) = axial_intersection_end(model, eb, p, axis, incoming) else { return }
+    if fa == fb || da * db <= 0.0f64 { return }
+    if incoming { reverse_intersection_fit(mut model, a.edge, fa) } else { reverse_intersection_fit(mut model, b.edge, fb) }
+}
+
+priv fn align_loop_intersections(mut model: typeo_core.BRepModel, surface: typeo_core.SurfaceId, lid: typeo_core.LoopId) {
+    let axis: Option<typeo_core.Vec3> = match model.surfaces[surface.to_u64()] {
+        .Plane { .. } => .None,
+        .LinearExtrusion { section, direction } if model.curves_3d[section.to_u64()] is .Ellipse { .. } => {
+            let .Some(dir) = direction.normalize() else { return }
+            .Some(dir)
+        },
+        _ => return,
+    }
+    let n = model.loops[lid.to_u64()].coedges.len()
+    for i in 0..n {
+        let a = model.loops[lid.to_u64()].coedges[i]
+        let b = model.loops[lid.to_u64()].coedges[(i + 1u64) % n]
+        if axis is .Some(dir) {
+            align_extrusion_cusp(mut model, dir, a, b)
+        } else {
+            align_tapered_intersection(mut model, a, b)
+            align_tapered_intersection(mut model, b, a)
+        }
+    }
 }
 
 /// Builds a per-edge trimmed, `S0 ∩ S1`-refined, chord-length `BSplineCurve` wrapped in

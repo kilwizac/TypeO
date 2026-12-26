@@ -1,6 +1,6 @@
 namespace typeo_parasolid
 
-priv struct ExtrusionCut {
+priv struct PinchedLoopCut {
     priv ring_index: u64
     priv outer_index: u64
     priv on_ring: typeo_core.Vec3
@@ -94,7 +94,7 @@ priv fn section_radius(
 
 /// The only boundary crossings of a section through the pinched vertex must be the far
 /// side of its aperture and the opposite outer trim, in that order on a single half-ellipse.
-priv fn pinched_extrusion_cut(model: typeo_core.BRepModel, face: typeo_core.Face) -> Option<ExtrusionCut> {
+priv fn pinched_extrusion_cut(model: typeo_core.BRepModel, face: typeo_core.Face) -> Option<PinchedLoopCut> {
     if face.loops.len() != 1u64 { return .None }
     let .LinearExtrusion { section, direction } = model.surfaces[face.surface.to_u64()] else { return .None }
     let .Ellipse { frame, semi_major, semi_minor } = model.curves_3d[section.to_u64()] else { return .None }
@@ -153,7 +153,7 @@ priv fn pinched_extrusion_cut(model: typeo_core.BRepModel, face: typeo_core.Face
     let c = section_radius(iso, semi_major, semi_minor, on_outer)?
     if a.cross(b).z * a.cross(c).z <= 0.0f64 || a.dot(b) <= a.dot(c) { return .None }
     if on_ring.dist(p) <= INTERSECTION_CHORD_TOL_MM || on_ring.dist(on_outer) <= INTERSECTION_CHORD_TOL_MM { return .None }
-    .Some(ExtrusionCut {
+    .Some(PinchedLoopCut {
         ring_index, outer_index, on_ring, on_outer,
         section: typeo_core.Curve3D.Ellipse { frame: iso, semi_major, semi_minor },
         same_sense: c.cross(b).z > 0.0f64,
@@ -208,52 +208,61 @@ priv fn split_section_edge(
     (v, left, right)
 }
 
-/// Replace a self-touching outer loop by two simple faces on the same extrusion. No aperture
-/// or boundary is discarded: the new section is shared in opposite directions.
 priv fn split_pinched_extrusions(mut model: typeo_core.BRepModel, mut faces: Vec<typeo_core.FaceId>) {
     let count = faces.len()
     for i in 0..count {
         let fi = faces[i].to_u64()
         let .Some(cut) = pinched_extrusion_cut(model, model.faces[fi]) else { continue }
-        let lid = model.faces[fi].loops[0]
-        let li = lid.to_u64()
-        let ring = model.loops[li].coedges[cut.ring_index]
-        let outer = model.loops[li].coedges[cut.outer_index]
-        let .Some(ring_loop) = opposite_loop(model, faces.view_of(), lid, ring) else { continue }
-        let .Some(outer_loop) = opposite_loop(model, faces.view_of(), lid, outer) else { continue }
-        let (vo, o0, o1) = split_section_edge(mut model, outer, outer_loop, cut.on_outer)
-        let (vr, r0, r1) = split_section_edge(mut model, ring, ring_loop, cut.on_ring)
-        let curve = model.add_curve_3d(move cut.section)
-        let edge = model.add_edge(typeo_core.Edge {
-            start_vertex: vo, end_vertex: vr, curve: .Some(curve), same_sense: cut.same_sense,
-        })
-        let first: Vec<typeo_core.CoEdge> = [o1]
-        let second: Vec<typeo_core.CoEdge> = [r1]
-        let n = model.loops[li].coedges.len()
-        let to_first = true
-        for step in 1u64..n {
-            let j = (cut.outer_index + step) % n
-            if j == cut.ring_index {
-                to_first = false
-            } else if to_first {
-                first.push(model.loops[li].coedges[j])
-            } else {
-                second.push(model.loops[li].coedges[j])
-            }
-        }
-        first.push(r0)
-        first.push(typeo_core.CoEdge { edge, forward: false })
-        second.push(o0)
-        second.push(typeo_core.CoEdge { edge, forward: true })
-        model.loops[li].coedges = move first
-        let split = model.add_loop(typeo_core.Loop { outer: true, coedges: second })
-        let new_face = typeo_core.Face {
-            surface: model.faces[fi].surface,
-            same_sense: model.faces[fi].same_sense,
-            color: model.faces[fi].color,
-            name: "${model.faces[fi].name}_split",
-            loops: [split],
-        }
-        faces.push(model.add_face(move new_face))
+        split_pinched_loop(mut model, mut faces, fi, move cut)
     }
+}
+
+/// Replace a self-touching outer loop by two simple faces on the same support. No aperture
+/// or boundary is discarded: the new section is shared in opposite directions.
+priv fn split_pinched_loop(
+    mut model: typeo_core.BRepModel,
+    mut faces: Vec<typeo_core.FaceId>,
+    fi: u64,
+    move cut: PinchedLoopCut,
+) {
+    let lid = model.faces[fi].loops[0]
+    let li = lid.to_u64()
+    let ring = model.loops[li].coedges[cut.ring_index]
+    let outer = model.loops[li].coedges[cut.outer_index]
+    let .Some(ring_loop) = opposite_loop(model, faces.view_of(), lid, ring) else { return }
+    let .Some(outer_loop) = opposite_loop(model, faces.view_of(), lid, outer) else { return }
+    let (vo, o0, o1) = split_section_edge(mut model, outer, outer_loop, cut.on_outer)
+    let (vr, r0, r1) = split_section_edge(mut model, ring, ring_loop, cut.on_ring)
+    let curve = model.add_curve_3d(move cut.section)
+    let edge = model.add_edge(typeo_core.Edge {
+        start_vertex: vo, end_vertex: vr, curve: .Some(curve), same_sense: cut.same_sense,
+    })
+    let first: Vec<typeo_core.CoEdge> = [o1]
+    let second: Vec<typeo_core.CoEdge> = [r1]
+    let n = model.loops[li].coedges.len()
+    let to_first = true
+    for step in 1u64..n {
+        let j = (cut.outer_index + step) % n
+        if j == cut.ring_index {
+            to_first = false
+        } else if to_first {
+            first.push(model.loops[li].coedges[j])
+        } else {
+            second.push(model.loops[li].coedges[j])
+        }
+    }
+    first.push(r0)
+    first.push(typeo_core.CoEdge { edge, forward: false })
+    second.push(o0)
+    second.push(typeo_core.CoEdge { edge, forward: true })
+    model.loops[li].coedges = move first
+    let split = model.add_loop(typeo_core.Loop { outer: true, coedges: second })
+    let new_face = typeo_core.Face {
+        surface: model.faces[fi].surface,
+        same_sense: model.faces[fi].same_sense,
+        color: model.faces[fi].color,
+        name: "${model.faces[fi].name}_split",
+        loops: [split],
+    }
+    faces.push(model.add_face(move new_face))
 }

@@ -1,0 +1,154 @@
+namespace typeo_parasolid
+
+priv fn emit_contact_ellipse(mut b: XtBuilder, idx: u32, sense: u8, y: f64, z: f64, major: f64, minor: f64, flip: bool) {
+    xt_begin_node(mut b, NT_ELLIPSE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), sense)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 0.0f64)
+    let s = if flip { -1.0f64 } else { 1.0f64 }
+    xt_vec3(mut b, 0.0f64, -z * s, y * s)
+    xt_vec3(mut b, 0.0f64, y, z)
+    xt_f64(mut b, major)
+    xt_f64(mut b, minor)
+}
+
+priv fn cylinder_contact_fixture(limit: u8, reversed: bool) -> Vec<u8> {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+    emit_fin(mut b, 12u32, 11u32, 13u32, 14u32, 21u32, 0u32, 30u32, 0u32, '+')
+    emit_fin(mut b, 13u32, 11u32, 14u32, 12u32, 22u32, 0u32, 31u32, 0u32, '+')
+    emit_fin(mut b, 14u32, 11u32, 12u32, 13u32, 20u32, 0u32, 32u32, 0u32, '+')
+    emit_point(mut b, 40u32, -0.004f64, 0.0f64, 0.0f64)
+    emit_point(mut b, 41u32, 0.0f64, -0.004f64, -0.003f64)
+    emit_point(mut b, 42u32, 0.0f64, -0.003f64, -0.004f64)
+    for i in 0u32..3u32 {
+        emit_vertex(mut b, 20u32 + i, 40u32 + i, 1.0e-8f64)
+        emit_edge(mut b, 30u32 + i, 12u32 + i, 60u32 + i, 1.0e-8f64)
+    }
+    emit_contact_ellipse(mut b, 60u32, '+', 0.8f64, 0.6f64, 0.005f64, 0.004f64, false)
+    emit_circle(mut b, 61u32, '+', 0.0f64, -0.003f64, -0.003f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, -1.0f64, 0.0f64, 0.001f64)
+    emit_contact_ellipse(mut b, 62u32, '-', 0.6f64, 0.8f64, 0.005f64, 0.004f64, false)
+    emit_cylinder(mut b, 51u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.004f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 52u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.004f64, 1.0f64, 0.0f64, 0.0f64)
+    let d = 0.5f64.sqrt()
+    emit_contact_ellipse(mut b, 53u32, '+', d, d, 0.003f64 / d, 0.003f64, reversed)
+    xt_begin_node(mut b, NT_BLENDED_EDGE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    b.w.push_u8('R')
+    for ptr in [51u32, 52u32, 53u32] { xt_ptr(mut b, ptr) }
+    for value in [-0.001f64, -0.001f64, 1.0f64, 1.0f64] { xt_f64(mut b, value) }
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, if reversed { 0u32 } else { 54u32 })
+    xt_ptr(mut b, if reversed { 54u32 } else { 0u32 })
+    emit_limit_node(mut b, 54u32, limit, [typeo_core.Vec3.new(-0.003f64, 0.0f64, 0.0f64)])
+    xt_finish(move b)
+}
+
+test "a marked rolling-ball tangency bounds the patch instead of folding its interior" {
+    let limits: [u8; 2] = ['T', 'P']
+    for limit in limits {
+        for reversed in [false, true] {
+            let bytes = cylinder_contact_fixture(limit, reversed)
+            let model = decode_xt_to_brep(bytes.view_of())?
+            let sf = model.surfaces[model.faces[0].surface.to_u64()]
+            let .BSplineSurface { control_points, v_count, .. } = sf else { assert false; return }
+            let apex = typeo_core.Vec3.new(-4.0f64, 0.0f64, 0.0f64)
+            let row = if reversed { control_points.len() - v_count.to_u64() } else { 0u64 }
+            for k in 0..v_count.to_u64() {
+                assert (control_points[row + k].dist(apex) < 1.0e-10f64) == (limit == 'T')
+            }
+            if limit != 'T' { continue }
+            let center = typeo_core.Vec3.new(0.0f64, -3.0f64, -3.0f64)
+            for k in 0u64..9u64 {
+                let u = if reversed { 0.0f64 } else { 1.0f64 }
+                let .Some((p, n)) = eval_core_bspline_surf(sf, u, k.to_f64() / 8.0f64) else { assert false; return }
+                assert (p.dist(center) - 1.0f64).abs() < 1.0e-10f64
+                assert n.dot(p.sub(center)) > 0.9999f64
+            }
+            assert !model.validate().has_errors()
+        }
+    }
+}
+
+test "a torus contact chooses the closer rolling center only at the same signed radius" {
+    let b = xt_builder_new()
+    emit_torus_node(mut b, 1u32, '+', typeo_core.VEC3_ZERO, 0.005f64, 0.001f64)
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let .Some(surf) = SurfEval.from_xt(doc, 1u32) else { assert false; return }
+    let q = typeo_core.Vec3.new(5.0f64, 0.0f64, -1.0f64)
+    let (s, c) = 0.2f64.sin_cos()
+    let d = typeo_core.Vec3.new(5.0f64 - 1.5f64 * s, 0.0f64, -1.5f64 * c)
+    let dy = typeo_core.VEC3_Y.scale(0.27f64)
+    for radius in [1.5f64, 1.51f64] {
+        let a = typeo_core.Vec3.new(5.0f64, 0.0f64, -radius)
+        let basis = SplineBasis {
+            degree: 1u64, count: 4u64, periodic: false, knots: [0.0f64, 0.0f64, 0.05f64, 0.9f64, 1.0f64, 1.0f64],
+        }
+        let curve = cached_bcurve_from_parts(move basis, [a.sub(dy), a.add(dy), d.add(dy), d.sub(dy)], [])
+        let sp = CachedSpine { geom: .BSpline { curve, s0_idx: 0u32, s1_idx: 0u32 }, periodic: false }
+        let .Some((_, selected, _)) = cached_spine_project_fast(sp, q) else { assert false; return }
+        assert selected.dist(d) < 1.0e-10f64
+        let .Some((p, (u, v))) = eval_blend_bound_contact_fast(doc, sp, surf, q, .None) else { assert false; return }
+        let .Some(point) = surf.point(doc, u, v) else { assert false; return }
+        assert p.dist(point) < 1.0e-10f64
+        if radius == 1.5f64 {
+            assert p.dist(q) < 1.0e-10f64
+        } else {
+            assert p.dist(q) > 0.1f64 && (p.dist(d) - 0.5f64).abs() < 1.0e-10f64
+        }
+    }
+}
+
+test "elliptic extrusion cusp aligns only co-directed axial intersection tangents" {
+    for bend in [0.0f64, 0.0001f64] {
+        for sign in [-1.0f64, 1.0f64] {
+            for reversed in [false, true] {
+                let m = typeo_core.BRepModel.new(true)
+                let section = m.add_curve_3d(typeo_core.Curve3D.Ellipse {
+                    frame: typeo_core.Axis2Placement3D.standard(), semi_major: 5.0f64, semi_minor: 3.0f64,
+                })
+                let surface = m.add_surface(typeo_core.Surface.LinearExtrusion { section, direction: typeo_core.VEC3_Z })
+                let p = typeo_core.Vec3.new(5.0f64, 0.0f64, 0.0f64)
+                let q = typeo_core.Vec3.new(4.0f64, 1.8f64, 3.0f64)
+                let r = typeo_core.Vec3.new(4.0f64, -1.8f64, sign * 3.0f64)
+                let a = m.add_vertex(typeo_core.Vertex { point: p })
+                let b = m.add_vertex(typeo_core.Vertex { point: q })
+                let c = m.add_vertex(typeo_core.Vertex { point: r })
+                let first = [q, typeo_core.Vec3.new(5.0f64, 0.4f64, 2.0f64), p.add(typeo_core.VEC3_Z), p]
+                let uses: Vec<typeo_core.CoEdge> = []
+                for i in 0..2u64 {
+                    let poles: Vec<typeo_core.Vec3> = if i == 0u64 {
+                        [first[0], first[1], first[2], first[3]]
+                    } else {
+                        [p, p.add(typeo_core.Vec3.new(0.0f64, bend, sign)), typeo_core.Vec3.new(5.0f64, -0.4f64, sign * 2.0f64), r]
+                    }
+                    let fit = m.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+                        degree: 3u32, control_points: poles, weights: [], knots: [0.0f64, 1.0f64],
+                        mults: [4u32, 4u32], closed: false, rational: false,
+                    })
+                    let curve = m.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fit) })
+                    let (start_vertex, end_vertex) = if i == 0u64 { (b, a) } else { (a, c) }
+                    let edge = m.add_edge(typeo_core.Edge { curve: .Some(curve), start_vertex, end_vertex })
+                    uses.push(typeo_core.CoEdge { edge, forward: !reversed })
+                }
+                let end = m.add_edge(typeo_core.Edge { start_vertex: c, end_vertex: b })
+                uses.push(typeo_core.CoEdge { edge: end, forward: !reversed })
+                if reversed { uses.reverse() }
+                let loop_id = m.add_loop(typeo_core.Loop { coedges: uses })
+                let flip = sign > 0.0f64 && bend == 0.0f64
+                for _ in 0..2u64 {
+                    align_loop_intersections(mut m, surface, loop_id)
+                    assert m.edges[0].same_sense == !flip && m.edges[1].same_sense
+                    assert m.edges[0].start_vertex == b && m.edges[0].end_vertex == a
+                    let .BSplineCurve { control_points, .. } = m.curves_3d[1] else { assert false; return }
+                    for i in 0..4u64 {
+                        assert control_points[i] == first[if flip { 3u64 - i } else { i }]
+                    }
+                }
+            }
+        }
+    }
+}

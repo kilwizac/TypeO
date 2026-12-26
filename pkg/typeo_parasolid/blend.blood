@@ -1573,6 +1573,31 @@ priv fn valid_blend_section_at(
     if sec.r_err < 1.0e-4f64 { .Some(sec) } else { .None }
 }
 
+/// Extending the spine through a marked tangency puts a collapsed section inside
+/// the fitted surface. Keep it on the boundary only when both contacts coincide.
+priv fn is_blend_tangency(doc: XtDocument, blend: XtNode, sec: BlendSection) -> bool {
+    if sec.r_err > BLEND_NEWTON_TOL_MM || sec.p0.dist(sec.p1) > BLEND_NEWTON_TOL_MM { return false }
+    for ptr in [blend.ptr("start"), blend.ptr("end")] {
+        let .Some(limit) = doc.node_view(ptr) else { continue }
+        if limit.node_type != NT_LIMIT || limit.byte_val("type") != 'T' { continue }
+        let .Some(center) = limit.vec3("hvec") else { continue }
+        if sec.c.dist(center.scale(M_TO_MM)) <= BLEND_NEWTON_TOL_MM { return true }
+    }
+    false
+}
+
+priv fn section_ends_on_trim(sec: BlendSection, samples: [typeo_core.Vec3]) -> bool {
+    if sec.r_err > BLEND_NEWTON_TOL_MM { return false }
+    let left = false
+    let right = false
+    for q in samples {
+        if sec.p0.dist(q) <= BLEND_NEWTON_TOL_MM { left = true }
+        if sec.p1.dist(q) <= BLEND_NEWTON_TOL_MM { right = true }
+        if left && right { return true }
+    }
+    false
+}
+
 /// Fits a supported constant-radius `BLENDED_EDGE` (`'R'` rolling-ball or `'E'` cliff-edge,
 /// `|range[0]| == |range[1]| > 0`, `thumb_weight == [1, 1]`) to an exact rational `(u_deg<=3, v_deg=2)`
 /// `typeo_core.Surface.BSplineSurface` oriented with outward natural normal `+(Q - C)/R`.
@@ -1635,6 +1660,7 @@ priv fn fit_blended_edge_surface(
     let t_min_sec: Option<BlendSection> = .None
     let t_max_sec: Option<BlendSection> = .None
     let full_ring: bool = false
+    let fit_tol = BLEND_FIT_TOL_MM
     let pad_factors: [f64; 3] = [1.0f64, 0.25f64, 0.05f64]
 
     if is_periodic && (dom_hi - dom_lo) > 1.0e-12f64 {
@@ -1676,7 +1702,19 @@ priv fn fit_blended_edge_surface(
             let base_pad = std.f64.min(0.05f64 * std.f64.max(t_end - t_start, 0.05f64), 0.15f64 * max_gap)
             t_min = t_start
             t_max = t_end
+            if bnode.byte_val("blend_type") == 'R' && (bnode.ptr("start") != 0u32 || bnode.ptr("end") != 0u32) {
+                let first = valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, t_start, mut active)
+                let last = valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, t_end, mut active)
+                if first is .Some(a) && last is .Some(b)
+                    && (is_blend_tangency(doc, bnode, a) || is_blend_tangency(doc, bnode, b))
+                    && section_ends_on_trim(a, sample_pts.view_of()) && section_ends_on_trim(b, sample_pts.view_of()) {
+                    t_min_sec = .Some(a)
+                    t_max_sec = .Some(b)
+                    fit_tol = BLEND_SPINE_CHORD_TOL_MM
+                }
+            }
             for fp in pad_factors {
+                if t_min_sec.is_some() { break }
                 let cand = t_start - base_pad * fp
                 if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) is .Some(sec) {
                     t_min = cand
@@ -1685,6 +1723,7 @@ priv fn fit_blended_edge_surface(
                 }
             }
             for fp in pad_factors {
+                if t_max_sec.is_some() { break }
                 let cand = t_end + base_pad * fp
                 if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) is .Some(sec) {
                     t_max = cand
@@ -1874,7 +1913,7 @@ priv fn fit_blended_edge_surface(
                 let d = p_nurbs.dist(p_exact)
                 if d > seg_err { seg_err = d }
             }
-            if seg_err > BLEND_FIT_TOL_MM {
+            if seg_err > fit_tol {
                 new_ts.push(t_mid)
                 new_sections.push(move sec_m)
                 next_mid_cache.push(.None)
@@ -1936,6 +1975,32 @@ priv fn fit_blended_edge_surface(
 // BLEND_BOUND (type 59) Contact Curve Refinement (Law 5)
 // ---------------------------------------------------------------------------
 
+/// On a folded offset spine the nearest sampled center can be on the other
+/// torus branch. Lift the seed along its own normal before retrying the spine.
+priv fn closer_torus_contact(
+    doc: XtDocument,
+    sp: CachedSpine,
+    surf: SurfEval,
+    q: typeo_core.Vec3,
+    first: SurfProjection,
+) -> Option<SurfProjection> {
+    let .Torus { major_radius, minor_radius, .. } = surf.geom else { return .None }
+    if !(sp.geom is .BSpline { .. }) || surf.offset_mm != 0.0f64
+        || minor_radius <= 0.0f64 || major_radius <= minor_radius { return .None }
+    let residual = first.point.dist(q)
+    if residual <= BLEND_EDGE_CHORD_TOL_MM { return .None }
+    let anchor = surf.project_point(doc, q)?
+    let guess = anchor.point.add(anchor.normal.scale(first.signed_distance))
+    let (_, center, _) = cached_spine_project_fast(sp, guess)?
+    let other = surf.project_point(doc, center)?
+    if (other.signed_distance - first.signed_distance).abs() <= BLEND_SPINE_CHORD_TOL_MM
+        && other.point.dist(q) + BLEND_EDGE_CHORD_TOL_MM < residual {
+        .Some(other)
+    } else {
+        .None
+    }
+}
+
 /// Evaluates a `BLEND_BOUND` contact point on `contact_surf` from pre-cached spine `sp` (already
 /// subdivided to `5e-5 mm`), warm-starting `contact_surf` projection from `c_uv_hint`.
 priv fn eval_blend_bound_contact_fast(
@@ -1949,6 +2014,9 @@ priv fn eval_blend_bound_contact_fast(
     let proj = match c_uv_hint {
         .Some((uh, vh)) => contact_surf.project_point_with_hint(doc, c_star, uh, vh)?,
         .None => contact_surf.project_point(doc, c_star)?,
+    }
+    if closer_torus_contact(doc, sp, contact_surf, q, proj) is .Some(other) {
+        return .Some((other.point, (other.u, other.v)))
     }
     if proj.point.is_finite() { .Some((proj.point, (proj.u, proj.v))) } else { .None }
 }
