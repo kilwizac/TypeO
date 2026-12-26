@@ -6,6 +6,8 @@ pub struct StepPartReport {
     pub configuration: Option<str>
     pub source: Option<str>
     pub embedded: bool = false
+    pub owner: Option<str> = .None
+    pub owner_embedded: bool = false
     pub instances: u64 = 1u64
     pub bodies: u64 = 0u64
     pub solids: u64 = 0u64
@@ -60,7 +62,12 @@ priv fn plan_assembly(
     let group_ids: std.SecureMap<str, u64> = reference_map()
     let slots: Vec<Option<typeo_export.StepOccurrence>> = Vec.with_capacity(tree.instances.len())
     let groups: Vec<typeo_export.StepAssemblyGroup> = []
-    for inst in tree.instances {
+    let parents = Vec.filled(tree.instances.len(), tree.instances.len())
+    for i in 0..tree.instances.len() {
+        for child in tree.instances[i].children { parents[child.to_u64()] = i }
+    }
+    for i in 0..tree.instances.len() {
+        let inst = tree.instances[i]
         if inst.suppressed {
             report.suppressed += 1u64
             slots.push(.None)
@@ -100,14 +107,14 @@ priv fn plan_assembly(
                     report.diagnostics.error("assembly.part_limit", "more than 4096 distinct part configurations")
                     return []
                 }
-                let (source, embedded) = resolve_part(mut resolver, inst, archive, mut report.diagnostics)
                 let configuration: Option<str> = if inst.config_name.is_empty() { .None } else { .Some(inst.config_name.clone()) }
-                report.parts.push(StepPartReport {
+                let part = StepPartReport {
                     reference: typeo_sw.path_basename(inst.file_path),
                     configuration,
-                    source,
-                    embedded,
-                })
+                    source: .None,
+                }
+                resolve_part(mut resolver, tree, i, parents[i], archive, mut part, mut report.diagnostics)
+                report.parts.push(move part)
                 part_ids.insert(move key, id)
                 id
             }
@@ -212,7 +219,7 @@ priv fn decode_part(
     .Some(move model)
 }
 
-priv fn load_component(
+priv fn read_component(
     archive: typeo_core.ContainerArchive,
     part: StepPartReport,
     mut remaining: u64,
@@ -249,6 +256,25 @@ priv fn load_component(
     }
 }
 
+priv fn load_component(
+    archive: typeo_core.ContainerArchive,
+    part: StepPartReport,
+    mut last_owner: Option<VirtualOwner>,
+    mut remaining: u64,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<LoadedSw> needs { std.sys.Fs } {
+    let .Some(path) = part.owner else { return read_component(archive, part, mut remaining, mut diag) }
+    if !(last_owner is .Some(owner) && owner.path == path && owner.embedded == part.owner_embedded) {
+        last_owner = virtual_owner(archive, path, part.owner_embedded, mut remaining, mut diag)
+    }
+    let .Some(owner) = last_owner else { return .None }
+    if owner.parts.get_cloned_str(std.text.lower(part.reference)) != .Some(true) {
+        diag.error("assembly.virtual_owner_mismatch", "'$path' does not list a unique '${part.reference}'")
+        return .None
+    }
+    read_component(owner.archive, part, mut remaining, mut diag)
+}
+
 priv fn assembly_step(
     file: std.path.OsPath,
     loaded: LoadedSw,
@@ -270,10 +296,11 @@ priv fn assembly_step(
     let remaining = typeo_container.DEFAULT_MAX_ARCHIVE_BYTES
     let xt_left = 536_870_912u64
     let topology_left = 5_000_000u64
+    let last_owner: Option<VirtualOwner> = .None
     let parts: Vec<typeo_export.StepAssemblyPart> = Vec.with_capacity(report.parts.len())
     for part in mut report.parts {
         let diag = typeo_core.DiagnosticLog.new()
-        if load_component(loaded.archive, part, mut remaining, mut diag) is .Some(child) {
+        if load_component(loaded.archive, part, mut last_owner, mut remaining, mut diag) is .Some(child) {
             for blob in child.doc.parasolid_blobs {
                 if blob.bytes.len() > xt_left {
                     report.diagnostics.error("assembly.transmit_limit", "combined component Parasolid payloads exceed 512 MiB")
@@ -382,7 +409,9 @@ priv fn format_step_report(report: StepReport) -> str {
     for p in report.parts {
         let source = p.source ?? "unresolved"
         let cfg = p.configuration ?? "unspecified"
-        out.push_str("  ${p.instances}x ${p.reference} [$cfg] -> $source")
+        out.push_str("  ${p.instances}x ${p.reference} [$cfg] -> ")
+        if p.owner is .Some(owner) { out.push_str("$owner :: ") }
+        out.push_str(source)
         if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
         out.push_byte('\n')
     }
@@ -416,6 +445,10 @@ priv fn run_step(
         }
         if std.sys.Fs.exists_os(path) ?? false {
             for part in report.parts {
+                if !part.owner_embedded && part.owner is .Some(source) && same_file(path, std.path.OsPath.from_str(source)) {
+                    std.sys.Stdio.eprintln("typeo convert: refusing to replace virtual part owner '$source'")
+                    return 1u8
+                }
                 if !part.embedded && part.source is .Some(source) && same_file(path, std.path.OsPath.from_str(source)) {
                     std.sys.Stdio.eprintln("typeo convert: refusing to replace input part '$source'")
                     return 1u8

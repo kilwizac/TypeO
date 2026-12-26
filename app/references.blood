@@ -22,6 +22,7 @@ priv struct PartResolver {
     priv listings: std.SecureMap<str, std.SecureMap<str, Option<std.sys.DirEntry>>> = reference_map()
     priv resolved: std.SecureMap<str, str> = reference_map()
     priv entries: u64 = 0u64
+    priv lookups_left: u64 = 1_000_000u64
 }
 
 priv fn new_part_resolver(
@@ -102,6 +103,8 @@ priv fn PartResolver.child(
     name: str,
     leaf: bool,
 ) -> Option<str> needs { std.sys.Fs } fails { LookupError } {
+    if resolver.lookups_left == 0u64 { fail LookupError.Limit }
+    resolver.lookups_left -= 1u64
     if !resolver.listings.contains_str(dir) {
         let entries = std.sys.Fs.list(dir) ?? fail LookupError.Blocked
         if resolver.listings.len() >= 4096u64 || resolver.entries + entries.len() > 1_000_000u64 {
@@ -165,51 +168,167 @@ priv fn embedded_part_stream(parts: Vec<str>, virtual_component: bool) -> Option
     .None
 }
 
-priv fn resolve_part(
+priv fn resolve_local(
     mut resolver: PartResolver,
-    inst: typeo_sw.AssemblyInstance,
-    archive: typeo_core.ContainerArchive,
+    raw: str,
+    parts: [str],
     mut diag: typeo_core.DiagnosticLog,
-) -> (Option<str>, bool) needs { std.sys.Fs } {
-    let .Some(parts) = safe_reference_segments(inst.file_path) else {
-        diag.error("assembly.invalid_reference", "missing or unsafe path for '${inst.occurrence_name()}'")
-        return (.None, false)
-    }
-    let base = typeo_sw.path_basename(inst.file_path)
-    if resolver.aliases.get_cloned_str(std.text.lower(base)) is .Some(path) {
-        diag.info("assembly.mapped_reference", "using '$path' for '$base'")
-        return (.Some(path), false)
-    }
-    if embedded_part_stream(parts, inst.virtual_component) is .Some(stream) {
-        if archive.get_entry_ci(stream) is .Some(entry) { return (.Some(entry.path.clone()), true) }
-        diag.error("assembly.missing_embedded_part", "no embedded '$stream' for '$base'; supply --map-part to use a local copy")
-        return (.None, true)
-    }
+) -> Option<str> needs { std.sys.Fs } {
+    let base = typeo_sw.path_basename(raw)
     let source = try {
-        resolver.find(parts.view_of())?
+        resolver.find(parts)?
     } catch {
         LookupError.Ambiguous => {
-            diag.error("assembly.ambiguous_reference", "multiple matches for '$base'; use --map-part")
-            return (.None, false)
+            diag.error("assembly.ambiguous_reference", "multiple matches for '$base'; choose a single search root or map the part")
+            return .None
         },
         LookupError.Blocked => {
             diag.error("assembly.blocked_reference", "inaccessible directory, symbolic link or unexpected file type while resolving '$base'")
-            return (.None, false)
+            return .None
         },
         LookupError.Limit => {
             diag.error("assembly.search_limit", "directory search budget exhausted while resolving '$base'")
-            return (.None, false)
+            return .None
         },
     }
     if source is .None {
         diag.error("assembly.missing_reference", "could not find '$base'; supply --search-dir or --map-part")
     } else if source is .Some(path) {
-        let original = std.text.lower(inst.file_path.replace("\\", "/"))
+        let original = std.text.lower(raw.replace("\\", "/"))
         if resolver.resolved.get_view_str(path) is .Some(previous) && previous != original {
             diag.error("assembly.ambiguous_reference", "different saved paths resolve to '$path'; preserve their subdirectories or use --map-part")
-            return (.None, false)
+            return .None
         }
         resolver.resolved.insert(path.clone(), move original)
     }
-    (source, false)
+    source
+}
+
+priv fn resolve_part(
+    mut resolver: PartResolver,
+    tree: typeo_sw.AssemblyTree,
+    index: u64,
+    parent: u64,
+    archive: typeo_core.ContainerArchive,
+    mut part: StepPartReport,
+    mut diag: typeo_core.DiagnosticLog,
+) needs { std.sys.Fs } {
+    let inst = tree.instances[index]
+    let .Some(parts) = safe_reference_segments(inst.file_path) else {
+        diag.error("assembly.invalid_reference", "missing or unsafe path for '${inst.occurrence_name()}'")
+        return
+    }
+    let base = part.reference
+    if resolver.aliases.get_cloned_str(std.text.lower(base)) is .Some(path) {
+        diag.info("assembly.mapped_reference", "using '$path' for '$base'")
+        part.source = .Some(move path)
+        return
+    }
+    let .Some(stream) = embedded_part_stream(parts, inst.virtual_component) else {
+        part.source = resolve_local(mut resolver, inst.file_path, parts.view_of(), mut diag)
+        return
+    }
+    part.embedded = true
+    let stem = typeo_sw.path_stem(base)
+    let caret = stem.find("^") ?? stem.len()
+    if stream.starts_with("VirtualComp/") && caret < stem.len() {
+        let owner = std.text.lower(stem[caret + 1u64..])
+        if caret == 0u64 || owner.is_empty() || owner.contains("^") {
+            diag.error("assembly.invalid_reference", "invalid virtual part name '$base'")
+            return
+        }
+        if owner != std.text.lower(typeo_sw.path_stem(tree.top_file_path)) {
+            if parent >= tree.instances.len() || owner != std.text.lower(typeo_sw.path_stem(tree.instances[parent].file_path)) {
+                diag.error("assembly.virtual_owner_mismatch", "no matching parent assembly for '$base'")
+                return
+            }
+            let saved = tree.instances[parent].file_path
+            let .Some(owner_parts) = safe_reference_segments(saved) else {
+                diag.error("assembly.invalid_reference", "unsafe owner path for '$base'")
+                return
+            }
+            if !(typeo_core.SwFileKind.from_path(saved) is .Assembly) {
+                diag.error("assembly.virtual_owner_mismatch", "expected a parent assembly for '$base'")
+                return
+            }
+            if embedded_part_stream(owner_parts, tree.instances[parent].virtual_component) is .Some(inside) {
+                part.owner = .Some(move inside)
+                part.owner_embedded = true
+            } else {
+                part.owner = resolve_local(mut resolver, saved, owner_parts.view_of(), mut diag)
+            }
+            if part.owner is .Some(_) { part.source = .Some(move stream) }
+            return
+        }
+    }
+    if archive.get_entry_ci(stream) is .Some(entry) {
+        part.source = .Some(entry.path.clone())
+    } else {
+        diag.error("assembly.missing_embedded_part", "no embedded '$stream' for '$base'; supply --map-part to use a local copy")
+    }
+}
+
+priv struct VirtualOwner {
+    priv path: str
+    priv embedded: bool
+    priv archive: typeo_core.ContainerArchive
+    priv parts: std.SecureMap<str, bool>
+}
+
+priv fn virtual_owner(
+    root: typeo_core.ContainerArchive, path: str, embedded: bool,
+    mut remaining: u64, mut diag: typeo_core.DiagnosticLog,
+) -> Option<VirtualOwner> needs { std.sys.Fs } {
+    let archive = try {
+        let bytes = std.bytes.Bytes.new()
+        let raw: [u8] = if embedded {
+            let .Some(data) = root.get_bytes_ci(path) else {
+                diag.error("assembly.missing_owner", "missing embedded assembly '$path'")
+                return .None
+            }
+            data
+        } else {
+            bytes = std.sys.Fs.read_regular_bounded_nofollow(path, remaining)?
+            bytes.view_of()
+        }
+        if raw.len() > remaining {
+            diag.error("assembly.byte_limit", "virtual part owner exceeds the remaining assembly budget")
+            return .None
+        }
+        remaining -= raw.len()
+        typeo_container.open_container_with_options(raw, typeo_container.DEFAULT_MAX_STREAM_BYTES, remaining, .VirtualParts)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            diag.error("assembly.read_failed", "cannot read virtual part owner '$path': ${kind.message()}")
+            return .None
+        },
+        e => {
+            diag.error("assembly.invalid_owner", "cannot load virtual part owner '$path': ${std.text.show(e)}")
+            return .None
+        },
+    }
+    for d in archive.diagnostics.entries_view() {
+        if !(d.severity is .Info) { diag.push(exact_diagnostic(d)) }
+    }
+    let tree = "swXmlContents/COMPINSTANCETREE"
+    let .Some(xml) = archive.get_bytes_ci(tree) else {
+        diag.error("assembly.invalid_owner", "no component tree in '$path'")
+        return .None
+    }
+    let manifest = typeo_sw.parse_xml(tree, xml) ?? {
+        diag.error("assembly.invalid_owner", "invalid component tree in '$path'")
+        return .None
+    }
+    let names: std.SecureMap<str, bool> = reference_map()
+    for id in manifest.find_all_local_ci("swFile") {
+        let .Some(file) = manifest.node_view(id) else { continue }
+        let .Some(saved) = file.attr_local_ci("swPath") else { continue }
+        let name = typeo_sw.path_basename(saved.to_owned())
+        if name.contains("^") && typeo_core.SwFileKind.from_path(name) is .Part {
+            let key = std.text.lower(name)
+            let unique = !names.contains_str(key)
+            names.insert(move key, unique)
+        }
+    }
+    .Some(VirtualOwner { path: path.clone(), embedded, archive: move archive, parts: move names })
 }

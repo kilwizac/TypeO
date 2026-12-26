@@ -55,6 +55,8 @@ pub enum StreamFilter {
     Thumbnail
     /// Read just one linked import after the primary partition was verified empty.
     ResolvedImport { slot: u32 }
+    /// Read virtual parts and the native owner manifest without decoding other assembly geometry.
+    VirtualParts
 }
 
 /// True iff `path` is a bare `Config-<digits>` or `Contents/Config-<digits>` stream.
@@ -80,6 +82,8 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
         .All => true,
         .MetadataOnly => false,
         .ResolvedImport { slot } => typeo_core.str_eq_ascii_ci(raw_path, "Contents/Config-$slot-ResolvedFeatures"),
+        .VirtualParts => typeo_core.str_starts_with_ascii_ci(raw_path, "VirtualComp/")
+            || typeo_core.str_eq_ascii_ci(raw_path, "swXmlContents/COMPINSTANCETREE"),
         _ => {
             let path = typeo_core.normalize_stream_path(raw_path)
             // Common small metadata, XML, OLE property, and configuration-header streams.
