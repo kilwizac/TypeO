@@ -1,0 +1,27 @@
+namespace typeo_sw
+
+priv fn property_drawing(views: str) -> SwDocument {
+    let a = typeo_core.ContainerArchive.new(.ModernSw)
+    let xml = "<Properties><property name='SW-All Sheet Names'>A@B@</property><property name='SW-Current Sheet'>2</property><property name='SW-Total Sheets'>2</property><property name='SW-Config-Model-View-Sheet-List'>$views</property></Properties>"
+    a.add_stream("docProps/ISolidWorksInformation.xml", std.bytes.of_str(xml), false)
+    parse_document(a, [], "Print.SLDDRW")
+}
+
+test "drawing properties accept validated grouped view sets with and without configuration ids" {
+    let doc = property_drawing("3:@@std@2@pin.SLDPRT@Front@A@std@2@pin.SLDPRT@Side@A@@open@3@c.SLDASM@Front@B")
+    assert doc.drawing_sheets.len() == 2u64 && doc.drawing_sheets[1].active
+    assert doc.drawing_sheets[0].views.len() == 2u64 && doc.drawing_sheets[1].views.len() == 1u64
+    assert doc.drawing_sheets[1].views[0].configuration_index == .Some(3u32)
+    let legacy = property_drawing("1:@@open@c.SLDASM@Front@B")
+    assert legacy.drawing_sheets[1].views.len() == 1u64
+    assert legacy.drawing_sheets[1].views[0].configuration_index is .None
+}
+
+test "drawing property records are all-or-nothing for malformed and ambiguous fields" {
+    for views in ["1:@@open@bad@c.SLDASM@Front@B", "2:@@x@a.SLDPRT@Front@A@@open@b.SLDPRT@Back@C",
+                  "1:@@x@@c.SLDPRT@Front@A", "1:@@x@C:\\a@b\\c.SLDPRT@Front@B", "1图纸", "1:@@x@c.dwg@Front@A"] {
+        let doc = property_drawing(views)
+        assert doc.drawing_sheets.len() == 2u64
+        assert doc.drawing_sheets[0].views.is_empty() && doc.drawing_sheets[1].views.is_empty()
+    }
+}

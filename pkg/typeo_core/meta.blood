@@ -154,6 +154,7 @@ pub struct PropertySet {
     pub fmtid: str
     pub codepage: u32 = 1252u32
     pub entries: Vec<PropertyEntry> = []
+    pub source_stream: str = ""
 }
 
 pub fn PropertySet.new(move fmtid: str, codepage: u32) -> PropertySet {

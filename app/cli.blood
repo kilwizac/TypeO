@@ -72,12 +72,14 @@ pub enum TypeoCmd {
         @cli.Command(long: "dump", value_name: "DIR", help: "Dump all streams into DIR (paths sanitized)")
         dump: Option<std.path.OsPath>
     }
-    /// Extract embedded preview thumbnail (`PreviewPNG` or legacy `Preview`) to a file.
+    /// Extract a saved document preview or the active drawing sheet PNG.
     Thumb {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Output thumbnail file path")
         out: std.path.OsPath
+        @cli.Command(long: "sheet", value_name: "NAME", help: "Extract this exact saved drawing sheet by name")
+        sheet: Option<str>
     }
     /// Export assembly Bill of Materials as JSON or CSV.
     Bom {

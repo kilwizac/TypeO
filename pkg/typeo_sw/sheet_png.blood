@@ -1,0 +1,80 @@
+namespace typeo_sw
+
+priv fn validate_sheet_png(bytes: [u8], mut remaining: u64) -> Option<SheetPreview> {
+    if bytes.len() < 57u64 || bytes.len() > 33_554_432u64 || !bytes[0u64..8u64].eq(PNG_MAGIC) { return .None }
+    if std.bytes.load_u32_be(bytes, 8u64) != 13u32 || !bytes[12u64..16u64].eq(b"IHDR") { return .None }
+    let width = std.bytes.load_u32_be(bytes, 16u64)
+    let height = std.bytes.load_u32_be(bytes, 20u64)
+    if width == 0u32 || width > 32768u32 || height == 0u32 || height > 32768u32 { return .None }
+    if bytes[24] != 8u8 || bytes[26] != 0u8 || bytes[27] != 0u8 || bytes[28] != 0u8 { return .None }
+    let channels = match bytes[25] {
+        0u8 => 1u64,
+        2u8 => 3u64,
+        4u8 => 2u64,
+        6u8 => 4u64,
+        _ => return .None,
+    }
+    let stride = width.to_u64() * channels + 1u64
+    let expanded = stride * height.to_u64()
+    if expanded > remaining { return .None }
+    let compressed: Vec<u8> = []
+    let pos = 8u64
+    let ended = false
+    let data_started = false
+    let data_finished = false
+    let chunks = 0u64
+    while pos + 12u64 <= bytes.len() {
+        chunks += 1u64
+        if chunks > 65_536u64 { return .None }
+        let size = std.bytes.load_u32_be(bytes, pos).to_u64()
+        if size > bytes.len() - pos - 12u64 { return .None }
+        let start = pos + 8u64
+        let end = start + size
+        let tag = bytes[pos + 4u64..start]
+        for b in tag {
+            if !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z') { return .None }
+        }
+        if (tag[2] & 0x20u8) != 0u8 { return .None }
+        if typeo_core.crc32_ieee(bytes[pos + 4u64..end]) != std.bytes.load_u32_be(bytes, end) { return .None }
+        if tag.eq(b"IDAT") {
+            if data_finished { return .None }
+            data_started = true
+            compressed.push_bytes(bytes[start..end])
+        } else if tag.eq(b"IEND") {
+            if size != 0u64 || end + 4u64 != bytes.len() { return .None }
+            ended = true
+            break
+        } else if pos != 8u64 {
+            if (tag[0] & 0x20u8) == 0u8 || tag.eq(b"acTL") { return .None }
+            if data_started { data_finished = true }
+        }
+        pos = end + 4u64
+    }
+    if !ended || compressed.is_empty() { return .None }
+    remaining -= expanded
+    let opts = std.compress.deflate.Options { max_out: expanded }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let pixels: Vec<u8> = []
+    let result = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+        compressed.view_of(), opts, mut scratch, mut pixels,
+    ) ?? return .None
+    if result.consumed != compressed.len() || result.written != expanded { return .None }
+    for row in 0..height.to_u64() {
+        if pixels[row * stride] > 4u8 { return .None }
+    }
+    .Some(SheetPreview { width_px: width, height_px: height, byte_len: bytes.len() })
+}
+
+pub fn drawing_thumbnail(
+    archive: typeo_core.ContainerArchive, sheets: [DrawingSheet], requested: Option<str>,
+) -> Option<typeo_core.Thumbnail> {
+    for sheet in sheets {
+        let selected = if requested is .Some(name) { name == sheet.name } else { sheet.active }
+        if !selected { continue }
+        let .Some(info) = sheet.preview else { return .None }
+        let .Some(raw) = archive.get_bytes_ci("Images/Sheet_${sheet.index}") else { return .None }
+        if raw.len() != info.byte_len { return .None }
+        return .Some(typeo_core.Thumbnail { format: .Png, bytes: raw.to_vec() })
+    }
+    .None
+}

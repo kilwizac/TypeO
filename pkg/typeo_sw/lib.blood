@@ -16,6 +16,7 @@ pub struct SwDocument {
     pub diagnostics: typeo_core.DiagnosticLog
     pub assembly: Option<AssemblyTree> = .None
     pub configuration_details: Vec<ConfigInfo> = []
+    pub drawing_sheets: Vec<DrawingSheet> = []
 }
 
 /// Controls which heavy document subsystems [[parse_document_with_options]] decodes.
@@ -55,7 +56,16 @@ pub fn parse_document_with_options(
     let (info_cfg_name, info_mass, info_props): (Option<str>, Option<MassProperties>, Vec<typeo_core.CustomProperty>) = if archive.get_bytes_ci("docProps/ISolidWorksInformation.xml") is .Some(info_bytes) {
         parse_sw_info_xml(info_bytes, mut diag)
     } else {
-        (.None, .None, [])
+        let legacy: Vec<typeo_core.CustomProperty> = []
+        for ps in ole_props {
+            if ps.source_stream != "ISolidWorksInformation" { continue }
+            for entry in ps.entries {
+                if entry.name is .Some(name) && entry.value is .Text(_) {
+                    legacy.push(typeo_core.CustomProperty { name: name.clone(), value: entry.value.clone() })
+                }
+            }
+        }
+        parse_sw_info_properties(move legacy)
     }
 
     if archive.get_bytes_ci("docProps/custom.xml") is .Some(custom_bytes) {
@@ -103,6 +113,12 @@ pub fn parse_document_with_options(
     }
     merge_ole_properties(ole_props, mut meta)
 
+    let sheets: Vec<DrawingSheet> = if file_kind is .Drawing && options.need_thumbnail {
+        drawing_sheets(archive, info_props.view_of(), mut diag)
+    } else {
+        []
+    }
+
     // 4. Extract preview thumbnail (with wrapper-byte PNG scan)
     let thumbnail: Option<typeo_core.Thumbnail> = if options.need_thumbnail {
         let active_idx: u32 = if tree_opt is .Some(tree) {
@@ -116,7 +132,11 @@ pub fn parse_document_with_options(
                 if configs.is_empty() { 0u32 } else { configs[0].index }
             }
         }
-        let thumb_opt = extract_thumbnail(archive, active_idx, mut diag)
+        let thumb_opt: Option<typeo_core.Thumbnail> = if drawing_thumbnail(archive, sheets.view_of(), .None) is .Some(preview) {
+            .Some(move preview)
+        } else {
+            extract_thumbnail(archive, active_idx, mut diag, !(file_kind is .Drawing))
+        }
         if thumb_opt is .Some(thumb) {
             meta.has_thumbnail = true
             meta.thumbnail_format = .Some(thumb.format)
@@ -155,7 +175,7 @@ pub fn parse_document_with_options(
     }
 
     // 7. Decode cached tessellations & assemble SceneIR
-    let scene: typeo_core.SceneIR = if options.need_scene {
+    let scene: typeo_core.SceneIR = if options.need_scene && !(file_kind is .Drawing) {
         build_scene(archive, meta.materials.view_of(), tree_view, doc_name, mut diag)
     } else {
         typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
@@ -176,6 +196,7 @@ pub fn parse_document_with_options(
         diagnostics: move diag,
         assembly: move tree_opt,
         configuration_details: move configs,
+        drawing_sheets: move sheets,
     }
 }
 

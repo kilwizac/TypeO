@@ -1,0 +1,101 @@
+namespace typeo
+
+priv fn sheet_names(names: [str], active: u32) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(names.len().to_u16())
+    for name in names {
+        let units = std.utf16.utf8_to_utf16(name)
+        w.push_bytes([0xffu8, 0xfeu8, 0xffu8, units.len().to_u8()])
+        for unit in units { w.push_u16_le(unit) }
+    }
+    w.push_u32_le(active)
+    w.into_vec()
+}
+
+priv fn png_chunk(mut w: std.bytes.Writer, tag: [u8], payload: [u8]) {
+    w.push_u32_be(payload.len().to_u32())
+    w.push_bytes(tag)
+    w.push_bytes(payload)
+    w.push_u32_be(typeo_core.crc32_ieee_update(typeo_core.crc32_ieee(tag), payload))
+}
+
+priv fn sheet_png(red: u8, filter: u8 = 0u8, width: u32 = 1u32) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let h = std.bytes.Writer.new()
+    h.push_u32_be(width)
+    h.push_u32_be(1u32)
+    h.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+    png_chunk(mut w, b"IHDR", h.into_vec().view_of())
+    let data = std.compress.deflate.deflate_zlib([filter, red, 20u8, 0u8])
+    png_chunk(mut w, b"IDAT", data.view_of()[0u64..2u64])
+    png_chunk(mut w, b"IDAT", data.view_of()[2u64..])
+    png_chunk(mut w, b"IEND", [])
+    w.into_vec()
+}
+
+test "drawing sheets bind Unicode names, nested model views, paper size and exact PNGs by index" {
+    let xml = "<Keywords><Sheet Name='Format'><View Name='Title'>X.sldprt</View></Sheet><Sheet Name='图纸2'><View id='7' Name='End &amp; Side' Description='Mk &lt;B&gt;'>C:\\Design\\Cell.SLDASM</View></Sheet><Sheet Name='Détail'><View Name='Top'>Pin.SLDPRT</View></Sheet><View Name='Not a sheet'>Wrong.sldprt</View></Keywords>"
+    let props = "<Properties><property name='SW-All Sheet Format Data'>Détail@4@0.210@0.297@1@2@0@A@图纸2@6@0.420@0.297@2@1@1@B@</property></Properties>"
+    let raw = exchange_document([
+        ("SheetPreviews/SheetNames", sheet_names(["Détail", "图纸2"], 1u32)),
+        ("Images/Sheet_0", sheet_png(1u8)), ("Images/Sheet_1", sheet_png(2u8)),
+        ("swXmlContents/KeyWords", std.bytes.of_str(xml)),
+        ("docProps/ISolidWorksInformation.xml", std.bytes.of_str(props)),
+    ])
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Part.SLDDRW", raw)?
+        let inspect = cli.parse<TypeoCmd>(["inspect", "Part.SLDDRW", "--json"])?
+        assert dispatch_command(move inspect) == 0u8
+        let report = std.json.decode<InspectReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.drawing_sheets.len() == 2u64 && report.meta.configurations.is_empty()
+        let a = report.drawing_sheets[0]
+        let b = report.drawing_sheets[1]
+        assert !a.active && b.active && b.index == 1u32 && b.name == "图纸2"
+        assert a.views.len() == 1u64 && a.views[0].model_file == "Pin.SLDPRT" && a.views[0].configuration is .None
+        assert b.views.len() == 1u64 && b.views[0].name == "End & Side" && b.views[0].model_file == "Cell.SLDASM"
+        assert b.views[0].configuration == .Some("Mk <B>") && b.views[0].configuration_index == .Some(7u32)
+        let .Some(paper) = b.paper else { assert false; return }
+        assert paper.width_m == 0.420f64 && paper.scale_numerator == 2.0f64
+        let .Some(png) = a.preview else { assert false; return }
+        assert png.width_px == 1u32 && png.height_px == 1u32 && report.meta.has_thumbnail
+        let path = std.path.OsPath.from_str("Part.SLDDRW")
+        let out = std.path.OsPath.from_str("out/page.png")
+        assert run_thumb(path, out) == 0u8 && std.sys.Fs.read("out/page.png")? == sheet_png(2u8)
+        let cmd = cli.parse<TypeoCmd>(["thumb", "Part.SLDDRW", "--sheet", "Détail", "-o", "out/page.png"])?
+        assert dispatch_command(move cmd) == 0u8 && std.sys.Fs.read("out/page.png")? == sheet_png(1u8)
+        assert run_thumb(path, out, .Some("Détail2")) == 1u8 && std.sys.Fs.read("out/page.png")? == sheet_png(1u8)
+        assert run_thumb(path, path, .Some("图纸2")) == 1u8 && std.sys.Fs.read("Part.SLDDRW")? == raw
+        std.sys.Fs.write("Part.SLDPRT", exchange_part())?
+        assert run_thumb(std.path.OsPath.from_str("Part.SLDPRT"), out, .Some("Short")) == 2u8
+    }
+}
+
+test "drawing sheet lookup rejects duplicate, invalid and truncated indexes without using sheet zero" {
+    let cut = sheet_names(["A", "B"], 0u32)
+    cut.truncate(cut.len() - 1u64)
+    for index in [move cut, sheet_names(["A", "A"], 0u32), sheet_names(["A"], 1u32), sheet_names(["A\x1b"], 0u32)] {
+        let raw = exchange_document([("SheetPreviews/SheetNames", index.clone()), ("Images/Sheet_0", sheet_png(1u8))])
+        let loaded = load_sw_from_bytes(raw.view_of(), "bad.slddrw")?
+        assert loaded.doc.drawing_sheets.is_empty() && loaded.doc.thumbnail is .None
+    }
+}
+
+test "drawing PNG validation rejects bad CRC, extra bytes, wrong dimensions and invalid filters" {
+    let bad_crc = sheet_png(1u8)
+    bad_crc[29] ^= 1u8
+    let extra = sheet_png(1u8)
+    extra.push(0u8)
+    let cut = sheet_png(2u8)
+    cut.truncate(cut.len() - 2u64)
+    for png in [move bad_crc, move extra, move cut, sheet_png(3u8, 5u8), sheet_png(4u8, 0u8, 2u32), sheet_png(5u8, 0u8, 0xffffffffu32)] {
+        let raw = exchange_document([
+            ("SheetPreviews/SheetNames", sheet_names(["A", "B"], 1u32)),
+            ("Images/Sheet_0", sheet_png(1u8)), ("Images/Sheet_1", png.clone()),
+        ])
+        let loaded = load_sw_from_bytes(raw.view_of(), "bad.slddrw")?
+        assert loaded.doc.thumbnail is .None && !loaded.doc.meta.has_thumbnail
+        assert loaded.doc.drawing_sheets[1].preview is .None && loaded.doc.drawing_sheets[0].preview is .Some(_)
+        assert typeo_sw.drawing_thumbnail(loaded.archive, loaded.doc.drawing_sheets.view_of(), .Some("B")) is .None
+    }
+}

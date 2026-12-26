@@ -328,13 +328,14 @@ pub fn extract_thumbnail(
     archive: typeo_core.ContainerArchive,
     active_config_idx: u32,
     mut diag: typeo_core.DiagnosticLog,
+    allow_sheet_fallback: bool = true,
 ) -> Option<typeo_core.Thumbnail> {
     let candidates: Vec<str> = [
         "Config-${active_config_idx}-PreviewPNG",
         "Contents/Config-${active_config_idx}-PreviewPNG",
         "PreviewPNG",
-        "Images/Sheet_0",
     ]
+    if allow_sheet_fallback { candidates.push("Images/Sheet_0") }
     for path in candidates {
         if archive.get_bytes_ci(path) is .Some(raw) {
             if slice_embedded_png(raw, path, mut diag) is .Some(png_bytes) {
@@ -545,9 +546,12 @@ pub fn parse_sw_info_xml(
     bytes: [u8],
     mut diag: typeo_core.DiagnosticLog,
 ) -> (Option<str>, Option<MassProperties>, Vec<typeo_core.CustomProperty>) {
+    parse_sw_info_properties(parse_custom_properties_xml("docProps/ISolidWorksInformation.xml", bytes, .None, mut diag))
+}
+
+priv fn parse_sw_info_properties(move props: Vec<typeo_core.CustomProperty>) -> (Option<str>, Option<MassProperties>, Vec<typeo_core.CustomProperty>) {
     let cfg_name: Option<str> = .None
     let mass: Option<MassProperties> = .None
-    let props = parse_custom_properties_xml("docProps/ISolidWorksInformation.xml", bytes, .None, mut diag)
 
     for p in props {
         let low = typeo_core.ascii_lower(p.name)
@@ -752,6 +756,7 @@ pub fn merge_ole_properties(ole_props: [typeo_core.PropertySet], mut meta: typeo
         if p.configuration is .None { file_keys.insert(typeo_core.ascii_lower(p.name), true) }
     }
     for ps in ole_props {
+        if ps.source_stream == "ISolidWorksInformation" { continue }
         meta.property_sets.push(ps.clone())
         let f = typeo_core.ascii_lower(ps.fmtid)
         if f == FMTID_SUMMARY_LOWER || f == FMTID_SUMMARY_BARE {
