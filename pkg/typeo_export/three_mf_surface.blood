@@ -21,6 +21,8 @@ priv struct MfSurface {
     positions: std.SecureMap<MfPosition, u32>
     indices: Vec<u32> = []
     material: Option<u32> = .None
+    model_points: Vec<typeo_core.Vec3> = []
+    model: bool = false
 }
 
 priv struct MfGroup {
@@ -68,18 +70,23 @@ priv fn mf_triangle(
     points
 }
 
-priv fn mf_vertex(mut xml: str, mut surface: MfSurface, p: typeo_core.Vec3) fails { typeo_core.ExportError } {
-    let key = MfPosition {
+priv fn mf_position(p: typeo_core.Vec3) -> MfPosition {
+    MfPosition {
         x: if p.x == 0.0f64 { 0u64 } else { p.x.to_bits() },
         y: if p.y == 0.0f64 { 0u64 } else { p.y.to_bits() },
         z: if p.z == 0.0f64 { 0u64 } else { p.z.to_bits() },
     }
+}
+
+priv fn mf_vertex(mut xml: str, mut surface: MfSurface, p: typeo_core.Vec3) fails { typeo_core.ExportError } {
+    let key = mf_position(p)
     if surface.positions.get_cloned(key) is .Some(index) {
         surface.indices.push(index)
         return
     }
     let index = surface.positions.len().to_u32()
     surface.positions.insert(key, index)
+    if surface.model { surface.model_points.push(p) }
     surface.indices.push(index)
     mf_room(xml, 128u64)?
     std.text.push(mut xml, "<vertex x=\"")
@@ -92,6 +99,12 @@ priv fn mf_vertex(mut xml: str, mut surface: MfSurface, p: typeo_core.Vec3) fail
 }
 
 priv fn mf_end_surface(mut xml: str, mut surface: MfSurface) fails { typeo_core.ExportError } {
+    if surface.model {
+        if !mf_validate_model(surface.model_points.view_of(), surface.indices.view_of()) {
+            fail typeo_core.ExportError.InvalidMesh { detail: "3MF model requires one closed, oriented and positive-volume manifold per body at reader precision" }
+        }
+        surface.model_points.clear()
+    }
     std.text.push(mut xml, "</vertices><triangles>")
     for t in 0..surface.indices.len() / 3u64 {
         mf_room(xml, 128u64)?
@@ -133,7 +146,7 @@ priv fn mf_write_group(
     let first = out.next_id
     let before = out.triangles
     let bounds = typeo_core.Aabb3.empty()
-    let surface = MfSurface { positions: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(MF_SIP_KEY)) }
+    let surface = MfSurface { positions: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(MF_SIP_KEY)), model: out.model }
     for id in ids {
         if id.to_u64() >= scene.meshes.len() {
             fail typeo_core.ExportError.InvalidMesh { detail: "invalid 3MF mesh index $id" }
@@ -152,7 +165,7 @@ priv fn mf_write_group(
             }
             if surface.indices.is_empty() {
                 let object = mf_object_id(mut out)?
-                std.text.push(mut out.xml, "<object id=\"$object\" type=\"surface\" name=\"")
+                mf_start_object(mut out, object)
                 mf_name(mut out.xml, if ids.len() == 1u64 && !mesh.name.is_empty() { mesh.name } else { name })?
                 std.text.push(mut out.xml, "\"")
                 surface.material = run.material

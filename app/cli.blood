@@ -29,6 +29,8 @@ pub enum ExportTarget {
     Obj
     @cli.Value(name: "3mf", case_insensitive: true)
     ThreeMf
+    @cli.Value(name: "3mf-model", case_insensitive: true)
+    ThreeMfModel
     @cli.Value(name: "x_b", alias: "xb", case_insensitive: true)
     Xb
     @cli.Value(case_insensitive: true)
@@ -124,7 +126,7 @@ pub enum TypeoCmd {
     Convert {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand
-        @cli.Command(long: "to", value_name: "FORMAT", help: "Target: step, ap214, ap242, glb, stl, obj, 3mf (reference surfaces only), x_b, json")
+        @cli.Command(long: "to", value_name: "FORMAT", help: "Target: step, ap214, ap242, glb, stl, obj, 3mf (reference surfaces), 3mf-model (regenerated part solids), x_b, json")
         to: ExportTarget
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Output file path")
         out: std.path.OsPath
@@ -134,7 +136,7 @@ pub enum TypeoCmd {
         scale: Option<f64>
         @cli.Command(long: "product-name", value_name: "NAME", help: "Override STEP product name")
         product_name: Option<str>
-        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration for STEP, x_b or --tessellate")
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration for STEP, x_b, 3mf-model or --tessellate")
         configuration: Option<str>
         @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for assembly parts (repeatable)")
         search_dir: Vec<str>

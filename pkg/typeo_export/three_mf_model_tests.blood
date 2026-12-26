@@ -1,0 +1,62 @@
+namespace typeo_export
+
+priv fn mf_tetra_faces() -> Vec<u32> {
+    [0u32, 2u32, 1u32, 0u32, 1u32, 3u32, 0u32, 3u32, 2u32, 1u32, 2u32, 3u32]
+}
+
+test "3MF model verifies exact edge pairs, consistent normals, positive volume and float precision" {
+    let points = [typeo_core.VEC3_ZERO, typeo_core.VEC3_X, typeo_core.VEC3_Y, typeo_core.VEC3_Z]
+    let ids = mf_tetra_faces()
+    assert mf_validate_model(points, ids.view_of())
+    assert !mf_validate_model(points, ids.view_of()[0u64..9u64])
+    ids.swap(0u64, 1u64)
+    assert !mf_validate_model(points, ids.view_of())
+    ids.swap(0u64, 1u64)
+    ids.reverse()
+    assert !mf_validate_model(points, ids.view_of())
+    ids.reverse()
+    let distant = points
+    for p in mut distant { p.x += 1.0e10f64 }
+    assert !mf_validate_model(distant, ids.view_of())
+    ids.append_copy(mf_tetra_faces())
+    assert !mf_validate_model(points, ids.view_of())
+    ids[0] = std.u32.MAX
+    assert !mf_validate_model(points, ids.view_of())
+}
+
+test "3MF model rejects a pinched vertex and detached skins even when every edge pairs" {
+    let points: Vec<typeo_core.Vec3> = [typeo_core.VEC3_ZERO, typeo_core.VEC3_X, typeo_core.VEC3_Y, typeo_core.VEC3_Z]
+    let ids = mf_tetra_faces()
+    for p in [typeo_core.VEC3_X, typeo_core.VEC3_Y, typeo_core.VEC3_Z] { points.push(p.neg()) }
+    let reversed = mf_tetra_faces()
+    reversed.reverse()
+    for i in reversed { ids.push(if i == 0u32 { 0u32 } else { i + 3u32 }) }
+    assert mf_model_twins(ids.view_of(), 7u64).is_some()
+    assert !mf_validate_model(points.view_of(), ids.view_of())
+    points.push(typeo_core.Vec3.new(-0.1f64, -0.1f64, -0.1f64))
+    for j in 12..24u64 { if ids[j] == 0u32 { ids[j] = 7u32 } }
+    assert mf_model_twins(ids.view_of(), 8u64).is_some()
+    assert !mf_validate_model(points.view_of(), ids.view_of())
+}
+
+test "3MF model packages separate solid resources without changing the reference-surface API" {
+    let box = make_box_100x50x25()
+    let other = box.bodies[0].clone()
+    other.transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(120.0f64, 0.0f64, 0.0f64))
+    box.bodies.push(move other)
+    let a = export_3mf_model(box, "Pair")?
+    assert export_3mf_model(box, "Pair")? == a
+    let xml = mf_test_unpack(a.view_of())?
+    assert xml.contains("type=\"model\"") && !xml.contains("type=\"surface\"")
+    assert xml.count("<mesh>") == 2u64 && xml.count("<vertex ") == 16u64 && xml.count("<triangle ") == 24u64
+    assert xml.contains("x=\"220\"") && xml.contains("unit=\"millimeter\"")
+    let scene = tessellate_solids(box, "Pair")?
+    let display = export_3mf_surface(scene, 1000.0f64)?
+    assert !mf_test_unpack(display.view_of())?.contains("type=\"model\"")
+    box.bodies[1].kind = .Sheet
+    let rejected = try { let _ = export_3mf_model(box, "Pair")?; false } catch {
+        typeo_core.ExportError.UnsupportedGeometry { .. } => true,
+        e => fail e,
+    }
+    assert rejected
+}

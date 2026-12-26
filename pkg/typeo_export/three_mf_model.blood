@@ -1,0 +1,110 @@
+namespace typeo_export
+
+priv const MF_EDGE_SLOT: u64 = (1u64 << 22u32) - 1u64
+
+priv fn mf_next(i: u64) -> u64 {
+    if i % 3u64 == 2u64 { i - 2u64 } else { i + 1u64 }
+}
+
+priv fn mf_model_twins(indices: [u32], count: u64) -> Option<Vec<u32>> {
+    if count < 4u64 || count > MAX_FACET_POINTS || indices.len() < 12u64
+        || indices.len() > MF_EDGE_SLOT || indices.len() % 6u64 != 0u64 { return .None }
+    let keys: Vec<u64> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() {
+        let a = indices[i].to_u64()
+        let b = indices[mf_next(i)].to_u64()
+        if a >= count || b >= count || a == b { return .None }
+        let packed = if a < b { (a << 21u32) | b } else { (b << 21u32) | a }
+        keys.push((packed << 22u32) | i)
+    }
+    keys.sort_u64()
+    let twins = Vec.filled(indices.len(), 0u32)
+    for pair in 0..(keys.len() / 2u64) {
+        let x = keys[2u64 * pair]
+        let y = keys[2u64 * pair + 1u64]
+        if x >> 22u32 != y >> 22u32 || (pair > 0u64 && x >> 22u32 == keys[2u64 * pair - 1u64] >> 22u32) {
+            return .None
+        }
+        let i = x & MF_EDGE_SLOT
+        let j = y & MF_EDGE_SLOT
+        if indices[i] != indices[mf_next(j)] || indices[j] != indices[mf_next(i)] { return .None }
+        twins[i] = j.to_u32()
+        twins[j] = i.to_u32()
+    }
+    .Some(move twins)
+}
+
+priv fn mf_single_skin(indices: [u32], twins: [u32], count: u64) -> bool {
+    let fans = Vec.filled(count, false)
+    let visited = Vec.filled(indices.len(), false)
+    let fan_count = 0u64
+    for i in 0..indices.len() {
+        if visited[i] { continue }
+        let v = indices[i].to_u64()
+        if fans[v] { return false }
+        fans[v] = true
+        fan_count += 1u64
+        let j = i
+        while !visited[j] {
+            visited[j] = true
+            j = mf_next(twins[j].to_u64())
+        }
+        if j != i { return false }
+    }
+    if fan_count != count { return false }
+    let stack: Vec<u64> = [0u64]
+    visited[0] = false
+    let faces = 0u64
+    while !stack.is_empty() {
+        let i = stack.pop() ?? return false
+        faces += 1u64
+        for k in 0..3u64 {
+            let other = twins[i + k].to_u64() / 3u64 * 3u64
+            if visited[other] {
+                visited[other] = false
+                stack.push(other)
+            }
+        }
+    }
+    3u64 * faces == indices.len()
+}
+
+priv fn mf_validate_model(points: [typeo_core.Vec3], indices: [u32]) -> bool {
+    let .Some(twins) = mf_model_twins(indices, points.len()) else { return false }
+    if !mf_single_skin(indices, twins.view_of(), points.len()) { return false }
+    let rounded: std.SecureMap<MfPosition, bool> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(MF_SIP_KEY))
+    for p in points {
+        let q = rounded_facet_point(p)
+        let key = mf_position(q)
+        if !q.is_finite() || rounded.contains(key) { return false }
+        rounded.insert(key, true)
+    }
+    let origin = points[0]
+    let rounded_origin = rounded_facet_point(origin)
+    let volume = 0.0f64
+    let rounded_volume = 0.0f64
+    for t in 0..(indices.len() / 3u64) {
+        let a = points[indices[3u64 * t].to_u64()]
+        let b = points[indices[3u64 * t + 1u64].to_u64()]
+        let c = points[indices[3u64 * t + 2u64].to_u64()]
+        let x = rounded_facet_point(a)
+        let y = rounded_facet_point(b)
+        let z = rounded_facet_point(c)
+        let normal = b.sub(a).cross(c.sub(a))
+        let rounded_normal = y.sub(x).cross(z.sub(x))
+        if !(normal.dot(rounded_normal) > 0.0f64) { return false }
+        volume += a.sub(origin).dot(normal)
+        rounded_volume += x.sub(rounded_origin).dot(rounded_normal)
+    }
+    volume.is_finite() && volume > 0.0f64 && rounded_volume.is_finite() && rounded_volume > 0.0f64
+}
+
+/// Generates 3MF model objects from solid B-Rep bodies, never from a saved display cache.
+/// Each final indexed mesh must be a connected, consistently wound, positive-volume manifold.
+/// No union, self-intersection test, wall thickness check or printability guarantee is implied.
+pub fn export_3mf_model(
+    model: typeo_core.BRepModel, name: str, deflection_mm: f64 = 0.02f64, unit_scale: f64 = 1000.0f64,
+) -> Vec<u8> fails { typeo_core.ExportError } {
+    let scene = tessellate_solids(model, name, deflection_mm)?
+    mf_write(scene, unit_scale, true)?
+}

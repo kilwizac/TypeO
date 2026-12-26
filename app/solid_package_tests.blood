@@ -1,0 +1,23 @@
+namespace typeo
+
+test "3mf-model selects saved part solids explicitly and cannot fall back to cached triangles" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let out = std.path.OsPath.from_str("solid.3mf")
+        std.sys.Fs.write("Pin.SLDPRT", exchange_part())?
+        let cmd = cli.parse<TypeoCmd>(["convert", "Pin.SLDPRT", "--to", "3mf-model", "--configuration", "Short", "-o", "solid.3mf"])?
+        assert dispatch_command(move cmd) == 0u8
+        let a = std.sys.Fs.read("solid.3mf")?
+        assert a.view_of()[0u64..4u64].eq(b"PK\x03\x04")
+        let selected = ExchangeSelection { configuration: .Some("Long"), tessellate: .Some(0.01f64) }
+        assert run_convert(file, .ThreeMfModel, out, false, .None, .None, selected) == 0u8
+        let b = std.sys.Fs.read("solid.3mf")?
+        assert a != b
+        assert run_convert(file, .ThreeMfModel, out, false, .None, .None, ExchangeSelection { fill_missing: true }) == 2u8
+        std.sys.Fs.write("Pin.SLDPRT", exchange_document([("FaceTessellations/0", e2e_build_face_tess("Pin.SLDPRT"))]))?
+        assert run_convert(file, .ThreeMfModel, out, false, .None, .None) == 1u8
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        assert run_convert(std.path.OsPath.from_str("Cell.SLDASM"), .ThreeMfModel, out, false, .None, .None) == 1u8
+        assert std.sys.Fs.read("solid.3mf")? == b
+    }
+}

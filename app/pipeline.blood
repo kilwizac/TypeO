@@ -1228,6 +1228,15 @@ priv fn mesh_for_export(
         }
         std.sys.Stdio.eprintln("typeo convert: no cached part mesh; trying saved analytic solids at 0.02 mm deflection")
     }
+    let .Some(model) = read_solid_part(file, selection, selection.strict_mesh, surface) else { return .None }
+    let generated = typeo_export.tessellate_solids(model, path_stem_or(file, "Part"), selection.tessellate ?? 0.02f64)?
+    std.sys.Stdio.eprintln("typeo convert: generated ${generated.total_triangles()} triangles from ${model.bodies.len()} saved solid(s)")
+    .Some(move generated)
+}
+
+priv fn read_solid_part(
+    file: std.path.OsPath, selection: ExchangeSelection, strict: bool, surface: bool,
+) -> Option<typeo_core.BRepModel> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(loaded) = load_sw_filtered_or_report("convert", file, .BRep, exact_options(selection.configuration)) else { return .None }
     let diag = typeo_core.DiagnosticLog.new()
     for d in loaded.doc.diagnostics.entries_view() { diag.push(exact_diagnostic(d)) }
@@ -1238,13 +1247,11 @@ priv fn mesh_for_export(
     let result = decode_part(loaded.doc, 1.0f64, true, mut part, mut diag, false, [])
     emit_diagnostics_stderr(diag)
     let .Some(model) = move result else { return .None }
-    if !mesh_diagnostics_ok(diag, selection.strict_mesh, surface) {
+    if !mesh_diagnostics_ok(diag, strict, surface) {
         std.sys.Stdio.eprintln("typeo convert: saved part failed the requested mesh checks; no file was written")
         return .None
     }
-    let generated = typeo_export.tessellate_solids(model, path_stem_or(file, "Part"), selection.tessellate ?? 0.02f64)?
-    std.sys.Stdio.eprintln("typeo convert: generated ${generated.total_triangles()} triangles from ${part.solids} saved solid(s)")
-    .Some(move generated)
+    .Some(move model)
 }
 
 /// Executes `typeo convert`.
@@ -1275,13 +1282,14 @@ pub fn run_convert(
             return 2u8
         }
     }
-    if selection.strict_mesh && !(target is .Glb | .Obj | .Stl | .ThreeMf) {
-        std.sys.Stdio.eprintln("typeo convert: --strict-mesh requires glb, obj, stl or 3mf output")
+    let mesh_output = target is .Glb | .Obj | .Stl | .ThreeMf | .ThreeMfModel
+    if selection.strict_mesh && !mesh_output {
+        std.sys.Stdio.eprintln("typeo convert: --strict-mesh requires mesh output")
         return 2u8
     }
     if selection.tessellate is .Some(mm) {
-        if !(target is .Glb | .Obj | .Stl | .ThreeMf) || !mm.is_finite() || mm < 1.0e-6f64 || mm > 1000.0f64 {
-            std.sys.Stdio.eprintln("typeo convert: --tessellate requires a deflection in [0.000001, 1000] mm and glb, obj, stl or 3mf output")
+        if !mesh_output || !mm.is_finite() || mm < 1.0e-6f64 || mm > 1000.0f64 {
+            std.sys.Stdio.eprintln("typeo convert: --tessellate requires a deflection in [0.000001, 1000] mm and mesh output")
             return 2u8
         }
     }
@@ -1298,8 +1306,8 @@ pub fn run_convert(
             std.sys.Stdio.eprintln("typeo convert: part resolution requires STEP output or --fill-missing")
             return 2u8
         }
-        if selection.configuration is .Some(_) && !(target is .Xb) && selection.tessellate is .None {
-            std.sys.Stdio.eprintln("typeo convert: --configuration requires STEP, x_b or --tessellate")
+        if selection.configuration is .Some(_) && !(target is .Xb | .ThreeMfModel) && selection.tessellate is .None {
+            std.sys.Stdio.eprintln("typeo convert: --configuration requires STEP, x_b, 3mf-model or --tessellate")
             return 2u8
         }
     }
@@ -1312,6 +1320,14 @@ pub fn run_convert(
                 return run_step(file, .Some(out_path.clone()), selection, opts, scale_opt ?? 1.0f64, false)
             },
             .Xb => return run_extract_xt(file, .Some(out_path.clone()), .None, selection.configuration, true),
+            .ThreeMfModel => {
+                let .Some(model) = read_solid_part(file, selection, true, true) else { return 1u8 }
+                let package = typeo_export.export_3mf_model(
+                    model, path_stem_or(file, "Part"), selection.tessellate ?? 0.02f64, scale_opt ?? 1000.0f64,
+                )?
+                write_output_bytes(out_path, package.view_of(), file)?
+                std.sys.Stdio.eprintln("typeo convert: wrote ${model.bodies.len()} regenerated 3MF solid(s); check for overlaps, self-intersections and printability separately")
+            },
             .Json => {
                 let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Inspect, typeo_sw.ParseOptions {}) else { return 1u8 }
                 emit_diagnostics_stderr(loaded.doc.diagnostics)

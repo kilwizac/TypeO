@@ -1,4 +1,4 @@
-/// 3MF Core 1.4 reference surfaces. These are saved display triangles, not printable solids.
+/// 3MF Core 1.4 reference surfaces and separately checked solid model packages.
 namespace typeo_export
 
 priv const MF_XML_LIMIT: u64 = 128u64 * 1024u64 * 1024u64
@@ -10,6 +10,7 @@ priv const MF_SIP_KEY: [u8; 16] = b"TypeO3MFSurfaces"
 priv struct MfWriter {
     xml: str
     scale: f64
+    model: bool = false
     groups: std.SecureMap<Vec<u8>, MfGroup>
     visited: Vec<bool>
     next_id: u64 = 2u64
@@ -95,9 +96,14 @@ priv fn mf_object_id(mut out: MfWriter) -> u64 fails { typeo_core.ExportError } 
     id
 }
 
+priv fn mf_start_object(mut out: MfWriter, id: u64) {
+    let kind = if out.model { "model" } else { "surface" }
+    std.text.push(mut out.xml, "<object id=\"$id\" type=\"$kind\" name=\"")
+}
+
 priv fn mf_components(mut out: MfWriter, name: str, parts: [MfPlacement]) -> u64 fails { typeo_core.ExportError } {
     let id = mf_object_id(mut out)?
-    std.text.push(mut out.xml, "<object id=\"$id\" type=\"surface\" name=\"")
+    mf_start_object(mut out, id)
     mf_name(mut out.xml, name)?
     std.text.push(mut out.xml, "\"><components>")
     for part in parts {
@@ -185,6 +191,10 @@ priv fn mf_visit(
 /// Exports a 3MF Core surface package, preserving source axes. Pass `scene.units.to_mm_scale()`
 /// for millimeters. This does not heal, close or certify the cached display geometry for printing.
 pub fn export_3mf_surface(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8> fails { typeo_core.ExportError } {
+    mf_write(scene, unit_scale, false)?
+}
+
+priv fn mf_write(scene: typeo_core.SceneIR, unit_scale: f64, model: bool) -> Vec<u8> fails { typeo_core.ExportError } {
     if scene.meshes.is_empty() { fail typeo_core.ExportError.EmptyModel }
     if !unit_scale.to_f32().is_finite() || unit_scale.to_f32() <= 0.0f32 {
         fail typeo_core.ExportError.EncodeFailed { detail: "3MF unit_scale must be positive and finite at reader precision" }
@@ -192,9 +202,12 @@ pub fn export_3mf_surface(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8>
     if scene.nodes.len() > MF_OBJECT_LIMIT || scene.meshes.len() > MF_MESH_LIMIT || scene.materials.len() > 65_535u64 {
         fail typeo_core.ExportError.EncodeFailed { detail: "3MF input resource limit exceeded" }
     }
+    let description = if model { "Tessellated solid bodies. Check clearances, overlaps and printability separately." }
+        else { "Saved display surfaces for reference only; not printable solids." }
     let out = MfWriter {
-        xml: "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" unit=\"millimeter\" xml:lang=\"und\"><metadata name=\"Application\">TypeO</metadata><metadata name=\"Description\">Saved display surfaces for reference only; not printable solids.</metadata><resources>",
+        xml: "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" unit=\"millimeter\" xml:lang=\"und\"><metadata name=\"Application\">TypeO</metadata><metadata name=\"Description\">$description</metadata><resources>",
         scale: unit_scale,
+        model,
         groups: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(MF_SIP_KEY)),
         visited: Vec.filled(scene.nodes.len(), false),
     }
@@ -216,7 +229,7 @@ pub fn export_3mf_surface(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8>
     let top = if roots.len() == 1u64 && roots[0].transform == identity {
         roots[0].id
     } else {
-        mf_components(mut out, "Saved display surfaces", roots.view_of())?
+        mf_components(mut out, if model { "Solid bodies" } else { "Saved display surfaces" }, roots.view_of())?
     }
     mf_room(out.xml, 128u64)?
     std.text.push(mut out.xml, "</resources><build><item objectid=\"$top\"/></build></model>")
