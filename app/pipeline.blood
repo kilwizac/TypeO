@@ -950,6 +950,10 @@ pub fn run_bom(
     ) else { return 1u8 }
     emit_diagnostics_stderr(loaded.doc.diagnostics)
     if loaded.doc.diagnostics.has_errors() { return 1u8 }
+    if loaded.doc.assembly is .Some(tree) && tree.truncated {
+        std.sys.Stdio.eprintln("typeo bom: cannot export an incomplete or cyclic assembly hierarchy")
+        return 1u8
+    }
     if configuration is .Some(_) && loaded.doc.assembly is .None {
         std.sys.Stdio.eprintln("typeo bom: --configuration requires a saved assembly tree")
         return 1u8
@@ -960,6 +964,17 @@ pub fn run_bom(
             "$j\n"
         },
         .Csv => typeo_export.export_bom_csv(loaded.doc.bom),
+        .Tree => {
+            let .Some(tree) = loaded.doc.assembly else {
+                std.sys.Stdio.eprintln("typeo bom: --format tree requires a saved assembly hierarchy")
+                return 1u8
+            }
+            let .Some(report) = tree.occurrence_report() else {
+                std.sys.Stdio.eprintln("typeo bom: cannot export an incomplete or cyclic assembly hierarchy")
+                return 1u8
+            }
+            "${std.json.encode(report)}\n"
+        },
     }
     if out_opt is .Some(out_path) {
         try {

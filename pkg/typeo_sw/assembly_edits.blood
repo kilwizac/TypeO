@@ -92,6 +92,7 @@ priv fn assembly_body_targets(
     let owner = model.attr_local_ci("swName")?
     let affected = model.attr_local_ci("swAssemblyFeatureEffectedComponents")?
     if owner.is_empty() || owner != path_stem(tree.top_file_path) || affected.is_empty()
+        || model.attr_local_ci("swConfigurationName")? != tree.active_config_name
         || model.attr_local_ci("swConfigurationId")? != "${tree.active_config_id}" { return .None }
     let lists = doc.children_named_ci(model_id, "swUserComponentList")
     if lists.len() != 1u64 { return .None }

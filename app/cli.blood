@@ -8,6 +8,8 @@ pub enum BomFormat {
     Json
     @cli.Value(case_insensitive: true)
     Csv
+    @cli.Value(case_insensitive: true)
+    Tree
 }
 
 /// Target exchange format for `typeo convert --to <FORMAT>`.
@@ -85,11 +87,11 @@ pub enum TypeoCmd {
         @cli.Command(long: "sheet", value_name: "NAME", help: "Extract this exact saved drawing sheet by name")
         sheet: Option<str>
     }
-    /// Export assembly Bill of Materials as JSON or CSV.
+    /// Export a grouped bill of materials or the full saved occurrence tree.
     Bom {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file (.SLDASM or .SLDPRT)")
         file: cli.RawOperand
-        @cli.Command(long: "format", default: "json", help: "BOM output format (json or csv)")
+        @cli.Command(long: "format", default: "json", help: "Grouped json or csv, or tree for ungrouped JSON with local and world placements")
         format: BomFormat
         @cli.Command(long: "configuration", value_name: "NAME", help: "Select a saved assembly configuration by name")
         configuration: Option<str>

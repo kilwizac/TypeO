@@ -1,0 +1,132 @@
+namespace typeo
+
+priv fn flexible_fixture() -> str {
+    exchange_tree("Pin.SLDPRT")
+        .replace("swConfigurationId='1' swConfigurationName='One'", "swConfigurationId='0' swConfigurationName='Two'")
+        .replace("swModelRef='m0' swMost", "swModelRef='m0' swName='Two' swID='0' swMost")
+        .replace("swModelRef='m3' swMost", "swModelRef='m3' swName='Two-_flexible1' swID='11' swMost")
+}
+
+test "explicit STEP, check and tree select the saved flexible configuration by its declaration" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let xml = flexible_fixture()
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(xml))?
+        let cmd = cli.parse<TypeoCmd>(["bom", "Cell.SLDASM", "--format", "tree", "--configuration", "Two-_flexible1", "-o", "tree.json"])?
+        assert dispatch_command(move cmd) == 0u8
+        let inv = std.json.decode<typeo_sw.OccurrenceReport>(std.sys.Fs.read_text("tree.json")?)?
+        assert inv.active_configuration == "Two-_flexible1" && inv.occurrences.len() == 1u64
+        assert inv.occurrences[0].name == "Pin-7" && inv.visible_parts == 1u64
+        std.sys.Fs.write("Pin.SLDPRT", exchange_part())?
+        let step = std.path.OsPath.from_str("one.step")
+        let selected = ExchangeSelection { configuration: .Some("Two-_flexible1") }
+        assert run_convert(file, .Step, step, false, .None, .None, selected) == 0u8
+        let bytes = std.sys.Fs.read_text("one.step")?
+        assert bytes.contains("Pin-7") && !bytes.contains("Holder")
+        let stale = xml.replace("swID='11'", "swID='11' swConfigurationNeedsUpdate='YES'")
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(stale))?
+        let check = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--configuration", "Two-_flexible1", "--json"])?
+        assert dispatch_command(move check) == 1u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !report.ready && has_code(report, "sw.configuration_needs_update")
+        assert run_convert(file, .Step, step, false, .None, .None, selected) == 1u8
+        assert std.sys.Fs.read_text("one.step")? == bytes
+        assert run_convert(file, .Step, step, false, .None, .None, ExchangeSelection { configuration: .Some("Two") }) == 0u8
+    }
+}
+
+test "root declarations cannot select a child, a dangling model or a duplicate binding" {
+    let xml = flexible_fixture()
+    let log = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = typeo_sw.parse_comp_instance_tree(xml, .Some(11u32), mut log) else { assert false; return }
+    assert tree.active_config_id == 11u32 && tree.active_config_name == "Two-_flexible1"
+    assert tree.top_configs.len() == 2u64 && tree.top_configs[1] == (11u32, "Two-_flexible1")
+    for bad in [
+        xml.replace("swModelRef='m3'", "swModelRef='m1'"),
+        xml.replace("swModelRef='m3'", "swModelRef='m0'"),
+        xml.replace("swModelRef='m3'", "swModelRef='unknown'"),
+        xml.replace("swModelRef='m3'", ""),
+        xml.replace("swName='Two'", "swName='Two-_flexible1'"),
+        xml.replace("swID='11'", "swID='X'"),
+    ] {
+        let diag = typeo_core.DiagnosticLog.new()
+        assert typeo_sw.parse_comp_instance_tree(bad, .None, mut diag, .Some("Two-_flexible1")) is .None
+        assert diag.has_errors()
+    }
+    let renamed = xml.replace("swName='Two'", "swName='Other'")
+    assert typeo_sw.parse_comp_instance_tree(renamed, .None, mut log, .Some("Two")) is .None
+}
+
+test "occurrence JSON preserves pre-order, repeated IDs, hidden parents and mirrored world placement" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let xml = exchange_tree("C:\\旧\\Écrou.SLDPRT")
+            .replace("swID='55'", "swID='55' swHidden='YES' swFlexible='YES'")
+            .replace("swHidden='YES' swExclude", "swHidden='NO' swExclude")
+            .replace("swID='61'", "swID='61' swComponentReference='C1' swIsVirtualComponent='YES'")
+            .replace("0 1 0 0 -1 0 0 0", "0 1 0 0 1 0 0 0")
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(xml))?
+        assert run_bom(std.path.OsPath.from_str("Cell.SLDASM"), .Tree, .None) == 0u8
+        let tree = std.json.decode<typeo_sw.OccurrenceReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert tree.assembly_name == "Cell.SLDASM" && tree.active_configuration == "Two"
+        assert tree.translation_unit == "m" && tree.matrix_layout == "row-major"
+        assert tree.occurrences.len() == 5u64 && tree.active_parts == 2u64 && tree.active_subassemblies == 2u64
+        assert tree.visible_parts == 1u64 && tree.suppressed == 1u64 && tree.missing_placements == 0u64
+        let rows = tree.occurrences.view_of()
+        assert rows[0].parent.is_none() && rows[0].depth == 1u32 && rows[0].flexible && rows[0].hidden
+        assert rows[1].id == 2u32 && rows[1].parent == .Some(1u32) && rows[1].depth == 2u32
+        assert !rows[1].visible && !rows[1].hidden && rows[1].exclude_from_bom
+        assert rows[1].file_path == "旧/Écrou.SLDPRT" && rows[1].virtual_component
+        assert rows[1].component_reference == "C1" && rows[1].component_id == rows[3].component_id
+        assert rows[3].visible && rows[3].id == 4u32 && rows[3].parent == .Some(3u32)
+        let .Some(mat) = rows[3].world_matrix else { assert false; return }
+        assert mat.len() == 16u64 && mat[1] == 1.0f64 && mat[4] == 1.0f64
+        assert mat[3] == 0.4f64 && mat[7] == 0.025f64
+        assert rows[4].suppressed && rows[4].world_matrix.is_none()
+    }
+}
+
+test "unplaced ancestors propagate null world matrices without hiding a saved child transform" {
+    let xml = exchange_tree("p.SLDPRT").replace("swID='55' swReferenceNumber='1' swModelRef='m1' swSuppressed='NO' swTransform='$TEST_PLACEMENT'", "swModelRef='m1' swSuppressed='NO'")
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = typeo_sw.parse_comp_instance_tree(xml, .None, mut diag) else { assert false; return }
+    let .Some(r) = tree.occurrence_report() else { assert false; return }
+    assert r.missing_placements == 2u64
+    assert r.occurrences[0].local_matrix.is_none() && r.occurrences[0].world_matrix.is_none()
+    assert r.occurrences[1].local_matrix.is_some() && r.occurrences[1].world_matrix.is_none()
+    assert r.occurrences[3].world_matrix.is_some()
+}
+
+test "BOM rejects cyclic input and refuses to invent a tree for a part" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let looped = exchange_tree("p.SLDPRT").replace("swModelRef='m2'", "swModelRef='m0'")
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(looped))?
+        std.sys.Fs.write("p.SLDPRT", exchange_part())?
+        std.sys.Fs.write("out", b"keep")?
+        for format in [BomFormat.Tree, .Json, .Csv] {
+            assert run_bom(std.path.OsPath.from_str("Cell.SLDASM"), format, .Some(std.path.OsPath.from_str("out"))) == 1u8
+        }
+        assert run_bom(std.path.OsPath.from_str("p.SLDPRT"), .Tree, .Some(std.path.OsPath.from_str("out"))) == 1u8
+        assert std.sys.Fs.read_text("out")? == "keep"
+    }
+}
+
+test "grouped BOM ignores Unicode path case but keeps drives, shares and exact configuration names separate" {
+    let tree = typeo_sw.AssemblyTree {}
+    for (p, c) in [
+        ("C:\\CAD\\Écrou.SLDPRT", "M6"),
+        ("c:/cad/écrou.sldprt", "M6"),
+        ("C:\\CAD\\Écrou.SLDPRT", "m6"),
+        ("D:\\CAD\\Écrou.SLDPRT", "M6"),
+        ("\\\\server\\stock\\CAD\\Écrou.SLDPRT", "M6"),
+        ("\\\\server\\other\\CAD\\Écrou.SLDPRT", "M6"),
+    ] {
+        tree.root_instances.push(tree.instances.len().to_u32())
+        tree.instances.push(typeo_sw.AssemblyInstance {
+            name: "Écrou", file_path: p.clone(), model_ref: "p", config_name: c.clone(),
+        })
+    }
+    let diag = typeo_core.DiagnosticLog.new()
+    let report = typeo_sw.build_bom("Fixture", .Some(tree), [], mut diag)
+    assert report.unique_parts == 5u32 && report.total_instances == 6u32
+    assert report.items[0].quantity == 2u32 && report.items[1].config_name == "m6"
+}
