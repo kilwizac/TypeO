@@ -10,6 +10,7 @@ pub struct ExchangeSelection {
     pub match_revisions: bool = false
     pub strict_mesh: bool = false
     pub tessellate: Option<f64> = .None
+    pub fill_missing: bool = false
 }
 
 priv fn reference_map<V>() -> std.SecureMap<str, V> {

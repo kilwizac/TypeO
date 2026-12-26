@@ -123,7 +123,7 @@ pub enum TypeoCmd {
         product_name: Option<str>
         @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration for STEP, x_b or --tessellate")
         configuration: Option<str>
-        @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for STEP assembly parts (repeatable)")
+        @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for assembly parts (repeatable)")
         search_dir: Vec<str>
         @cli.Command(long: "map-part", value_name: "NAME=PATH", help: "Map a referenced part filename to a local file (repeatable)")
         map_part: Vec<str>
@@ -137,5 +137,7 @@ pub enum TypeoCmd {
         strict_mesh: bool
         @cli.Command(long: "tessellate", value_name: "MM", help: "Generate a mesh from supported analytic part solids instead of the display cache (chord deflection in mm)")
         tessellate: Option<f64>
+        @cli.Command(long: "fill-missing", help: "Resolve missing visible assembly meshes from matching local part configurations and revision stamps")
+        fill_missing: bool
     }
 }

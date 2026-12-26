@@ -290,6 +290,7 @@ priv fn read_component(
     part: StepPartReport,
     mut remaining: u64,
     mut diag: typeo_core.DiagnosticLog,
+    display: bool = false,
 ) -> Option<LoadedSw> needs { std.sys.Fs } {
     let .Some(path) = part.source else { return .None }
     try {
@@ -309,7 +310,10 @@ priv fn read_component(
             return .None
         }
         remaining -= data.len()
-        .Some(load_sw_from_bytes(data, part.reference, typeo_container.StreamFilter.BRep, exact_options(.None))?)
+        let options = exact_options(.None)
+        options.need_scene = display
+        let filter = if display { typeo_container.StreamFilter.Inspect } else { typeo_container.StreamFilter.BRep }
+        .Some(load_sw_from_bytes(data, part.reference, filter, options)?)
     } catch {
         std.sys.IoError { kind, .. } => {
             diag.error("assembly.read_failed", "cannot read regular part file '$path': ${kind.message()}")

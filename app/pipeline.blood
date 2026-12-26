@@ -1082,11 +1082,30 @@ priv fn mesh_diagnostics_ok(log: typeo_core.DiagnosticLog, strict: bool, surface
 }
 
 priv fn mesh_for_export(
-    file: std.path.OsPath, selection: ExchangeSelection, surface: bool,
+    file: std.path.OsPath, selection: ExchangeSelection, surface: bool, mut sources: Vec<str>,
 ) -> Option<typeo_core.SceneIR> needs { std.sys.Fs, std.sys.Stdio } fails { typeo_core.ExportError } {
     if selection.tessellate is .None {
         let options = typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: false, need_scene: true }
         let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Scene, options) else { return .None }
+        if selection.fill_missing {
+            let .Some(tree) = loaded.doc.assembly else {
+                std.sys.Stdio.eprintln("typeo convert: --fill-missing requires an assembly with a saved component tree")
+                return .None
+            }
+            let .Some(filled) = fill_assembly_gaps(file, selection, loaded.archive, tree, mut loaded.doc.scene, mut loaded.doc.diagnostics, mut sources) else {
+                emit_diagnostics_stderr(loaded.doc.diagnostics)
+                std.sys.Stdio.eprintln("typeo convert: could not verify all missing assembly meshes; no file was written")
+                return .None
+            }
+            if filled != 0u64 {
+                let log = typeo_core.DiagnosticLog.new()
+                for d in move loaded.doc.diagnostics.entries {
+                    if d.code != "sw.tess_missing_component" && d.code != "sw.no_tessellation" { log.push(move d) }
+                }
+                loaded.doc.diagnostics = move log
+                std.sys.Stdio.eprintln("typeo convert: filled $filled missing visible occurrence(s) from ${sources.len()} revision-matched part configuration(s)")
+            }
+        }
         emit_diagnostics_stderr(loaded.doc.diagnostics)
         if !mesh_diagnostics_ok(loaded.doc.diagnostics, selection.strict_mesh, surface) {
             std.sys.Stdio.eprintln("typeo convert: saved display data failed the requested mesh checks; no file was written")
@@ -1143,9 +1162,17 @@ pub fn run_convert(
             return 2u8
         }
     }
+    if selection.fill_missing && (!(target is .Glb | .Obj | .Stl | .ThreeMf) || selection.tessellate.is_some()) {
+        std.sys.Stdio.eprintln("typeo convert: --fill-missing requires assembly mesh output without --tessellate")
+        return 2u8
+    }
     if !(target is .Step | .Ap242 | .Ap214) {
-        if selection.no_local || selection.require_solids || selection.match_revisions || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
-            std.sys.Stdio.eprintln("typeo convert: part resolution, --match-revisions and --require-solids require STEP output")
+        if selection.require_solids || selection.match_revisions {
+            std.sys.Stdio.eprintln("typeo convert: --match-revisions and --require-solids require STEP output")
+            return 2u8
+        }
+        if !selection.fill_missing && (selection.no_local || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty()) {
+            std.sys.Stdio.eprintln("typeo convert: part resolution requires STEP output or --fill-missing")
             return 2u8
         }
         if selection.configuration is .Some(_) && !(target is .Xb) && selection.tessellate is .None {
@@ -1170,7 +1197,16 @@ pub fn run_convert(
                 write_output_bytes(out_path, "$pretty\n", file)?
             },
             .Glb | .Stl | .Obj | .ThreeMf => {
-                let .Some(scene) = mesh_for_export(file, selection, target is .ThreeMf)? else { return 1u8 }
+                let sources: Vec<str> = []
+                let .Some(scene) = mesh_for_export(file, selection, target is .ThreeMf, mut sources)? else { return 1u8 }
+                let mtl_path = out_path.with_extension_str("mtl") ?? std.path.OsPath.from_str("${out_path.to_str_lossy()}.mtl")
+                for path in sources {
+                    let source = std.path.OsPath.from_str(path)
+                    if same_file(out_path, source) || (target is .Obj && same_file(mtl_path, source)) {
+                        std.sys.Stdio.eprintln("typeo convert: refusing to replace referenced part '$path'")
+                        return 1u8
+                    }
+                }
                 if target is .Glb {
                     let opts = typeo_export.GlbOptions {
                         convert_sw_zup_to_yup: !no_yup,
@@ -1188,7 +1224,6 @@ pub fn run_convert(
                     write_output_bytes(out_path, package.view_of(), file)?
                 } else {
                     let unit_scale = scale_opt ?? scene.units.to_mm_scale()
-                    let mtl_path = out_path.with_extension_str("mtl") ?? std.path.OsPath.from_str("${out_path.to_str_lossy()}.mtl")
                     if same_file(out_path, mtl_path) || same_file(file, mtl_path) {
                         std.sys.Stdio.eprintln("typeo convert: MTL output would overwrite the OBJ or input file")
                         return 1u8
@@ -1226,8 +1261,8 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
             let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }
             run_step(file.path, .None, selection, opts, 1.0f64, json)
         },
-        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate }
+        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate, fill_missing } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate, fill_missing }
             run_convert(file.path, to, out, no_yup, scale, product_name, selection)
         },
     }
