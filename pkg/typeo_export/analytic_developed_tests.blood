@@ -1,0 +1,173 @@
+namespace typeo_export
+
+priv fn developed_test_point(mut s: SampledEdges, mut b: FaceBoundary, step: f64, height: f64) {
+    let (sn, cs) = (step * std.f64.PI / 36.0f64).sin_cos()
+    b.ids.push(s.points.len().to_u32())
+    s.points.push(typeo_core.Vec3.new(3.0f64 * cs, 3.0f64 * sn, height))
+}
+
+priv fn developed_test_window(mut s: SampledEdges, mut b: FaceBoundary, left: f64, width: u64, low: f64, high: f64) {
+    for k in 0..(width + 1u64) { developed_test_point(mut s, mut b, left + (width - k).to_f64(), low) }
+    for k in 0..(width + 1u64) { developed_test_point(mut s, mut b, left + k.to_f64(), high) }
+    b.ends.push(b.ids.len().to_u32())
+}
+
+priv fn developed_test_band(mut s: SampledEdges, mut b: FaceBoundary) {
+    for k in 0..72u64 { developed_test_point(mut s, mut b, k.to_f64(), 0.0f64) }
+    b.ends.push(b.ids.len().to_u32())
+    for k in 0..72u64 { developed_test_point(mut s, mut b, 0.5f64 - k.to_f64(), 10.0f64) }
+    b.ends.push(b.ids.len().to_u32())
+}
+
+priv fn developed_test_angle(a: typeo_core.Vec3, b: typeo_core.Vec3) -> f64 {
+    std.f64.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y)
+}
+
+priv fn developed_test_check(mut s: SampledEdges, mut b: FaceBoundary, outward: bool, area_steps: f64) {
+    let n = b.ids.len()
+    let work = s.planar_work
+    let frame = typeo_core.Axis2Placement3D.standard()
+    let .Some(fill) = facet_developed_cylinder(mut s, mut b, frame, 3.0f64, outward) else { assert false; return }
+    assert s.planar_work < work && b.ids.len() == n && s.points.len() == n
+    assert fill.normals.len() == n && fill.triangles.len() == 3u64 * (n + 2u64 * b.ends.len() - 4u64)
+    let sides: Vec<u64> = []
+    let first = 0u64
+    for stop in b.ends {
+        let prev = stop - 1u32
+        for i in first..stop.to_u64() {
+            sides.push(facet_side(i.to_u32(), prev))
+            prev = i.to_u32()
+        }
+        first = stop.to_u64()
+    }
+    let sign = if outward { 1.0f64 } else { -1.0f64 }
+    let area = 0.0f64
+    for t in 0..(fill.triangles.len() / 3u64) {
+        let v = [typeo_core.VEC3_ZERO; 3]
+        let rounded = [typeo_core.VEC3_ZERO; 3]
+        let normal = typeo_core.VEC3_ZERO
+        for k in 0..3u64 {
+            let a = fill.triangles[t * 3u64 + k]
+            let c = fill.triangles[t * 3u64 + (k + 1u64) % 3u64]
+            assert a.to_u64() < n && c.to_u64() < n
+            sides.push(facet_side(a, c))
+            v[k] = s.points[b.ids[a.to_u64()].to_u64()]
+            rounded[k] = rounded_facet_point(v[k].scale(0.001f64))
+            let na = fill.normals[a.to_u64()]
+            assert (na.norm() - 1.0f64).abs() < 1.0e-12f64 && (na.dot(v[k]) - sign * 3.0f64).abs() < 1.0e-12f64
+            let sag = 3.0f64 * (1.0f64 - 0.5f64 * na.add(fill.normals[c.to_u64()]).norm())
+            assert sag <= 0.85f64 * s.error
+            normal = normal.add(na)
+        }
+        assert facet_facing(v[0], v[1], v[2], normal)
+        assert facet_facing(rounded[0], rounded[1], rounded[2], normal)
+        let wedge = developed_test_angle(v[0], v[1]) * (v[2].z - v[0].z)
+            - developed_test_angle(v[0], v[2]) * (v[1].z - v[0].z)
+        assert sign * wedge > 0.0f64
+        area += sign * 0.5f64 * wedge
+    }
+    assert facets_closed(mut sides)
+    assert (area - area_steps * std.f64.PI / 36.0f64).abs() < 1.0e-9f64
+}
+
+test "developed cylinder retains both sides of a notch and an opening across the angular branch" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    developed_test_window(mut s, mut b, 32.0f64, 3u64, 1.0f64, 3.0f64)
+    for i in 29u64..50u64 { developed_test_point(mut s, mut b, i.to_f64(), 0.0f64) }
+    for i in 0..21u64 {
+        let x = (49u64 - i).to_f64()
+        if i == 13u64 { developed_test_point(mut s, mut b, x, 4.0f64) }
+        developed_test_point(mut s, mut b, x, if i > 9u64 && i < 13u64 { 4.0f64 } else { 8.0f64 })
+        if i == 9u64 { developed_test_point(mut s, mut b, x, 4.0f64) }
+    }
+    b.ends.push(b.ids.len().to_u32())
+    developed_test_check(mut s, mut b, true, 138.0f64)
+}
+
+test "developed cylinder welds a slanted seam between offset rims without sealing periodic apertures" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    developed_test_window(mut s, mut b, -3.0f64, 6u64, 2.0f64, 6.0f64)
+    developed_test_band(mut s, mut b)
+    developed_test_window(mut s, mut b, 33.0f64, 6u64, 7.0f64, 9.0f64)
+    let frame = typeo_core.Axis2Placement3D.standard()
+    assert facet_strip(mut s, mut b, frame, 3.0f64, 0.0f64, true) is .None
+    developed_test_check(mut s, mut b, true, 684.0f64)
+    let first = 0u64
+    for stop in b.ends {
+        let n = stop.to_u64() - first
+        for i in 0..(n / 2u64) { b.ids.swap(first + i, first + n - 1u64 - i) }
+        first = stop.to_u64()
+    }
+    developed_test_check(mut s, mut b, false, 684.0f64)
+}
+
+test "developed cylinder follows a periodic rim which turns back on itself around an undercut" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    for k in 0..6u64 { developed_test_point(mut s, mut b, k.to_f64(), 0.0f64) }
+    for k in [5u64, 4u64] { developed_test_point(mut s, mut b, k.to_f64(), 1.0f64) }
+    for k in 4u64..9u64 { developed_test_point(mut s, mut b, k.to_f64(), 3.0f64) }
+    for k in [8u64, 7u64] { developed_test_point(mut s, mut b, k.to_f64(), 1.0f64) }
+    for k in 7u64..72u64 { developed_test_point(mut s, mut b, k.to_f64(), 0.0f64) }
+    b.ends.push(b.ids.len().to_u32())
+    for k in 0..72u64 { developed_test_point(mut s, mut b, -k.to_f64(), 8.0f64) }
+    b.ends.push(b.ids.len().to_u32())
+    developed_test_check(mut s, mut b, true, 566.0f64)
+}
+
+test "developed cylinder rejects crossing windows, undersampled edges and invalid parameter data" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    let frame = typeo_core.Axis2Placement3D.standard()
+    developed_test_band(mut s, mut b)
+    s.error = 0.001f64
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+    s.error = 0.02f64
+    assert facet_developed_cylinder(mut s, mut b, frame, 0.0f64, true) is .None
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.1f64, true) is .None
+    b.ids[0] = 999u32
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+    b.ids[0] = 0u32
+    developed_test_window(mut s, mut b, 0.0f64, 4u64, 3.0f64, 8.0f64)
+    developed_test_window(mut s, mut b, 2.0f64, 4u64, 1.0f64, 7.0f64)
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+    b.ends[0] = 900u32
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+}
+
+test "developed cylinder rejects an unpaired wrap or a multiple traversal of the same rim" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    let frame = typeo_core.Axis2Placement3D.standard()
+    for k in 0..72u64 { developed_test_point(mut s, mut b, k.to_f64(), 0.0f64) }
+    b.ends.push(72u32)
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+    for k in 0..72u64 { developed_test_point(mut s, mut b, k.to_f64(), 0.0f64) }
+    b.ends[0] = 144u32
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+}
+
+test "developed cylinder caps seam search and diagonal flips without adding partial vertices" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    let frame = typeo_core.Axis2Placement3D.standard()
+    developed_test_band(mut s, mut b)
+    developed_test_window(mut s, mut b, 0.0f64, 6u64, 2.0f64, 6.0f64)
+    let n = b.ids.len()
+    let budget = s.planar_work
+    let .Some(fill) = facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) else { assert false; return }
+    let cost = budget - s.planar_work
+    for left in [0u64, 8u64 * n, cost - 1u64] {
+        s.planar_work = left
+        assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+        assert s.planar_work <= left && s.points.len() == n && b.ids.len() == n
+    }
+    s.planar_work = cost
+    let .Some(repeat) = facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) else { assert false; return }
+    assert repeat.triangles == fill.triangles && repeat.normals == fill.normals && s.planar_work == 0u64
+    s.planar_work = budget
+    s.triangles_left = fill.triangles.len() / 3u64 - 1u64
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+}

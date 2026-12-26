@@ -47,6 +47,7 @@ priv fn facet_face(
         },
         .Cylinder { frame, radius } => {
             if facet_strip(mut sampled, mut boundary, frame, radius, 0.0f64, face.same_sense) is .Some(fill) { return fill }
+            if facet_developed_cylinder(mut sampled, mut boundary, frame, radius, face.same_sense) is .Some(fill) { return fill }
         },
         .Cone { frame, radius, semi_angle_rad } => {
             let (s, c) = semi_angle_rad.sin_cos()
@@ -64,7 +65,7 @@ priv fn facet_face(
         },
         _ => fail typeo_core.ExportError.UnsupportedGeometry { detail: "face $fi is not a supported analytic surface" },
     }
-    fail typeo_core.ExportError.UnsupportedGeometry { detail: "face $fi is not a simple cylindrical or conical strip at this deflection" }
+    fail typeo_core.ExportError.UnsupportedGeometry { detail: "cannot triangulate cylindrical or conical trims of face $fi at this deflection" }
 }
 
 priv fn facet_side(a: u32, b: u32) -> u64 {
