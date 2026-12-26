@@ -75,12 +75,6 @@ pub fn parse_document_with_options(
         }
     }
 
-    if options.need_scene || options.need_bom {
-        if archive.get_bytes_ci("swXmlContents/MATERIALTREE") is .Some(mat_bytes) {
-            meta.materials = parse_material_tree(mat_bytes, mut diag)
-        }
-    }
-
     // 2. Parse assembly hierarchy (`swXmlContents/COMPINSTANCETREE`) if present
     let tree_opt: Option<AssemblyTree> = if archive.get_bytes_ci("swXmlContents/COMPINSTANCETREE") is .Some(comp_bytes) {
         parse_comp_instance_tree(comp_bytes, .None, mut diag, options.assembly_configuration)
@@ -112,6 +106,14 @@ pub fn parse_document_with_options(
         meta.custom_properties.push(move p)
     }
     merge_ole_properties(ole_props, mut meta)
+
+    if options.need_scene || options.need_bom {
+        if archive.get_bytes_ci("swXmlContents/MATERIALTREE") is .Some(mat_bytes) {
+            let (materials, binding) = parse_material_tree_with_binding(mat_bytes, mut diag, meta.active_configuration)
+            meta.materials = move materials
+            meta.active_material_index = binding
+        }
+    }
 
     let sheets: Vec<DrawingSheet> = if file_kind is .Drawing && options.need_thumbnail {
         drawing_sheets(archive, info_props.view_of(), mut diag)
@@ -176,7 +178,11 @@ pub fn parse_document_with_options(
 
     // 7. Decode cached tessellations & assemble SceneIR
     let scene: typeo_core.SceneIR = if options.need_scene && !(file_kind is .Drawing) {
-        build_scene(archive, meta.materials.view_of(), tree_view, doc_name, mut diag)
+        if meta.active_material_index is .Some(i) {
+            build_scene(archive, meta.materials.view_of()[i..i + 1u64], tree_view, doc_name, mut diag)
+        } else {
+            build_scene(archive, [], tree_view, doc_name, mut diag)
+        }
     } else {
         typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
     }

@@ -18,6 +18,22 @@ priv struct ObjInstance {
     priv world: typeo_core.Mat4
 }
 
+priv fn obj_normal_matrix(world: typeo_core.Mat4, flipped: bool) -> typeo_core.Mat4 {
+    let x = world.transform_dir(typeo_core.VEC3_X)
+    let y = world.transform_dir(typeo_core.VEC3_Y)
+    let z = world.transform_dir(typeo_core.VEC3_Z)
+    let sign = if flipped { -1.0f64 } else { 1.0f64 }
+    let nx = y.cross(z).scale(sign)
+    let ny = z.cross(x).scale(sign)
+    let nz = x.cross(y).scale(sign)
+    typeo_core.Mat4.from_array([
+        nx.x, ny.x, nz.x, 0.0f64,
+        nx.y, ny.y, nz.y, 0.0f64,
+        nx.z, ny.z, nz.z, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 1.0f64,
+    ])
+}
+
 /// Appends a whitespace/control-sanitized OBJ/MTL token directly into `out`.
 priv fn push_sanitized_obj_token(mut out: str, raw: str, fallback_prefix: str, fallback_idx: u64) {
     let n = raw.len()
@@ -80,7 +96,7 @@ priv fn collect_obj_instances(
     if visited[node_idx] {
         fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
     }
-    if scene.nodes[node_idx].suppressed { return }
+    if scene.nodes[node_idx].suppressed || scene.nodes[node_idx].hidden { return }
     visited[node_idx] = true
 
     let world = parent_world.mul(scene.nodes[node_idx].transform)
@@ -210,6 +226,8 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
     let vn_offset: u64 = 1u64
     let id_mat = typeo_core.Mat4.identity()
     let scale_is_one = unit_scale == 1.0f64
+    let active_material: Option<u32> = .None
+    let has_unassigned = false
 
     for idx_inst in 0..instances.len() {
         let mi = instances[idx_inst].mesh_idx
@@ -226,6 +244,7 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         let world = instances[idx_inst].world
         let is_id = world == id_mat
         let flipped = !is_id && world.determinant_3x3() < 0.0f64
+        let normal_matrix = obj_normal_matrix(world, flipped)
         let has_normals = !scene.meshes[mi].normals.is_empty()
         let fallback_norms: Vec<f64> = if !has_normals {
             obj_fallback_normals(scene.meshes[mi])
@@ -285,12 +304,11 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
             } else {
                 typeo_core.Vec3.new(fallback_norms[b], fallback_norms[b + 1u64], fallback_norms[b + 2u64])
             }
-            let wn_raw = if is_id {
+            let wn = if is_id {
                 ln.normalize() ?? typeo_core.VEC3_Z
             } else {
-                world.transform_dir(ln).normalize() ?? typeo_core.VEC3_Z
+                normal_matrix.transform_dir(ln).normalize() ?? typeo_core.VEC3_Z
             }
-            let wn = if flipped { wn_raw.neg() } else { wn_raw }
             std.text.push(mut obj, "vn ")
             push_obj_f64(mut obj, wn.x)?
             std.text.push(mut obj, " ")
@@ -300,59 +318,22 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
             std.text.push(mut obj, "\n")
         }
 
-        let emitted_spans: bool = false
-        if !scene.meshes[mi].face_spans.is_empty() {
-            for sp in scene.meshes[mi].face_spans {
-                let start = sp.start_index.to_u64()
-                let cnt = sp.index_count.to_u64()
-                if cnt == 0u64 || start > icount || cnt > icount - start || (cnt % 3u64) != 0u64 {
-                    continue
-                }
-                let mat_opt: Option<u32> = match sp.material_index {
-                    .Some(m) => .Some(m),
-                    .None => scene.meshes[mi].material_index,
-                }
-                if mat_opt is .Some(m) {
-                    if m.to_u64() < mat_names.len() {
-                        std.text.push(mut obj, "usemtl ")
-                        std.text.push(mut obj, mat_names[m.to_u64()])
-                        std.text.push(mut obj, "\n")
-                    }
-                }
-                let tcount = cnt / 3u64
-                for t in 0..tcount {
-                    let a = scene.meshes[mi].indices[start + t * 3u64].to_u64()
-                    let b_raw = scene.meshes[mi].indices[start + t * 3u64 + 1u64].to_u64()
-                    let c_raw = scene.meshes[mi].indices[start + t * 3u64 + 2u64].to_u64()
-                    let b_i = if flipped { c_raw } else { b_raw }
-                    let c_i = if flipped { b_raw } else { c_raw }
-                    std.text.push(mut obj, "f ")
-                    std.text.push_u64(mut obj, v_offset + a)
-                    std.text.push(mut obj, "//")
-                    std.text.push_u64(mut obj, vn_offset + a)
-                    std.text.push(mut obj, " ")
-                    std.text.push_u64(mut obj, v_offset + b_i)
-                    std.text.push(mut obj, "//")
-                    std.text.push_u64(mut obj, vn_offset + b_i)
-                    std.text.push(mut obj, " ")
-                    std.text.push_u64(mut obj, v_offset + c_i)
-                    std.text.push(mut obj, "//")
-                    std.text.push_u64(mut obj, vn_offset + c_i)
-                    std.text.push(mut obj, "\n")
-                }
-                emitted_spans = true
-            }
-        }
-        if !emitted_spans {
-            if scene.meshes[mi].material_index is .Some(m) {
-                if m.to_u64() < mat_names.len() {
+        for run in material_runs(scene.meshes[mi], mat_names.len())? {
+            if run.start == 0u64 || run.material != active_material {
+                if run.material is .Some(m) {
                     std.text.push(mut obj, "usemtl ")
                     std.text.push(mut obj, mat_names[m.to_u64()])
                     std.text.push(mut obj, "\n")
+                } else if active_material is .Some(_) {
+                    if !has_unassigned {
+                        std.text.push(mut mtl, "\nnewmtl TypeO_Unassigned\nKd 0.8 0.8 0.8\nd 1.0\n")
+                        has_unassigned = true
+                    }
+                    std.text.push(mut obj, "usemtl TypeO_Unassigned\n")
                 }
+                active_material = run.material
             }
-            let tcount = icount / 3u64
-            for t in 0..tcount {
+            for t in (run.start / 3u64)..(run.end / 3u64) {
                 let a = scene.meshes[mi].indices[t * 3u64].to_u64()
                 let b_raw = scene.meshes[mi].indices[t * 3u64 + 1u64].to_u64()
                 let c_raw = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()

@@ -159,7 +159,7 @@ priv fn count_active_mesh_uses(
     if visited[node_idx] {
         fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
     }
-    if scene.nodes[node_idx].suppressed { return }
+    if scene.nodes[node_idx].suppressed || scene.nodes[node_idx].hidden { return }
     visited[node_idx] = true
     for mi in scene.nodes[node_idx].mesh_indices {
         let idx = mi.to_u64()
@@ -171,17 +171,6 @@ priv fn count_active_mesh_uses(
         count_active_mesh_uses(scene, cid.to_u64(), depth + 1u64, mut visited, mut uses)?
     }
     visited[node_idx] = false
-}
-
-/// Resolves a validated material index against `num_materials`.
-priv fn resolve_glb_mat(mat: Option<u32>, fallback: Option<u32>, num_materials: u64) -> Option<u32> {
-    match mat {
-        .Some(m) => if m.to_u64() < num_materials { .Some(m) } else { .None },
-        .None => match fallback {
-            .Some(m) => if m.to_u64() < num_materials { .Some(m) } else { .None },
-            .None => .None,
-        },
-    }
 }
 
 /// Emits one or more batched `GlbMesh`es (splitting only on 32-bit vertex index overflow) from
@@ -331,8 +320,6 @@ priv fn emit_glb_mesh_batch(
         })
 
         // 3. INDICES coalesced by effective material (1 primitive per distinct material).
-        // Fast check: if every valid span across the chunk uses the exact same effective material,
-        // stream directly into `bin` with zero intermediate index buffers.
         let single_mat_set: bool = false
         let single_mat_val: Option<u32> = .None
         let all_same_mat: bool = true
@@ -341,34 +328,21 @@ priv fn emit_glb_mesh_batch(
             let vc = scene.meshes[mi].vertex_count()
             let ic = scene.meshes[mi].indices.len()
             if vc == 0u64 || ic == 0u64 { continue }
-            let mesh_mat = resolve_glb_mat(scene.meshes[mi].material_index, .None, num_mats)
-            let any_valid_span: bool = false
+            let mesh_mat = valid_material(scene.meshes[mi].material_index, num_mats)
+            if !single_mat_set {
+                single_mat_set = true
+                single_mat_val = mesh_mat
+            } else if mesh_mat != single_mat_val {
+                all_same_mat = false
+                break
+            }
             for sp in scene.meshes[mi].face_spans {
-                let start = sp.start_index.to_u64()
-                let cnt = sp.index_count.to_u64()
-                if cnt == 0u64 || start > ic || cnt > ic - start || (cnt % 3u64) != 0u64 {
-                    continue
-                }
-                any_valid_span = true
-                let eff = resolve_glb_mat(sp.material_index, mesh_mat, num_mats)
-                if !single_mat_set {
-                    single_mat_set = true
-                    single_mat_val = eff
-                } else if eff != single_mat_val {
+                if valid_material(sp.material_index, num_mats) is .Some(_) {
                     all_same_mat = false
                     break
                 }
             }
             if !all_same_mat { break }
-            if !any_valid_span {
-                if !single_mat_set {
-                    single_mat_set = true
-                    single_mat_val = mesh_mat
-                } else if mesh_mat != single_mat_val {
-                    all_same_mat = false
-                    break
-                }
-            }
         }
 
         let primitives: Vec<GlbPrimitive> = []
@@ -382,25 +356,8 @@ priv fn emit_glb_mesh_batch(
                 let vc = scene.meshes[mi].vertex_count()
                 let ic = scene.meshes[mi].indices.len()
                 if vc == 0u64 || ic == 0u64 { continue }
-                let wrote_span: bool = false
-                for sp in scene.meshes[mi].face_spans {
-                    let start = sp.start_index.to_u64()
-                    let cnt = sp.index_count.to_u64()
-                    if cnt == 0u64 || start > ic || cnt > ic - start || (cnt % 3u64) != 0u64 {
-                        continue
-                    }
-                    wrote_span = true
-                    for k in 0..cnt {
-                        bin.push_u32_le(scene.meshes[mi].indices[start + k] + vtx_base)
-                    }
-                    idx_count += cnt
-                }
-                if !wrote_span {
-                    for k in 0..ic {
-                        bin.push_u32_le(scene.meshes[mi].indices[k] + vtx_base)
-                    }
-                    idx_count += ic
-                }
+                for k in 0..ic { bin.push_u32_le(scene.meshes[mi].indices[k] + vtx_base) }
+                idx_count += ic
                 vtx_base += vc.to_u32()
             }
             if idx_count > 0u64 {
@@ -425,7 +382,6 @@ priv fn emit_glb_mesh_batch(
                 })
             }
         } else {
-            // Multi-material batch: bucket indices by effective material in O(1) per span.
             let mat_slot_to_bucket: Vec<u64> = Vec.filled(num_mats + 1u64, 0u64)
             let bucket_mats: Vec<Option<u32>> = []
             let bucket_indices: Vec<Vec<u32>> = []
@@ -435,16 +391,8 @@ priv fn emit_glb_mesh_batch(
                 let vc = scene.meshes[mi].vertex_count()
                 let ic = scene.meshes[mi].indices.len()
                 if vc == 0u64 || ic == 0u64 { continue }
-                let mesh_mat = resolve_glb_mat(scene.meshes[mi].material_index, .None, num_mats)
-                let wrote_span: bool = false
-                for sp in scene.meshes[mi].face_spans {
-                    let start = sp.start_index.to_u64()
-                    let cnt = sp.index_count.to_u64()
-                    if cnt == 0u64 || start > ic || cnt > ic - start || (cnt % 3u64) != 0u64 {
-                        continue
-                    }
-                    wrote_span = true
-                    let eff = resolve_glb_mat(sp.material_index, mesh_mat, num_mats)
+                for run in material_runs(scene.meshes[mi], num_mats)? {
+                    let eff = run.material
                     let slot: u64 = match eff { .Some(m) => m.to_u64() + 1u64, .None => 0u64 }
                     let bi: u64 = if mat_slot_to_bucket[slot] == 0u64 {
                         let nb = bucket_mats.len()
@@ -455,22 +403,7 @@ priv fn emit_glb_mesh_batch(
                     } else {
                         mat_slot_to_bucket[slot] - 1u64
                     }
-                    for k in 0..cnt {
-                        bucket_indices[bi].push(scene.meshes[mi].indices[start + k] + vtx_base)
-                    }
-                }
-                if !wrote_span {
-                    let slot: u64 = match mesh_mat { .Some(m) => m.to_u64() + 1u64, .None => 0u64 }
-                    let bi: u64 = if mat_slot_to_bucket[slot] == 0u64 {
-                        let nb = bucket_mats.len()
-                        bucket_mats.push(mesh_mat)
-                        bucket_indices.push([])
-                        mat_slot_to_bucket[slot] = nb + 1u64
-                        nb
-                    } else {
-                        mat_slot_to_bucket[slot] - 1u64
-                    }
-                    for k in 0..ic {
+                    for k in run.start..run.end {
                         bucket_indices[bi].push(scene.meshes[mi].indices[k] + vtx_base)
                     }
                 }
@@ -542,7 +475,7 @@ priv fn emit_glb_node_tree(
     if visited[node_idx] {
         fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
     }
-    if scene.nodes[node_idx].suppressed {
+    if scene.nodes[node_idx].suppressed || scene.nodes[node_idx].hidden {
         return .None
     }
     visited[node_idx] = true
@@ -791,6 +724,11 @@ pub fn export_glb(scene: typeo_core.SceneIR, options: GlbOptions) -> Vec<u8> fai
         for i in 0..scene.materials.len() {
             if i > 0u64 { json.push_byte(',') }
             let c = scene.materials[i].color_rgba
+            for x in [c.r, c.g, c.b, c.a, scene.materials[i].metallic, scene.materials[i].roughness] {
+                if !x.is_finite() || x < 0.0f32 || x > 1.0f32 {
+                    fail typeo_core.ExportError.EncodeFailed { detail: "material $i has a PBR factor outside [0, 1]" }
+                }
+            }
             json.push_str("{\"name\":")
             std.json.push_str(mut json, scene.materials[i].name)
             json.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
@@ -806,7 +744,7 @@ pub fn export_glb(scene: typeo_core.SceneIR, options: GlbOptions) -> Vec<u8> fai
             json.push_str(",\"roughnessFactor\":")
             push_json_f32(mut json, scene.materials[i].roughness)?
             json.push_str("},\"doubleSided\":true")
-            if c.a < 0.999f32 {
+            if c.a < 1.0f32 {
                 json.push_str(",\"alphaMode\":\"BLEND\"")
             }
             json.push_byte('}')

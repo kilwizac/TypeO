@@ -1,0 +1,303 @@
+namespace typeo_sw
+
+priv fn tess_fixture_string(mut w: std.bytes.Writer, text: str) {
+    let units = std.utf16.utf8_to_utf16(text)
+    w.push_bytes(b"\xFF\xFE\xFF")
+    if units.len() < 255u64 {
+        w.push_u8(units.len().to_u8())
+    } else {
+        w.push_u8(0xFFu8)
+        w.push_u16_le(units.len().to_u16())
+    }
+    for u in units { w.push_u16_le(u) }
+}
+
+priv fn tess_fixture_directory(count: u32) -> std.bytes.Writer {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(2u32)
+    w.push_u32_le(10u32)
+    w.push_u32_le(count)
+    w
+}
+
+priv fn tess_fixture_row(mut w: std.bytes.Writer, path: str, uid: u64, source: u64, slot: u32) {
+    w.push_u32_le(uid.to_u32())
+    tess_fixture_string(mut w, path)
+    w.push_u32_le(101u32)
+    w.push_u64_le(0u64)
+    w.push_u64_le(source)
+    w.push_u64_le(uid)
+    tess_fixture_string(mut w, if slot == std.u32.MAX { "" } else { "000-000-017" })
+    w.push_u32_le(slot)
+    w.push_u32_le(1u32)
+    w.push_u32_le(105u32)
+    w.push_u32_le(80u32)
+    w.push_u32_le(6u32)
+}
+
+priv fn tess_fixture_slot(mut w: std.bytes.Writer, slot: u32, uid: u64, face_count: u32) {
+    w.push_u32_le(slot)
+    w.push_u64_le(uid)
+    w.push_u32_le(face_count)
+    w.push_u64_le(0u64)
+    w.push_bytes(build_headerless_face_tess_stream().view_of())
+}
+
+priv fn tess_fixture_archive(move dir: std.bytes.Writer, move slots: std.bytes.Writer) -> typeo_core.ContainerArchive {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("FaceTessellations/Directory", dir.into_vec(), false)
+    a.add_stream("FaceTessellations/000-000-017", slots.into_vec(), false)
+    a
+}
+
+priv fn tess_fixture_instance(number: str, id: str, config: str) -> AssemblyInstance {
+    AssemblyInstance {
+        name: "Pin",
+        reference_number: number.clone(),
+        component_id: id.clone(),
+        file_path: "Pin.SLDPRT",
+        model_ref: "m1",
+        config_name: config.clone(),
+    }
+}
+
+priv fn tess_fixture_tree() -> AssemblyTree {
+    AssemblyTree {
+        instances: [tess_fixture_instance("1", "31", "A"), tess_fixture_instance("2", "32", "A")],
+        root_instances: [0u32, 1u32],
+    }
+}
+
+priv fn tess_has_diag(diag: typeo_core.DiagnosticLog, code: str) -> bool {
+    for d in diag.entries_view() {
+        if d.code == code { return true }
+    }
+    false
+}
+
+test "assembly cache links indexed slots and forward aliases by nested numbered path, not basename or order" {
+    let uid = 0x1_0000_0007u64
+    let d = tess_fixture_directory(3u32)
+    tess_fixture_row(mut d, "Rack-1@Old/Pin-7@Rack", 6u64, uid, std.u32.MAX)
+    tess_fixture_row(mut d, "Pin-7@Old", 7u64, 0u64, 0u32)
+    tess_fixture_row(mut d, "Rack-2@Old/Pin-7@Rack", uid, 0u64, 1u32)
+    let slots = std.bytes.Writer.new()
+    tess_fixture_slot(mut slots, 0u32, 7u64, 2u32)
+    tess_fixture_slot(mut slots, 1u32, uid, 2u32)
+    let a = tess_fixture_archive(move d, move slots)
+    let xml: Vec<u8> = [0x56u8]
+    xml.append_copy(b"<swSolidWorks><swHeader><swFile id=\"t\" swPath=\"Table.SLDASM\"/><swFile id=\"r\" swPath=\"Rack.SLDASM\"/><swFile id=\"p\" swPath=\"Pin.SLDPRT\"/></swHeader><swModelList>")
+    xml.append_copy(b"<swModel id=\"m0\" swFileRef=\"t\" swMostRecentConfiguration=\"YES\"><swReference swName=\"Rack\" swReferenceNumber=\"1\" swID=\"21\" swModelRef=\"m1\" swSuppressed=\"NO\" swTransform=\"0 1 0 0 -1 0 0 0 0 0 1 0 10 0 0 1\"/>")
+    xml.append_copy(b"<swReference swName=\"Rack\" swReferenceNumber=\"2\" swID=\"22\" swModelRef=\"m1\" swSuppressed=\"NO\" swHidden=\"YES\"/><swReference swName=\"Pin\" swReferenceNumber=\"7\" swID=\"23\" swModelRef=\"m2\" swSuppressed=\"NO\"/></swModel>")
+    xml.append_copy(b"<swModel id=\"m1\" swFileRef=\"r\"><swReference swName=\"Pin\" swReferenceNumber=\"7\" swID=\"23\" swModelRef=\"m2\" swSuppressed=\"NO\" swTransform=\"1 0 0 0 0 1 0 0 0 0 1 0 2 0 0 1\"/></swModel>")
+    xml.append_copy(b"<swModel id=\"m2\" swFileRef=\"p\"/></swModelList></swSolidWorks>")
+    a.add_stream("swXmlContents/COMPINSTANCETREE", move xml, false)
+    let doc = parse_document(a, [], "Table.SLDASM")
+    let scene = doc.scene
+    assert scene.meshes.len() == 2u64 && scene.total_triangles() == 4u64
+    let root = scene.nodes[scene.root_nodes[0].to_u64()]
+    assert root.mesh_indices.is_empty() && root.children.len() == 3u64
+    let rack = scene.nodes[root.children[0].to_u64()]
+    let hidden = scene.nodes[root.children[1].to_u64()]
+    let pin = scene.nodes[rack.children[0].to_u64()]
+    assert rack.name == "Rack-1" && hidden.name == "Rack-2" && hidden.hidden
+    assert pin.name == "Pin-7" && pin.mesh_indices.len() == 1u64 && pin.mesh_indices[0] == 1u32
+    assert scene.nodes[hidden.children[0].to_u64()].mesh_indices[0] == 1u32
+    assert scene.nodes[root.children[2].to_u64()].mesh_indices[0] == 0u32
+    let world = rack.transform.mul(pin.transform)
+    assert world.transform_point(typeo_core.VEC3_ZERO) == typeo_core.Vec3.new(10.0f64, 2.0f64, 0.0f64)
+    assert scene.meshes[1].validate() && scene.meshes[1].face_spans.len() == 2u64
+    assert scene.meshes[1].indices[3] == 3u32
+}
+
+test "assembly cache rejects truncated, duplicate or ambiguous directory rows" {
+    let d = tess_fixture_directory(1u32)
+    tess_fixture_row(mut d, "Écrou-1@Ensemble", 7u64, 0u64, 0u32)
+    let bytes = d.into_vec()
+    assert read_tess_directory(bytes.view_of()) is .Some(_)
+    for n in 0..bytes.len() {
+        assert read_tess_directory(bytes.view_of()[0..n]) is .None
+    }
+    for mode in 0..3u64 {
+        let bad = tess_fixture_directory(2u32)
+        tess_fixture_row(mut bad, "Pin-1@A", 7u64, 0u64, 0u32)
+        let path = if mode == 0u64 { "Pin-1@B" } else { "Pin-2@A" }
+        let id = if mode == 1u64 { 7u64 } else { 8u64 }
+        tess_fixture_row(mut bad, path, id, 0u64, if mode == 2u64 { 2u32 } else { 1u32 })
+        assert read_tess_directory(bad.into_vec().view_of()) is .None
+    }
+}
+
+test "assembly cache never places mismatched slots, IDs, counts, or damaged aliases at the root" {
+    for mode in 0..5u64 {
+        let d = tess_fixture_directory(2u32)
+        tess_fixture_row(mut d, "Pin-1@Top", 7u64, 0u64, 0u32)
+        tess_fixture_row(mut d, "Pin-2@Top", 8u64, 7u64, std.u32.MAX)
+        let bytes = d.into_vec()
+        if mode == 3u64 { bytes[bytes.len() - 1u64] = 1u8 }
+        let slots = std.bytes.Writer.new()
+        let id = if mode == 1u64 { 0x1_0000_0007u64 } else { 7u64 }
+        let slot = if mode == 0u64 { 1u32 } else { 0u32 }
+        tess_fixture_slot(mut slots, slot, id, if mode == 2u64 { 1u32 } else { 2u32 })
+        let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+        a.add_stream("FaceTessellations/Directory", move bytes, false)
+        if mode != 4u64 { a.add_stream("FaceTessellations/000-000-017", slots.into_vec(), false) }
+        let diag = typeo_core.DiagnosticLog.new()
+        let tree = tess_fixture_tree()
+        let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+        assert scene.nodes[scene.root_nodes[0].to_u64()].mesh_indices.is_empty()
+        assert scene.nodes[1].mesh_indices.is_empty()
+        assert tess_has_diag(diag, "sw.tess_missing_component")
+        assert tess_has_diag(diag, "sw.tess_alias_invalid")
+        if mode == 3u64 {
+            assert scene.nodes[0].mesh_indices.len() == 1u64
+        } else {
+            assert scene.meshes.is_empty()
+        }
+    }
+}
+
+test "assembly cache refuses cyclic alias and assembly references" {
+    let d = tess_fixture_directory(2u32)
+    tess_fixture_row(mut d, "Pin-1@Top", 7u64, 8u64, std.u32.MAX)
+    tess_fixture_row(mut d, "Pin-2@Top", 8u64, 7u64, std.u32.MAX)
+    let a = tess_fixture_archive(move d, std.bytes.Writer.new())
+    let tree = tess_fixture_tree()
+    tree.instances[1].children.push(1u32)
+    let diag = typeo_core.DiagnosticLog.new()
+    let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+    assert scene.meshes.is_empty()
+    assert tess_has_diag(diag, "sw.tess_alias_invalid")
+    assert tess_has_diag(diag, "sw.tess_occurrence_tree_invalid")
+}
+
+priv fn tess_fixture_display(mut w: std.bytes.Writer, path: str, id: u32, config: str, stamp: u32, extra: u32 = 0u32, tag: u16 = 0x8037u16) {
+    if w.len() == 0u64 {
+        w.push_bytes(b"\xFF\xFF\x01\x00\x17\x00uoTempAssemblySHDData_c")
+    } else {
+        w.push_u16_le(tag)
+    }
+    tess_fixture_string(mut w, path)
+    w.push_u8(0u8)
+    w.push_u64_le(100.0f64.to_bits())
+    w.push_u64_le(0u64)
+    w.push_u64_le(0u64)
+    w.push_u64_le(1.0f64.to_bits())
+    w.push_u8(0u8)
+    w.push_bytes([0u8; 80])
+    w.push_u16_le(0u16)
+    tess_fixture_string(mut w, config)
+    w.push_u32_le(if extra > 0u32 { 1u32 } else { 0u32 })
+    w.push_u32_le(stamp)
+    w.push_u32_le(0u32)
+    tess_fixture_string(mut w, "Pin")
+    tess_fixture_string(mut w, "Pin.SLDPRT")
+    w.push_u32_le(0u32)
+    w.push_u32_le(extra)
+    for _ in 0..extra.to_u64() { w.push_u32_le(119u32) }
+    w.push_bytes([0u8; 40])
+    w.push_u32_le(id)
+}
+
+test "assembly cache uses unique saved component ID and stamp for renamed parts, never an equal pose" {
+    for mode in 0..4u64 {
+        let d = tess_fixture_directory(1u32)
+        tess_fixture_row(mut d, "Old-1@Top", 7u64, 0u64, 0u32)
+        let slots = std.bytes.Writer.new()
+        tess_fixture_slot(mut slots, 0u32, 7u64, 2u32)
+        let a = tess_fixture_archive(move d, move slots)
+        let display = std.bytes.Writer.new()
+        let id = if mode == 1u64 { 93u32 } else { 32u32 }
+        tess_fixture_display(mut display, "Old-1@Top", id, "A", if mode == 2u64 { 102u32 } else { 101u32 })
+        a.add_stream("Contents/DisplayLists", display.into_vec(), false)
+        let tree = tess_fixture_tree()
+        if mode == 3u64 { tree.instances[0].component_id = "32" }
+        tree.instances[0].suppressed = true
+        let diag = typeo_core.DiagnosticLog.new()
+        let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+        assert scene.nodes[0].mesh_indices.is_empty()
+        assert scene.nodes[1].transform == typeo_core.Mat4.identity()
+        if mode == 0u64 {
+            assert scene.nodes[1].mesh_indices.len() == 1u64
+            assert tess_has_diag(diag, "sw.tess_renamed_occurrence")
+            assert !tess_has_diag(diag, "sw.tess_missing_component")
+        } else {
+            assert scene.nodes[1].mesh_indices.is_empty()
+            assert tess_has_diag(diag, "sw.tess_unmatched_occurrence")
+        }
+    }
+}
+
+test "assembly cache isolates malformed inline display records and reuses only the saved model, revision and configuration" {
+    let display = std.bytes.Writer.new()
+    tess_fixture_display(mut display, "Pin-1@Top", 31u32, "A", 101u32)
+    display.push_bytes(build_headerless_face_tess_stream().view_of())
+    display.push_u16_le(0x8037u16)
+    tess_fixture_string(mut display, "broken-1@Top")
+    display.push_u8(9u8)
+    display.push_bytes(build_headerless_face_tess_stream().view_of())
+    tess_fixture_display(mut display, "Pin-2@Top", 32u32, "A", 101u32)
+    tess_fixture_display(mut display, "Pin-3@Top", 33u32, "B", 101u32)
+    display.push_bytes(build_synthetic_face_tess("Pin.SLDPRT").view_of())
+    tess_fixture_display(mut display, "Pin-4@Top", 34u32, "B", 101u32)
+    tess_fixture_display(mut display, "Pin-5@Top", 35u32, "A", 102u32)
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("Contents/DisplayLists", display.into_vec(), false)
+    let tree = tess_fixture_tree()
+    tree.instances.push(tess_fixture_instance("3", "33", "B"))
+    tree.instances.push(tess_fixture_instance("4", "34", "B"))
+    tree.instances.push(tess_fixture_instance("5", "35", "A"))
+    tree.root_instances.append_copy([2u32, 3u32, 4u32])
+    let diag = typeo_core.DiagnosticLog.new()
+    let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+    assert scene.meshes.len() == 2u64 && scene.total_triangles() == 5u64
+    assert scene.nodes[0].mesh_indices[0] == 0u32 && scene.nodes[1].mesh_indices[0] == 0u32
+    assert scene.nodes[2].mesh_indices[0] == 1u32 && scene.nodes[3].mesh_indices[0] == 1u32
+    assert scene.nodes[4].mesh_indices.is_empty()
+    assert tess_has_diag(diag, "sw.tess_missing_component") && tess_has_diag(diag, "sw.tess_display_invalid")
+}
+
+test "assembly cache preserves every legacy face table sharing one part label" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    let raw = build_synthetic_face_tess("Pin.SLDPRT")
+    raw.append_move(build_synthetic_face_tess("Pin.SLDPRT"))
+    a.add_stream("FaceTessellations", move raw, false)
+    let tree = tess_fixture_tree()
+    let diag = typeo_core.DiagnosticLog.new()
+    let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+    assert scene.total_triangles() == 6u64
+    assert scene.nodes[0].mesh_indices.len() == 2u64 && scene.nodes[1].mesh_indices.len() == 2u64
+    assert scene.nodes[scene.root_nodes[0].to_u64()].mesh_indices.is_empty()
+}
+
+test "assembly cache accepts legacy root labels, counted extra component fields and wide class references" {
+    let display = std.bytes.Writer.new()
+    display.push_bytes(b"\xFF\xFF\x01\x00\x17\x00uoTempAssemblySHDData_c")
+    tess_fixture_string(mut display, "Top")
+    tess_fixture_display(mut display, "Pin-1@Top", 31u32, "A", 101u32, 2u32)
+    display.push_bytes(build_headerless_face_tess_stream().view_of())
+    tess_fixture_display(mut display, "Pin-2@Top", 32u32, "A", 101u32, 1u32, 0x8433u16)
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("Contents/DisplayLists", display.into_vec(), false)
+    let tree = tess_fixture_tree()
+    let diag = typeo_core.DiagnosticLog.new()
+    let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+    assert scene.meshes.len() == 1u64 && scene.nodes[0].mesh_indices[0] == 0u32
+    assert scene.nodes[1].mesh_indices[0] == 0u32 && diag.is_empty()
+}
+
+test "assembly cache prefers canonical display bytes over compressed aliases without losing separate streams" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    let raw = build_synthetic_face_tess("Pin.SLDPRT")
+    a.add_stream("Contents/DisplayLists__ZLB", std.compress.deflate.deflate_zlib(raw.view_of()), false)
+    a.add_stream("Contents/DisplayLists__Zip", std.compress.deflate.deflate_zlib(raw.view_of()), false)
+    a.add_stream("Contents/DisplayLists", move raw, false)
+    let other = build_synthetic_face_tess("Handle.SLDPRT")
+    a.add_stream("Config-0/DisplayLists__ZLB", std.compress.deflate.deflate_zlib(other.view_of()), false)
+    a.add_stream("Config-1/DisplayLists__ZLB", b"\x00\x00", false)
+    a.add_decoded_alias("Config-1/DisplayLists", build_synthetic_face_tess("Latch.SLDPRT"))
+    let diag = typeo_core.DiagnosticLog.new()
+    let scene = build_scene(a, [], .None, "Tool", mut diag)
+    assert scene.meshes.len() == 3u64 && scene.total_triangles() == 9u64
+    assert scene.meshes[0].name == "Pin" && scene.meshes[1].name == "Handle" && scene.meshes[2].name == "Latch"
+}

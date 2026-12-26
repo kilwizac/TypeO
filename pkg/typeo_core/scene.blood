@@ -200,6 +200,7 @@ pub struct SceneNode {
     pub mesh_indices: Vec<u32> = []
     pub children: Vec<u32> = []
     pub suppressed: bool = false
+    pub hidden: bool = false
     pub properties: Vec<CustomProperty> = []
 }
 

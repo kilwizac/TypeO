@@ -11,6 +11,7 @@ pub const TESS_MAX_ELEMENTS: u64 = 20_000_000u64
 pub const TESS_MAX_INFLATE: u64 = 134_217_728u64
 
 priv const TESS_CLASS_MARKER: [u8; 20] = b"uoTempFaceTessData_c"
+priv const TESS_STRIPS: [u8; 12] = b"\x04\x00\x00\x00\x08\x00\x00\x00\x02\x00\x00\x00"
 
 /// One validated 16-byte `uoTempFaceTessData_c` array descriptor header.
 @derive(Copy, Eq, Show)
@@ -214,11 +215,6 @@ pub fn decode_face_tess_tables(
     }
 
     if !markers.is_empty() {
-        let desc0_sig: [u8; 12] = [
-            0x04u8, 0x00u8, 0x00u8, 0x00u8,
-            0x08u8, 0x00u8, 0x00u8, 0x00u8,
-            0x02u8, 0x00u8, 0x00u8, 0x00u8,
-        ]
         for mi in 0..markers.len() {
             let mpos = markers[mi]
             let seg_start = mpos + 20u64
@@ -227,45 +223,42 @@ pub fn decode_face_tess_tables(
             let label = find_preceding_mfc_label(data, label_from, mpos)
             let mesh_name = if label.is_empty() { "tess_${mi}" } else { label }
 
-            let p = seg_start
-            while p + 96u64 <= seg_end {
-                let cand = data.find(p, seg_end, desc0_sig)
-                if cand >= seg_end || cand + 96u64 > seg_end { break }
-                if try_decode_six_desc_table(data[0..seg_end], cand, mesh_name) is .Some((mesh, next_off)) {
-                    meshes.push(move mesh)
-                    p = next_off
-                    continue
-                }
-                p = cand + 4u64
-            }
+            scan_tess_tables(data[seg_start..seg_end], mesh_name, false, mut meshes)
         }
         return meshes
     }
 
     // Direct 6-descriptor table scan without class marker prefix (e.g. SW 2024 assembly
     // headerless `FaceTessellations/*` streams).
-    let desc0_sig: [u8; 12] = [
-        0x04u8, 0x00u8, 0x00u8, 0x00u8,
-        0x08u8, 0x00u8, 0x00u8, 0x00u8,
-        0x02u8, 0x00u8, 0x00u8, 0x00u8,
-    ]
     let base_label = path_stem(stream_name)
     let prefix = if base_label.is_empty() { "tess" } else { base_label }
-    let p: u64 = 0u64
-    let idx: u64 = 0u64
-    while p + 96u64 <= n {
-        let cand = data.find(p, n, desc0_sig)
-        if cand >= n || cand + 96u64 > n { break }
-        if try_decode_six_desc_table(data, cand, "${prefix}_${idx}") is .Some((mesh, next_off)) {
-            meshes.push(move mesh)
-            idx += 1u64
-            p = next_off
-            continue
+    scan_tess_tables(data, prefix, true, mut meshes)
+    let _ = diag
+    meshes
+}
+
+priv fn scan_tess_tables(data: [u8], label: str, numbered: bool, mut meshes: Vec<typeo_core.TriMesh>) {
+    let at: u64 = 0u64
+    while at < data.len() {
+        let .Some((mesh, next)) = next_tess_table(data, at, label) else { break }
+        if numbered { mesh.name = "${label}_${meshes.len()}" }
+        meshes.push(move mesh)
+        at = next
+    }
+}
+
+priv fn next_tess_table(data: [u8], start: u64, label: str) -> Option<(typeo_core.TriMesh, u64)> {
+    let n = data.len()
+    let p = start
+    while p < n && n - p >= 96u64 {
+        let cand = data.find(p, n, TESS_STRIPS)
+        if cand >= n || n - cand < 96u64 { break }
+        if try_decode_six_desc_table(data, cand, label) is .Some((mesh, next_off)) {
+            return .Some((move mesh, next_off))
         }
         p = cand + 1u64
     }
-    let _ = diag
-    meshes
+    .None
 }
 
 /// Scans classic MFC `CArchive` class descriptors (`FF FF <u16 schema> <u16 len> <ASCII name>`)
@@ -498,65 +491,41 @@ pub fn decode_display_list_stream(
     decode_display_list_stream_with_scratch(stream_name, raw, mut scratch, mut diag)
 }
 
-/// Converts recursive [[AssemblyTree]] instances into flat [[typeo_core.SceneNode]]s inside `scene`.
-priv fn add_assembly_scene_nodes(
-    tree: AssemblyTree,
-    inst_ids: [u32],
-    mesh_name_map: std.SecureMap<str, u64>,
-    mut visited: Vec<u32>,
+priv fn collect_mesh_stream(
+    archive: typeo_core.ContainerArchive,
+    path: str,
+    mut visited: std.SecureMap<str, u8>,
+    mut scratch: std.compress.deflate.InflateScratch,
     mut scene: typeo_core.SceneIR,
-) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for iid in inst_ids {
-        if visited.contains(iid) { continue }
-        let .Some(inst) = tree.instances.get_view(iid.to_u64()) else { continue }
-        let saved = visited.len()
-        visited.push(iid)
-
-        let child_scene_nodes = if !inst.children.is_empty() {
-            add_assembly_scene_nodes(tree, inst.children.view_of(), mesh_name_map, mut visited, mut scene)
-        } else {
-            []
-        }
-
-        let mesh_indices: Vec<u32> = []
-        if !inst.file_path.is_empty() {
-            let stem_key = typeo_core.ascii_lower(path_stem(inst.file_path))
-            if mesh_name_map.get_cloned_str(stem_key) is .Some(midx) {
-                mesh_indices.push(midx.to_u32())
-            }
-        }
-        let node = typeo_core.SceneNode {
-            name: inst.name.clone(),
-            config_name: if inst.config_name.is_empty() { .None } else { .Some(inst.config_name.clone()) },
-            part_path: if inst.file_path.is_empty() { .None } else { .Some(normalize_windows_path(inst.file_path)) },
-            transform: inst.transform.clone(),
-            mesh_indices: move mesh_indices,
-            children: move child_scene_nodes,
-            suppressed: inst.suppressed,
-        }
-        let node_id = scene.add_node(move node)
-        out.push(node_id)
-        visited.truncate(saved)
+    mut diag: typeo_core.DiagnosticLog,
+) {
+    let name = if typeo_core.str_ends_with_ascii_ci(path, "displaylists__zlb")
+        || typeo_core.str_ends_with_ascii_ci(path, "displaylists__zip") {
+        let prefix: view str = path[0u64..path.len() - 5u64]
+        let canonical = prefix.to_owned()
+        if archive.get_bytes_ci(canonical) is .Some(bytes) && !bytes.is_empty() { canonical } else { path.clone() }
+    } else {
+        path.clone()
     }
-    out
+    let key = typeo_core.ascii_lower(name)
+    if visited.contains_str(key) { return }
+    let .Some(raw) = archive.get_bytes_ci(name) else { return }
+    visited.insert(move key, 1u8)
+    let stream = if archive.get_entry_ci(name) is .Some(entry) { entry.path.clone() } else { name.clone() }
+    let meshes = decode_display_list_stream_with_scratch(stream, raw, mut scratch, mut diag)
+    for mesh in move meshes {
+        if mesh.material_index is .None && scene.materials.len() == 1u64 {
+            mesh.material_index = .Some(0u32)
+        }
+        let _ = scene.add_mesh(move mesh)
+    }
 }
 
-/// Assembles a [[typeo_core.SceneIR]] (in meters) from archive tessellation streams, parsed
-/// `MATERIALTREE` materials, and an optional assembly hierarchy.
-pub fn build_scene(
+priv fn collect_mesh_streams(
     archive: typeo_core.ContainerArchive,
-    materials: [typeo_core.MaterialInfo],
-    tree_opt: Option<view AssemblyTree>,
-    root_name: str,
+    mut scene: typeo_core.SceneIR,
     mut diag: typeo_core.DiagnosticLog,
-) -> typeo_core.SceneIR {
-    let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
-    for mat in materials {
-        let _ = scene.add_material(mat.clone())
-    }
-    let default_mat: Option<u32> = if scene.materials.is_empty() { .None } else { .Some(0u32) }
-
+) {
     // Collect tessellation stream paths in priority order (deduplicated)
     let visited_streams: std.SecureMap<str, u8> = sw_secure_map()
     let scratch = std.compress.deflate.InflateScratch.new()
@@ -573,21 +542,7 @@ pub fn build_scene(
     ]
 
     for p in priority_paths {
-        let key = typeo_core.ascii_lower(p)
-        if visited_streams.contains_str(key) { continue }
-        if archive.get_bytes_ci(p) is .Some(raw) {
-            visited_streams.insert(move key, 1u8)
-            let real_path = if archive.get_entry_ci(p) is .Some(e) { e.path.clone() } else { p.clone() }
-            let meshes = decode_display_list_stream_with_scratch(real_path, raw, mut scratch, mut diag)
-            for mesh in move meshes {
-                let with_mat = if mesh.material_index is .None {
-                    typeo_core.TriMesh { material_index: default_mat, ..mesh }
-                } else {
-                    mesh
-                }
-                let _ = scene.add_mesh(move with_mat)
-            }
-        }
+        collect_mesh_stream(archive, p, mut visited_streams, mut scratch, mut scene, mut diag)
     }
 
     // Also sweep config-prefixed DisplayLists / Tessellation streams and headerless SW 2024
@@ -602,66 +557,80 @@ pub fn build_scene(
             || typeo_core.str_ends_with_ascii_ci(entry.path, "tessellation")) {
             continue
         }
-        let low = typeo_core.ascii_lower(entry.path)
-        if visited_streams.contains_str(low) { continue }
-        if archive.get_bytes(entry.path) is .Some(raw) {
-            visited_streams.insert(low, 1u8)
-            let meshes = decode_display_list_stream_with_scratch(entry.path, raw, mut scratch, mut diag)
-            for mesh in move meshes {
-                let with_mat = if mesh.material_index is .None {
-                    typeo_core.TriMesh { material_index: default_mat, ..mesh }
-                } else {
-                    mesh
-                }
-                let _ = scene.add_mesh(move with_mat)
-            }
-        }
+        collect_mesh_stream(archive, entry.path, mut visited_streams, mut scratch, mut scene, mut diag)
     }
+}
 
-    // Map mesh names (lowercased) to mesh indices for assembly node attachment
+priv fn attach_named_meshes(mut scene: typeo_core.SceneIR) -> Vec<u32> {
     let mesh_name_map: std.SecureMap<str, u64> = sw_secure_map()
+    let groups: Vec<Vec<u32>> = []
     for i in 0..scene.meshes.len() {
         let k = typeo_core.ascii_lower(scene.meshes[i].name)
-        if !k.is_empty() && !mesh_name_map.contains_str(k) {
-            mesh_name_map.insert(move k, i)
+        if k.is_empty() { continue }
+        if mesh_name_map.get_cloned_str(k) is .Some(group) {
+            groups[group].push(i.to_u32())
+        } else {
+            mesh_name_map.insert(move k, groups.len())
+            groups.push([i.to_u32()])
         }
+    }
+    let attached: Vec<bool> = Vec.filled(scene.meshes.len(), false)
+    for ni in 0..scene.nodes.len() {
+        let .Some(path) = scene.nodes[ni].part_path else { continue }
+        let key = typeo_core.ascii_lower(path_stem(path))
+        let .Some(group) = mesh_name_map.get_cloned_str(key) else { continue }
+        for mi in groups[group] {
+            scene.nodes[ni].mesh_indices.push(mi)
+            attached[mi.to_u64()] = true
+        }
+    }
+    let unplaced: Vec<u32> = []
+    for i in 0..attached.len() {
+        if !attached[i] { unplaced.push(i.to_u32()) }
+    }
+    unplaced
+}
+
+/// Assembles a [[typeo_core.SceneIR]] (in meters) from archive tessellation streams, parsed
+/// `MATERIALTREE` materials, and an optional assembly hierarchy.
+pub fn build_scene(
+    archive: typeo_core.ContainerArchive,
+    materials: [typeo_core.MaterialInfo],
+    tree_opt: Option<view AssemblyTree>,
+    root_name: str,
+    mut diag: typeo_core.DiagnosticLog,
+) -> typeo_core.SceneIR {
+    let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    for mat in materials {
+        let _ = scene.add_material(mat.clone())
     }
 
     if tree_opt is .Some(tree) {
-        let visited: Vec<u32> = []
-        let child_roots = add_assembly_scene_nodes(
-            tree,
-            tree.root_instances.view_of(),
-            mesh_name_map,
-            mut visited,
-            mut scene,
-        )
-        // Attach any anonymous/headerless meshes (such as SW 2024 `FaceTessellations/000-000-001`
-        // blocks that do not carry a per-part filename prefix) onto the assembly root node so
-        // mesh exporters (GLB/STL/OBJ) emit them cleanly alongside the component hierarchy.
-        let attached: Vec<bool> = Vec.filled(scene.meshes.len(), false)
-        for node in scene.nodes {
-            for mi in node.mesh_indices {
-                if mi.to_u64() < attached.len() {
-                    attached[mi.to_u64()] = true
-                }
-            }
-        }
-        let unattached_meshes: Vec<u32> = []
-        for i in 0..attached.len() {
-            if !attached[i] {
-                unattached_meshes.push(i.to_u32())
+        let (child_roots, linked) = build_assembly_cache(archive, tree, mut scene, mut diag)
+        let unplaced: Vec<u32> = []
+        if !linked {
+            collect_mesh_streams(archive, mut scene, mut diag)
+            unplaced = attach_named_meshes(mut scene)
+            if !unplaced.is_empty() {
+                diag.warn("sw.tess_unplaced", "${unplaced.len()} cached mesh(es) have no component association; retaining local coordinates on the assembly root")
             }
         }
         let top = typeo_core.SceneNode {
             name: root_name.clone(),
             config_name: if tree.active_config_name.is_empty() { .None } else { .Some(tree.active_config_name.clone()) },
-            mesh_indices: move unattached_meshes,
+            mesh_indices: move unplaced,
             children: move child_roots,
         }
         let top_id = scene.add_node(move top)
         scene.add_root(top_id)
-    } else if !scene.meshes.is_empty() {
+    } else {
+        collect_mesh_streams(archive, mut scene, mut diag)
+    }
+    if tree_opt is .None && !scene.meshes.is_empty() {
+        let display = archive.get_bytes_ci("Contents/DisplayLists") ?? b""
+        if archive.contains_ci("FaceTessellations/Directory") || display.find(0u64, display.len(), TESS_SHD_CLASS) < display.len() {
+            diag.warn("sw.tess_unplaced", "cached assembly lacks an occurrence hierarchy; retaining local coordinates only")
+        }
         let all_ids: Vec<u32> = []
         for i in 0..scene.meshes.len() {
             all_ids.push(i.to_u32())

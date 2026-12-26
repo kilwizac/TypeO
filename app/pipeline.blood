@@ -403,8 +403,10 @@ pub fn format_inspect_human(r: InspectReport) -> str {
         out.push_str("Thumbnail:      no\n")
     }
     out.push_str("Materials:      ${r.meta.materials.len()}\n")
-    for m in r.meta.materials {
+    for i in 0..r.meta.materials.len() {
+        let m = r.meta.materials[i]
         out.push_str("  - ${m.name}")
+        if r.meta.active_material_index == .Some(i) { out.push_str(" (active)") }
         if m.density_kg_m3 is .Some(dens) {
             let ds: str = ""
             std.text.push_f64_shortest(mut ds, dens)

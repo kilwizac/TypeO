@@ -608,15 +608,67 @@ pub fn parse_cutlist_xml(stream_name: str, bytes: [u8], mut diag: typeo_core.Dia
     out
 }
 
+priv fn material_assignment(doc: XmlDoc, active_configuration: Option<str>) -> (bool, Option<str>) {
+    let lists = doc.find_all_local_ci("configurationslist")
+    if lists.is_empty() { return (false, .None) }
+    let .Some(active) = active_configuration else { return (true, .None) }
+    let assignment: Option<str> = .None
+    for list in lists {
+        for id in doc.children_named_ci(list, "configuration") {
+            let .Some(node) = doc.node_view(id) else { continue }
+            let .Some(name) = node.attr_local_ci("name") else { continue }
+            if name != active { continue }
+            let .Some(key) = node.attr_local_ci("material") else { return (true, .None) }
+            if key.is_empty() { return (true, .None) }
+            if assignment is .Some(previous) {
+                if previous != key { return (true, .None) }
+            } else {
+                assignment = .Some(key.to_owned())
+            }
+        }
+    }
+    (true, move assignment)
+}
+
+priv fn material_swatch(text: str) -> Option<[f32; 3]> {
+    if text.len() != 6u64 { return .None }
+    let bytes: [u8; 3] = [0u8; 3]
+    let n = try { std.enc.hex_decode(text, mut bytes)? } catch { std.Malformed { .. } => return .None }
+    if n != 3u64 { return .None }
+    .Some([bytes[0].to_f32() / 255.0f32, bytes[1].to_f32() / 255.0f32, bytes[2].to_f32() / 255.0f32])
+}
+
+priv fn material_rgb(r: f64, g: f64, b: f64) -> Option<[f32; 3]> {
+    for v in [r, g, b] {
+        if !v.is_finite() || v < 0.0f64 || v > 255.0f64 { return .None }
+    }
+    let scale = if r > 1.0f64 || g > 1.0f64 || b > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
+    .Some([(r * scale).to_f32(), (g * scale).to_f32(), (b * scale).to_f32()])
+}
+
 /// Parses `swXmlContents/MATERIALTREE` for material name, database, RGBA color, PBR factors, and density.
-pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> Vec<typeo_core.MaterialInfo> {
+pub fn parse_material_tree(
+    bytes: [u8],
+    mut diag: typeo_core.DiagnosticLog,
+    active_configuration: Option<str> = .None,
+) -> Vec<typeo_core.MaterialInfo> {
+    let (materials, selected) = parse_material_tree_with_binding(bytes, mut diag, active_configuration)
+    if selected is .Some(i) { materials.swap(0u64, i) }
+    materials
+}
+
+pub fn parse_material_tree_with_binding(
+    bytes: [u8],
+    mut diag: typeo_core.DiagnosticLog,
+    active_configuration: Option<str>,
+) -> (Vec<typeo_core.MaterialInfo>, Option<u64>) {
     let out: Vec<typeo_core.MaterialInfo> = []
     let doc: XmlDoc = try {
         parse_xml("swXmlContents/MATERIALTREE", bytes)?
     } catch {
         typeo_core.ParseError.InvalidXml { detail, .. } => {
             diag.push(typeo_core.Diagnostic.warn("sw.material_xml_invalid", detail).with_stream("swXmlContents/MATERIALTREE"))
-            return out
+            return (move out, .None)
         },
         typeo_core.ParseError.UnexpectedEof { .. }
         | typeo_core.ParseError.MalformedStream { .. }
@@ -624,14 +676,28 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
         | typeo_core.ParseError.UnsupportedSchema { .. }
         | typeo_core.ParseError.InvalidUtf16 { .. }
         | typeo_core.ParseError.MissingRequiredStream { .. }
-        | typeo_core.ParseError.EntityNotFound { .. } => return out,
+        | typeo_core.ParseError.EntityNotFound { .. } => return (move out, .None),
     }
 
+    let (has_assignments, assignment) = material_assignment(doc, active_configuration)
+    let selected: Option<u64> = .None
+    let ambiguous = false
     let mat_ids = doc.find_all_local_ci("material")
     for mid in mat_ids {
         let .Some(mnode) = doc.node_view(mid) else { continue }
         let name = if mnode.attr_local_ci("name") is .Some(v) { v.to_owned() } else { "" }
         if name.is_empty() { continue }
+        if assignment is .Some(key) {
+            let matches = if mnode.attr_local_ci("matid") is .Some(id) {
+                key == "$name|$id"
+            } else {
+                key == name
+            }
+            if matches {
+                if selected is .Some(_) { ambiguous = true }
+                selected = .Some(out.len())
+            }
+        }
         let db = if mnode.attr_local_ci("database") is .Some(v) {
             v.to_owned()
         } else if mnode.attr_local_ci("matid") is .Some(v) {
@@ -640,9 +706,8 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
             ""
         }
 
-        let r: f32 = 0.8f32
-        let g: f32 = 0.8f32
-        let b: f32 = 0.8f32
+        let swatch: Option<[f32; 3]> = .None
+        let rgb: Option<[f32; 3]> = .None
         let a: f32 = 1.0f32
         let metallic: f32 = 0.0f32
         let roughness: f32 = 0.5f32
@@ -681,20 +746,16 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
             if cnode.attr_local_ci("rgb") is .Some(rgb_str) {
                 let nums = parse_f64_list(rgb_str.to_owned())
                 if nums.len() >= 3u64 {
-                    let scale = if nums[0] > 1.0f64 || nums[1] > 1.0f64 || nums[2] > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
-                    r = (nums[0] * scale).to_f32()
-                    g = (nums[1] * scale).to_f32()
-                    b = (nums[2] * scale).to_f32()
+                    if material_rgb(nums[0], nums[1], nums[2]) is .Some(c) { rgb = .Some(c) }
+                } else if tag == "swatchcolor" {
+                    if material_swatch(rgb_str.to_owned()) is .Some(c) { swatch = .Some(c) }
                 }
             } else if cnode.attr_local_ci("color") is .Some(col_str) {
                 let nums = parse_f64_list(col_str.to_owned())
                 if nums.len() >= 3u64 {
-                    let scale = if nums[0] > 1.0f64 || nums[1] > 1.0f64 || nums[2] > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
-                    r = (nums[0] * scale).to_f32()
-                    g = (nums[1] * scale).to_f32()
-                    b = (nums[2] * scale).to_f32()
-                    if nums.len() >= 4u64 {
-                        a = (nums[3] * scale).to_f32()
+                    if material_rgb(nums[0], nums[1], nums[2]) is .Some(c) { rgb = .Some(c) }
+                    if nums.len() >= 4u64 && nums[3] >= 0.0f64 && nums[3] <= 255.0f64 {
+                        a = if nums[3] > 1.0f64 { (nums[3] / 255.0f64).to_f32() } else { nums[3].to_f32() }
                     }
                 }
             } else if cnode.attr_local_ci("r") is .Some(rs) {
@@ -703,12 +764,7 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
                         let rv = try { std.num.parse_f64(rs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
                         let gv = try { std.num.parse_f64(gs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
                         let bv = try { std.num.parse_f64(bs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
-                        if rv >= 0.0f64 && gv >= 0.0f64 && bv >= 0.0f64 {
-                            let scale = if rv > 1.0f64 || gv > 1.0f64 || bv > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
-                            r = (rv * scale).to_f32()
-                            g = (gv * scale).to_f32()
-                            b = (bv * scale).to_f32()
-                        }
+                        if material_rgb(rv, gv, bv) is .Some(c) { rgb = .Some(c) }
                     }
                 }
             }
@@ -735,16 +791,22 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
             }
         }
 
+        let color = rgb ?? (swatch ?? [0.8f32; 3])
         out.push(typeo_core.MaterialInfo {
             name: move name,
             database: move db,
-            color_rgba: typeo_core.ColorRgba.new(r, g, b, a),
+            color_rgba: typeo_core.ColorRgba.new(color[0], color[1], color[2], a),
             metallic,
             roughness,
             density_kg_m3: density,
         })
     }
-    out
+    if !has_assignments && out.len() == 1u64 { selected = .Some(0u64) }
+    if ambiguous { selected = .None }
+    if active_configuration is .Some(_) && selected is .None && !out.is_empty() {
+        diag.info("sw.material_not_bound", "no unique physical material assignment for the active configuration")
+    }
+    (move out, selected)
 }
 
 /// Merges `[MS-OLEPS]` property sets (`SummaryInformation`, `UserDefinedProperties`) into `meta`,

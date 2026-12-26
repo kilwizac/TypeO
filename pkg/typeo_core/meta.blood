@@ -240,6 +240,7 @@ pub struct DocumentMeta {
     pub configurations: Vec<str> = []
     pub active_configuration: Option<str> = .None
     pub materials: Vec<MaterialInfo> = []
+    pub active_material_index: Option<u64> = .None
     pub custom_properties: Vec<CustomProperty> = []
     pub property_sets: Vec<PropertySet> = []
     pub external_references: Vec<str> = []
