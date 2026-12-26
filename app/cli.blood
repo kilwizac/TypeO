@@ -78,7 +78,7 @@ pub enum TypeoCmd {
         @cli.Command(long: "dump", value_name: "DIR", help: "Dump streams to a new or empty directory (paths sanitized)")
         dump: Option<std.path.OsPath>
     }
-    /// Extract a saved document preview or the active drawing sheet PNG.
+    /// Extract a saved document, drawing sheet or model-based view preview.
     Thumb {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand
@@ -86,6 +86,8 @@ pub enum TypeoCmd {
         out: std.path.OsPath
         @cli.Command(long: "sheet", value_name: "NAME", help: "Extract this exact saved drawing sheet by name")
         sheet: Option<str>
+        @cli.Command(long: "model-view", value_name: "INDEX", help: "Extract a saved model view PNG by the zero-based index shown by inspect")
+        model_view: Option<u32>
     }
     /// Export a grouped bill of materials or the full saved occurrence tree.
     Bom {

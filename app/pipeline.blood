@@ -17,6 +17,7 @@ pub struct InspectReport {
     pub parasolid_configurations: Vec<str>
     pub configuration_details: Vec<typeo_sw.ConfigInfo> = []
     pub drawing_sheets: Vec<typeo_sw.DrawingSheet> = []
+    pub model_views: Vec<typeo_sw.ModelViewImage> = []
 }
 
 /// JSON report emitted by `typeo streams --json`.
@@ -226,6 +227,7 @@ pub fn build_inspect_report(file_path: str, doc: typeo_sw.SwDocument) -> Inspect
         parasolid_configurations: move configs,
         configuration_details: doc.configuration_details.clone(),
         drawing_sheets: doc.drawing_sheets.clone(),
+        model_views: doc.model_views.clone(),
     }
 }
 
@@ -347,6 +349,12 @@ pub fn format_inspect_human(r: InspectReport) -> str {
             out.push_str("Saved mass:     ${m.mass_kg} kg (cached)\n")
             out.push_str("Saved volume:   ${m.volume_m3} m^3, area: ${m.surface_area_m2} m^2\n")
             out.push_str("Saved centroid: (${m.cog.x}, ${m.cog.y}, ${m.cog.z}) m\n")
+        }
+    }
+    if !r.model_views.is_empty() {
+        out.push_str("Model views:    ${r.model_views.len()} saved PNGs\n")
+        for image in r.model_views {
+            out.push_str("  [${image.index}] ${image.preview.width_px} x ${image.preview.height_px} px, ${image.preview.byte_len} bytes\n")
         }
     }
     if !r.drawing_sheets.is_empty() {
@@ -896,14 +904,26 @@ pub fn run_streams(
 }
 
 /// Executes `typeo thumb`.
-pub fn run_thumb(file: std.path.OsPath, out_path: std.path.OsPath, sheet: Option<str> = .None) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_thumb(
+    file: std.path.OsPath, out_path: std.path.OsPath, sheet: Option<str> = .None, model_view: Option<u32> = .None,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if sheet.is_some() && model_view.is_some() {
+        std.sys.Stdio.eprintln("typeo thumb: --sheet and --model-view are mutually exclusive")
+        return 2u8
+    }
     let .Some(loaded) = load_sw_filtered_or_report(
         "thumb",
         file,
         typeo_container.StreamFilter.Thumbnail,
         typeo_sw.ParseOptions { need_thumbnail: true, need_bom: false, need_parasolid: false, need_scene: false },
     ) else { return 1u8 }
-    let thumb = if sheet is .Some(name) {
+    let thumb = if model_view is .Some(index) {
+        let .Some(chosen) = typeo_sw.model_view_thumbnail(loaded.archive, loaded.doc.model_views.view_of(), index) else {
+            std.sys.Stdio.eprintln("typeo thumb: no valid saved PNG for model view $index; use inspect to list available views")
+            return 1u8
+        }
+        move chosen
+    } else if sheet is .Some(name) {
         if !(loaded.doc.meta.file_kind is .Drawing) {
             std.sys.Stdio.eprintln("typeo thumb: --sheet requires a drawing")
             return 2u8
@@ -1268,7 +1288,7 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
     match move cmd {
         .Inspect { file, json } => run_inspect(file.path, json),
         .Streams { file, json, dump } => run_streams(file.path, json, dump),
-        .Thumb { file, out, sheet } => run_thumb(file.path, out, sheet),
+        .Thumb { file, out, sheet, model_view } => run_thumb(file.path, out, sheet, model_view),
         .Bom { file, format, out, configuration } => run_bom(file.path, format, out, configuration),
         .ExtractXt { file, out, all_dir, configuration } => run_extract_xt(file.path, out, all_dir, configuration),
         .Check { file, configuration, search_dir, map_part, no_local, require_solids, match_revisions, json } => {

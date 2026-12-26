@@ -1,0 +1,54 @@
+namespace typeo_sw
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ModelViewImage {
+    pub index: u32
+    pub preview: SheetPreview
+}
+
+priv const MODEL_VIEW_PREFIX: str = "ModelBasedImages/ModelBasedImage"
+
+priv fn model_view_images(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<ModelViewImage> {
+    let slots: Vec<u32> = []
+    for e in archive.entries_view() {
+        if !(e.kind is .Stream) || !typeo_core.str_starts_with_ascii_ci(e.path, MODEL_VIEW_PREFIX) { continue }
+        let .Some((index, _)) = parse_leading_u32(e.path, MODEL_VIEW_PREFIX.len()) else { continue }
+        let expected = "$MODEL_VIEW_PREFIX$index"
+        if !typeo_core.str_eq_ascii_ci(e.path, expected) && !typeo_core.str_eq_ascii_ci(e.path, "${expected}__ZLB") { continue }
+        if slots.len() >= 4096u64 {
+            diag.warn("sw.model_view_limit", "more than 4096 saved model view images")
+            return []
+        }
+        slots.push(index)
+    }
+    slots.sort()
+    let out: Vec<ModelViewImage> = []
+    let remaining = 134_217_728u64
+    for i in 0..slots.len() {
+        let index = slots[i]
+        if i > 0u64 && slots[i - 1u64] == index { continue }
+        let path = "$MODEL_VIEW_PREFIX$index"
+        if i + 1u64 < slots.len() && slots[i + 1u64] == index {
+            diag.push(typeo_core.Diagnostic.warn("sw.model_view_ambiguous", "duplicate model view index").with_stream(path))
+            continue
+        }
+        if archive.get_bytes_ci(path) is .Some(bytes) && validate_sheet_png(bytes, mut remaining) is .Some(preview) {
+            out.push(ModelViewImage { index, preview })
+        } else {
+            diag.push(typeo_core.Diagnostic.warn("sw.model_view_invalid", "invalid, unsupported or oversized model view PNG").with_stream(path))
+        }
+    }
+    out
+}
+
+pub fn model_view_thumbnail(
+    archive: typeo_core.ContainerArchive, views: [ModelViewImage], index: u32,
+) -> Option<typeo_core.Thumbnail> {
+    for image in views {
+        if image.index != index { continue }
+        let bytes = archive.get_bytes_ci("$MODEL_VIEW_PREFIX$index")?
+        if bytes.len() != image.preview.byte_len { return .None }
+        return .Some(typeo_core.Thumbnail { format: .Png, bytes: bytes.to_vec() })
+    }
+    .None
+}

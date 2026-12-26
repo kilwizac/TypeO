@@ -17,6 +17,7 @@ pub struct SwDocument {
     pub assembly: Option<AssemblyTree> = .None
     pub configuration_details: Vec<ConfigInfo> = []
     pub drawing_sheets: Vec<DrawingSheet> = []
+    pub model_views: Vec<ModelViewImage> = []
 }
 
 /// Controls which heavy document subsystems [[parse_document_with_options]] decodes.
@@ -120,6 +121,9 @@ pub fn parse_document_with_options(
     } else {
         []
     }
+    let views: Vec<ModelViewImage> = if !(file_kind is .Drawing) && options.need_thumbnail {
+        model_view_images(archive, mut diag)
+    } else { [] }
 
     // 4. Extract preview thumbnail (with wrapper-byte PNG scan)
     let thumbnail: Option<typeo_core.Thumbnail> = if options.need_thumbnail {
@@ -212,6 +216,7 @@ pub fn parse_document_with_options(
         assembly: move tree_opt,
         configuration_details: move configs,
         drawing_sheets: move sheets,
+        model_views: move views,
     }
 }
 

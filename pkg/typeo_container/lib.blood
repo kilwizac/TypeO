@@ -110,6 +110,7 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
                     || typeo_core.str_eq_ascii_ci(path, "preview")
                     || typeo_core.str_ends_with_ascii_ci(path, "/preview")
                     || typeo_core.str_eq_ascii_ci(path, "sheetpreviews/sheetnames")
+                    || typeo_core.str_starts_with_ascii_ci(path, "modelbasedimages/modelbasedimage")
                     || typeo_core.str_starts_with_ascii_ci(path, "images/sheet_") {
                     return true
                 }
