@@ -117,6 +117,29 @@ test "developed cylinder follows a periodic rim which turns back on itself aroun
     developed_test_check(mut s, mut b, true, 566.0f64)
 }
 
+test "developed cylinder connects a nearly axial split to the opposite side instead of a collapsed ear" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    developed_test_point(mut s, mut b, 0.0f64, 0.0f64)
+    developed_test_point(mut s, mut b, 1.0f64, 0.0f64)
+    developed_test_point(mut s, mut b, 1.00000001f64, 4.0f64)
+    developed_test_point(mut s, mut b, 1.0f64, 8.0f64)
+    developed_test_point(mut s, mut b, 0.0f64, 8.0f64)
+    b.ends.push(5u32)
+    developed_test_check(mut s, mut b, true, 8.00000004f64)
+}
+
+test "developed cylinder rejects a positive chart triangle folding back at one corner" {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    developed_test_point(mut s, mut b, 0.0f64, 0.0f64)
+    developed_test_point(mut s, mut b, 1.0f64, 1.0f64)
+    developed_test_point(mut s, mut b, 2.0f64, 2.001f64)
+    b.ends.push(3u32)
+    let frame = typeo_core.Axis2Placement3D.standard()
+    assert facet_developed_cylinder(mut s, mut b, frame, 3.0f64, true) is .None
+}
+
 test "developed cylinder rejects crossing windows, undersampled edges and invalid parameter data" {
     let s = SampledEdges { error: 0.02f64 }
     let b = FaceBoundary {}

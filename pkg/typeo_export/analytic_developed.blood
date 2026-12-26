@@ -140,10 +140,6 @@ priv fn developed_chart(p: [typeo_core.Vec2], ends: [u32], same_sense: bool, mut
     .Some(move chart)
 }
 
-priv fn developed_before(a: typeo_core.Vec2, b: typeo_core.Vec2) -> bool {
-    a.x < b.x || (a.x == b.x && a.y < b.y)
-}
-
 priv fn developed_prev(i: u64) -> u64 {
     if i % 3u64 == 0u64 { i + 2u64 } else { i - 1u64 }
 }
@@ -188,16 +184,15 @@ priv fn developed_refine(uv: [typeo_core.Vec2], mut tri: Vec<u32>, span: f64, mu
             if j <= i || j == n { continue }
             let a = uv[tri[i].to_u64()]
             let b = uv[tri[j].to_u64()]
-            if polish == 0u64 && (a.x - b.x).abs() <= span { continue }
+            let width = (a.x - b.x).abs()
+            if polish == 0u64 && width <= span { continue }
             let k = developed_prev(i)
             let l = developed_prev(j)
             let c = uv[tri[k].to_u64()]
             let d = uv[tri[l].to_u64()]
             if polish == 0u64 {
                 complete = false
-                if developed_before(a, c) != developed_before(c, b) || developed_before(a, d) != developed_before(d, b) {
-                    continue
-                }
+                if (c.x - d.x).abs() >= width { continue }
             } else {
                 if (c.x - d.x).abs() > span { continue }
                 let old = std.f64.min(developed_quality(a, b, c), developed_quality(b, a, d))
@@ -258,18 +253,27 @@ priv fn facet_developed_cylinder(
         }
         first = stop.to_u64()
     }
-    span *= 1.0f64 + 1.0e-10f64
+    span *= 1.0f64 + 1.0e-6f64
+    if !(span > 0.0f64 && span < 0.5f64 * std.f64.PI * radius) { return .None }
     let sine = (0.25f64 * span / radius).sin()
-    if span <= 0.0f64 || span >= 0.5f64 * std.f64.PI * radius || 2.0f64 * radius * sine * sine > 0.85f64 * sampled.error {
-        return .None
-    }
+    if 2.0f64 * radius * sine * sine > 0.85f64 * sampled.error { return .None }
     let tri = triangulate_planar(chart.uv.view_of(), chart.ends.view_of(), mut sampled.planar_work)?
     if !developed_refine(chart.uv.view_of(), mut tri, span, mut sampled.planar_work) {
         return .None
     }
     for index in mut tri { index = chart.indices[index.to_u64()] }
-    if !same_sense {
-        for t in 0..(tri.len() / 3u64) { tri.swap(3u64 * t + 1u64, 3u64 * t + 2u64) }
+    for t in 0..(tri.len() / 3u64) {
+        if !same_sense { tri.swap(3u64 * t + 1u64, 3u64 * t + 2u64) }
+        let i = tri[3u64 * t].to_u64()
+        let j = tri[3u64 * t + 1u64].to_u64()
+        let k = tri[3u64 * t + 2u64].to_u64()
+        let a = sampled.points[boundary.ids[i].to_u64()]
+        let b = sampled.points[boundary.ids[j].to_u64()]
+        let c = sampled.points[boundary.ids[k].to_u64()]
+        let area = b.sub(a).cross(c.sub(a))
+        if !(area.dot(normals[i]) > 0.0f64 && area.dot(normals[j]) > 0.0f64 && area.dot(normals[k]) > 0.0f64) {
+            return .None
+        }
     }
     .Some(FaceFacets { normals, triangles: move tri })
 }
