@@ -115,7 +115,7 @@ priv struct AnnularCuts {
 
 /// Certify a single winding of disjoint, equal tangent bores around a concentric hole.
 /// Each radial cut runs only from a bore's inward antipode to the central hole. Bound the
-/// corresponding rim interval by the bore's transverse extrema to separate the two arcs.
+/// first rim chord's radial drop to keep it outside the discretized bore at the tangency.
 priv fn annular_cuts(
     m: typeo_core.BRepModel,
     faces: [typeo_core.FaceId],
@@ -139,7 +139,9 @@ priv fn annular_cuts(
     let radius = planar_arc(m, plane, uses[offset])?.radius
     let outside = planar_arc(m, plane, uses[offset + 1u64])?.radius
     if outside <= 2.0f64 * radius + core.radius + INTERSECTION_CHORD_TOL_MM { return .None }
-    let reach = (outside * outside - radius * radius).sqrt()
+    let h = INTERSECTION_CHORD_TOL_MM
+    let side = std.f64.min(radius, (h * (2.0f64 * outside - h)).sqrt())
+    let reach = (outside * outside - side * side).sqrt()
     if !reach.is_finite() { return .None }
     let first = 0u64
     let closest = std.f64.TAU
@@ -168,8 +170,8 @@ priv fn annular_cuts(
         cuts.push(AnnularCut {
             bore: hole, rim: arc, bore_other: opposite_loop(m, faces, outer, hole)?, rim_other: opposite_loop(m, faces, outer, arc)?,
             radial: u, on_core, on_bore: bore.center.sub(u.scale(radius)),
-            rim_start: rim.center.add(u.scale(reach)).add(rim.axis.cross(u).scale(radius)),
-            rim_end: rim.center.add(v.scale(reach)).sub(rim.axis.cross(v).scale(radius)),
+            rim_start: rim.center.add(u.scale(reach)).add(rim.axis.cross(u).scale(side)),
+            rim_end: rim.center.add(v.scale(reach)).sub(rim.axis.cross(v).scale(side)),
         })
     }
     if (sweep - std.f64.TAU).abs() > 1.0e-9f64 { return .None }
