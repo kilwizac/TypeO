@@ -1,0 +1,67 @@
+namespace typeo_sw
+
+priv fn annotate_configurations(
+    archive: typeo_core.ContainerArchive,
+    mut configs: Vec<ConfigInfo>,
+    active: Option<str>,
+    info_props: [typeo_core.CustomProperty],
+    unqualified_mass: Option<MassProperties>,
+    blobs: [ExtractedParasolid],
+    mut diag: typeo_core.DiagnosticLog,
+) {
+    if configs.is_empty() { return }
+    let slots: std.SecureMap<u32, u64> = config_slot_map()
+    let counts: std.SecureMap<str, u64> = sw_secure_map()
+    for blob in blobs {
+        let n = counts.get_cloned_str(blob.config_name) ?? 0u64
+        counts.insert(blob.config_name.clone(), n + 1u64)
+    }
+    for i in 0..configs.len() {
+        slots.insert(configs[i].index, i)
+        configs[i].active = active is .Some(name) && configs[i].name == name
+        configs[i].parasolid_blob_count = counts.get_cloned_str(configs[i].name) ?? 0u64
+    }
+    let indexed = "sw-massprop-config-"
+    let has_mass: Vec<bool> = Vec.filled(configs.len(), false)
+    for prop in info_props {
+        let key = typeo_core.ascii_lower(prop.name)
+        if !key.starts_with(indexed) { continue }
+        let .Some((slot, end)) = parse_leading_u32(key, indexed.len()) else { continue }
+        if end != key.len() { continue }
+        let .Some(i) = slots.get_cloned(slot) else { continue }
+        if has_mass[i] {
+            configs[i].mass_properties = .None
+            diag.warn("sw.duplicate_mass_properties", "ambiguous saved mass properties for configuration $slot")
+            continue
+        }
+        has_mass[i] = true
+        configs[i].mass_properties = parse_cached_mass(prop.value.display_text())
+        if configs[i].mass_properties is .None {
+            diag.warn("sw.invalid_mass_properties", "invalid saved mass properties for configuration $slot")
+        }
+    }
+    if configs.len() == 1u64 && !has_mass[0] {
+        configs[0].mass_properties = unqualified_mass.clone()
+    }
+
+    let stream = "swXmlContents/Features"
+    let .Some(bytes) = archive.get_bytes_ci(stream) else { return }
+    let features = parse_xml(stream, bytes) ?? {
+        diag.push(typeo_core.Diagnostic.warn("sw.feature_status_unavailable", "could not read saved rebuild flags").with_stream(stream))
+        return
+    }
+    for id in features.find_all_local_ci("swConfiguration") {
+        let .Some(node) = features.node_view(id) else { continue }
+        let .Some(num) = node.attr_local_ci("swID") else { continue }
+        let slot = std.num.parse_u32(num) ?? continue
+        let .Some(i) = slots.get_cloned(slot) else { continue }
+        let .Some(name) = node.attr_local_ci("swName") else { continue }
+        if configs[i].name != name { continue }
+        let .Some(status) = node.attr_local_ci("swConfigurationNeedsUpdate") else { continue }
+        if typeo_core.str_eq_ascii_ci(status, "YES") {
+            configs[i].needs_update = .Some(true)
+        } else if typeo_core.str_eq_ascii_ci(status, "NO") && configs[i].needs_update is .None {
+            configs[i].needs_update = .Some(false)
+        }
+    }
+}

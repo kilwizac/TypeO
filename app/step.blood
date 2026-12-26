@@ -167,6 +167,11 @@ priv fn decode_part(
     }
     if part.configuration is .None { part.configuration = doc.meta.active_configuration.clone() }
     if part.configuration is .None { part.configuration = .Some(doc.parasolid_blobs[0].config_name.clone()) }
+    for cfg in doc.configuration_details {
+        if part.configuration is .Some(name) && name == cfg.name && cfg.needs_update == .Some(true) {
+            diag.warn("step.saved_part_needs_update", "using saved bodies for '$name'; SOLIDWORKS marks this part configuration for rebuild")
+        }
+    }
     let model = try {
         decode_active_configuration(doc, mut diag, part.configuration)?
     } catch {

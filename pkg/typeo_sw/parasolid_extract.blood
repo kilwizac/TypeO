@@ -236,6 +236,7 @@ pub fn extract_parasolid_blobs_with_limit(
 ) -> Vec<ExtractedParasolid> {
     let all_blobs: Vec<ExtractedParasolid> = []
     let visited_streams: std.SecureMap<str, u8> = sw_secure_map()
+    let slots: std.SecureMap<u32, u64> = config_slot_map()
     let budget = TransmitBudget { remaining: max_out }
 
     // Report GhostPartition streams transparently without extracting them as active geometry
@@ -248,11 +249,10 @@ pub fn extract_parasolid_blobs_with_limit(
         }
     }
 
-    for cfg in configs {
-        let slot = match cfg.source_index {
-            .Some(si) => si,
-            .None => cfg.index,
-        }
+    for i in 0..configs.len() {
+        let cfg = configs[i]
+        let slot = cfg.source_index ?? cfg.index
+        if !slots.contains(slot) { slots.insert(slot, i) }
         let cfg_found: u64 = 0u64
 
         // Primary: Config-<slot>-Partition
@@ -314,16 +314,24 @@ pub fn extract_parasolid_blobs_with_limit(
         if visited_streams.contains_str(low) { continue }
         if archive.get_bytes(entry.path) is .Some(bs) {
             visited_streams.insert(low, 1u8)
-            let cname = if parse_config_index_from_path(entry.path) is .Some(idx) {
-                for cfg in configs {
-                    if (cfg.source_index ?? cfg.index) == idx { break cfg.name.clone() }
-                } else {
-                    "Config-${idx}"
+            let slot = parse_config_index_from_path(entry.path)
+            let blobs = if configs.is_empty() {
+                let name = if slot is .Some(idx) { "Config-$idx" } else { "Default" }
+                extract_with_budget(entry.path, name, bs, mut budget, mut diag)
+            } else if slot is .Some(idx) {
+                let .Some(i) = slots.get_cloned(idx) else {
+                    diag.push(typeo_core.Diagnostic.info("sw.unlisted_configuration", "ignored geometry for unlisted slot $idx")
+                        .with_stream(entry.path.clone()))
+                    continue
                 }
+                extract_with_budget(entry.path, configs[i].name, bs, mut budget, mut diag)
+            } else if configs.len() == 1u64 {
+                extract_with_budget(entry.path, configs[0].name, bs, mut budget, mut diag)
             } else {
-                "Default"
+                diag.push(typeo_core.Diagnostic.warn("sw.parasolid_unassigned", "cannot associate unindexed body with a configuration")
+                    .with_stream(entry.path.clone()))
+                continue
             }
-            let blobs = extract_with_budget(entry.path, cname, bs, mut budget, mut diag)
             if budget.failed { return [] }
             all_blobs.append_move(move blobs)
         }

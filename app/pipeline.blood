@@ -15,6 +15,7 @@ pub struct InspectReport {
     pub parasolid_blob_count: u64
     pub parasolid_sources: Vec<str>
     pub parasolid_configurations: Vec<str>
+    pub configuration_details: Vec<typeo_sw.ConfigInfo> = []
 }
 
 /// JSON report emitted by `typeo streams --json`.
@@ -178,6 +179,7 @@ pub fn build_inspect_report(file_path: str, doc: typeo_sw.SwDocument) -> Inspect
         parasolid_blob_count: doc.parasolid_blobs.len(),
         parasolid_sources: move sources,
         parasolid_configurations: move configs,
+        configuration_details: doc.configuration_details.clone(),
     }
 }
 
@@ -320,6 +322,15 @@ pub fn format_inspect_human(r: InspectReport) -> str {
     if !r.meta.configurations.is_empty() {
         let cfgs = std.text.join(r.meta.configurations, ", ")
         out.push_str("Configurations: $cfgs\n")
+    }
+    for cfg in r.configuration_details {
+        if !cfg.active { continue }
+        if cfg.needs_update == .Some(true) { out.push_str("Rebuild:        required for saved configuration\n") }
+        if cfg.mass_properties is .Some(m) {
+            out.push_str("Saved mass:     ${m.mass_kg} kg (cached)\n")
+            out.push_str("Saved volume:   ${m.volume_m3} m^3, area: ${m.surface_area_m2} m^2\n")
+            out.push_str("Saved centroid: (${m.cog.x}, ${m.cog.y}, ${m.cog.z}) m\n")
+        }
     }
     out.push_str("Streams:        ${r.meta.stream_count}\n")
     if r.meta.has_thumbnail {
