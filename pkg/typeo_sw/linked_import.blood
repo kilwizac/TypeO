@@ -1,0 +1,70 @@
+namespace typeo_sw
+
+priv fn single_element(doc: XmlDoc, tag: str) -> Option<view XmlNode> {
+    let ids = doc.find_all_local(tag)
+    if ids.len() != 1u64 { return .None }
+    doc.node_view(ids[0])
+}
+
+priv fn has_attribute(node: XmlNode, name: str, value: str) -> bool {
+    node.attr_local(name) is .Some(actual) && actual == value
+}
+
+/// Returns a label for validating the saved import record, never a path to open on disk.
+pub fn linked_import_label(archive: typeo_core.ContainerArchive, configuration: ConfigInfo) -> Option<str> {
+    if !configuration.active || configuration.needs_update != .Some(false) { return .None }
+    let .Some(mass) = configuration.mass_properties else { return .None }
+    if mass.volume_m3 <= 0.0f64 || mass.surface_area_m2 <= 0.0f64 { return .None }
+    let features_path = "swXmlContents/Features"
+    let keywords_path = "swXmlContents/KeyWords"
+    let .Some(data) = archive.get_bytes_ci(features_path) else { return .None }
+    if data.find(0u64, data.len(), b"swImportedPath") >= data.len() { return .None }
+    let features = parse_xml(features_path, data) ?? return .None
+    let .Some(file) = single_element(features, "swFile") else { return .None }
+    let .Some(model) = single_element(features, "swModel") else { return .None }
+    let .Some(config) = single_element(features, "swConfiguration") else { return .None }
+    let .Some(file_id) = file.attr_local("id") else { return .None }
+    let .Some(model_id) = model.attr_local("id") else { return .None }
+    let .Some(source) = file.attr_local("swImportedPath") else { return .None }
+    if source.is_empty() || source.len() > 1024u64 || file_id.is_empty() || model_id.is_empty() { return .None }
+    let label = source.to_owned()
+    if !has_attribute(file, "swDocType", "PART") || !has_attribute(model, "swFileRef", file_id)
+        || !has_attribute(model, "swImportedName", path_stem(label))
+        || !has_attribute(model, "swConfigurationName", configuration.name)
+        || !has_attribute(model, "swConfigurationId", "${configuration.index}")
+        || !has_attribute(config, "swModelRef", model_id)
+        || !has_attribute(config, "swMostRecentConfiguration", "YES") { return .None }
+    let .Some(kw) = archive.get_bytes_ci(keywords_path) else { return .None }
+    let keywords = parse_xml(keywords_path, kw) ?? return .None
+    let found = false
+    for id in keywords.find_all_local("Feature") {
+        let .Some(node) = keywords.node_view(id) else { continue }
+        if !has_attribute(node, "Type", "Multi_CAD_Imported") { continue }
+        if found || !has_attribute(node, "Name", path_basename(label)) { return .None }
+        found = true
+    }
+    if found { .Some(move label) } else { .None }
+}
+
+/// Verifies the linked source string and import ID map on either side of a unique saved part transmit.
+pub fn linked_import_blob(
+    archive: typeo_core.ContainerArchive, configuration: ConfigInfo, label: str,
+    max_out: u64, mut diag: typeo_core.DiagnosticLog,
+) -> Option<ExtractedParasolid> {
+    let path = "Contents/Config-${configuration.index}-ResolvedFeatures"
+    let .Some(raw) = archive.get_bytes_ci(path) else { return .None }
+    let marker = raw.find(0u64, raw.len(), PARASOLID_BLOB_GUID)
+    if marker >= raw.len() || marker < 18u64 { return .None }
+    let units = std.utf16.utf8_to_utf16(label)
+    if units.len() > 254u64 || units.len() * 2u64 > marker - 18u64 { return .None }
+    let offset = marker - 18u64 - units.len() * 2u64
+    let .Some((saved, after)) = read_mfc_utf16_at(raw, offset) else { return .None }
+    if saved != label || after + 14u64 != marker { return .None }
+    let end = marker + std.bytes.load_u32_le(raw, marker - 4u64).to_u64()
+    let id_map = b"mbBodyImportIDMaps_c"
+    if end + 14u64 + id_map.len() > raw.len() || !raw[end + 14u64..end + 14u64 + id_map.len()].eq(id_map) { return .None }
+    if raw.find(marker + 16u64, raw.len(), PARASOLID_BLOB_GUID) < raw.len() { return .None }
+    let blobs = extract_parasolid_from_stream(path, configuration.name, raw[marker - 4u64..end], max_out, mut diag)
+    if blobs.len() != 1u64 { return .None }
+    .Some(blobs.pop() ?? return .None)
+}

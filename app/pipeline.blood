@@ -50,7 +50,46 @@ pub fn load_sw_from_bytes(
         archive.diagnostics.push(d.clone())
     }
     let doc = typeo_sw.parse_document_with_options(archive, ole_props.view_of(), path_hint, options)
+    if options.need_parasolid { recover_linked_import(bytes, archive, mut doc)? }
     LoadedSw { archive: move archive, doc: move doc }
+}
+
+priv fn recover_linked_import(
+    bytes: [u8], archive: typeo_core.ContainerArchive, mut doc: typeo_sw.SwDocument,
+) fails { typeo_core.ContainerError } {
+    if !(doc.meta.file_kind is .Part) || doc.configuration_details.len() != 1u64
+        || doc.parasolid_blobs.len() != 1u64 || doc.diagnostics.has_errors() { return }
+    let cfg = doc.configuration_details[0]
+    let primary = doc.parasolid_blobs[0]
+    if primary.source_stream != "Contents/Config-${cfg.index}-Partition" || primary.config_name != cfg.name { return }
+    let .Some(label) = typeo_sw.linked_import_label(archive, cfg) else { return }
+    let partition = typeo_parasolid.parse_xt(primary.bytes.view_of()) ?? return
+    if !(partition.header.transmit_kind is .Partition) || partition.diagnostics.has_errors() { return }
+    for kind in [typeo_parasolid.NT_ASSEMBLY, typeo_parasolid.NT_BODY, typeo_parasolid.NT_SHELL, typeo_parasolid.NT_FACE, typeo_parasolid.NT_EDGE] {
+        if !partition.nodes_of_type(kind).is_empty() { return }
+    }
+    let limit = typeo_sw.PARASOLID_MAX_OUT - primary.bytes.len()
+    let diag = typeo_core.DiagnosticLog.new()
+    let linked = if archive.get_bytes_ci("Contents/Config-${cfg.index}-ResolvedFeatures") is .Some(_) {
+        typeo_sw.linked_import_blob(archive, cfg, label, limit, mut diag)
+    } else {
+        let extra = typeo_container.open_container_filtered(bytes, .ResolvedImport { slot: cfg.index })?
+        if !extra.diagnostics.is_empty() { return }
+        typeo_sw.linked_import_blob(extra, cfg, label, limit, mut diag)
+    }
+    let .Some(blob) = move linked else { return }
+    if !diag.is_empty() { return }
+    let imported = typeo_parasolid.parse_xt(blob.bytes.view_of()) ?? return
+    if !(imported.header.transmit_kind is .Part) || imported.nodes_of_type(typeo_parasolid.NT_BODY).len() != 1u64 { return }
+    let model = typeo_parasolid.xt_to_brep(imported) ?? return
+    if model.diagnostics.has_errors() || model.bodies.len() != 1u64 || !(model.bodies[0].kind is .Solid)
+        || model.shells.is_empty() || model.faces.is_empty() || model.validate().has_errors() { return }
+    for shell in model.shells { if !shell.closed { return } }
+    let notice = typeo_core.Diagnostic.info("sw.linked_import", "used the saved linked import body because the active partition is empty")
+        .with_stream(blob.source_stream.clone())
+    doc.diagnostics.push(notice.clone())
+    doc.meta.diagnostics.push(move notice)
+    let _ = std.mem.replace(mut doc.parasolid_blobs[0], move blob)
 }
 
 /// Closes a linear [[std.ReadMap]] on scope exit, swallowing expected unmap errors.
