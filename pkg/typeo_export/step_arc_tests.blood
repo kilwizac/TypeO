@@ -1,0 +1,76 @@
+namespace typeo_export
+
+priv fn arc_strip(inner_radius: f64, major: bool) -> typeo_core.BRepModel {
+    let m = typeo_core.BRepModel.new(true)
+    let a = typeo_core.Vec3.new(0.6f64, -0.8f64, 0.0f64)
+    let b = typeo_core.Vec3.new(-0.6f64, -0.8f64, 0.0f64)
+    let oa = m.add_vertex(typeo_core.Vertex { point: a.scale(5.0f64) })
+    let ob = m.add_vertex(typeo_core.Vertex { point: b.scale(5.0f64) })
+    let ia = m.add_vertex(typeo_core.Vertex { point: a.scale(inner_radius) })
+    let ib = m.add_vertex(typeo_core.Vertex { point: b.scale(inner_radius) })
+    let frame = typeo_core.Axis2Placement3D.standard()
+    let outer = m.add_curve_3d(.Circle { frame: frame.clone(), radius: 5.0f64 })
+    let inner = m.add_curve_3d(.Circle { frame: frame.clone(), radius: inner_radius })
+    let e0 = m.add_edge(typeo_core.Edge { curve: .Some(outer), start_vertex: oa, end_vertex: ob, same_sense: major })
+    let e1 = m.add_edge(typeo_core.Edge { start_vertex: ob, end_vertex: ib })
+    let e2 = m.add_edge(typeo_core.Edge { curve: .Some(inner), start_vertex: ia, end_vertex: ib, same_sense: major })
+    let e3 = m.add_edge(typeo_core.Edge { start_vertex: ia, end_vertex: oa })
+    let rim = m.add_loop(typeo_core.Loop { coedges: [
+        typeo_core.CoEdge { edge: e0 }, typeo_core.CoEdge { edge: e1 },
+        typeo_core.CoEdge { edge: e2, forward: false }, typeo_core.CoEdge { edge: e3 },
+    ] })
+    let plane = m.add_surface(.Plane { frame: frame.clone() })
+    let f0 = m.add_face(typeo_core.Face { surface: plane, loops: [rim] })
+    let top_a = m.add_vertex(typeo_core.Vertex { point: a.scale(5.0f64).add(typeo_core.VEC3_Z) })
+    let top_b = m.add_vertex(typeo_core.Vertex { point: b.scale(5.0f64).add(typeo_core.VEC3_Z) })
+    let top = m.add_curve_3d(.Circle { frame: typeo_core.Axis2Placement3D { origin: typeo_core.VEC3_Z }, radius: 5.0f64 })
+    let e4 = m.add_edge(typeo_core.Edge { start_vertex: oa, end_vertex: top_a })
+    let e5 = m.add_edge(typeo_core.Edge { curve: .Some(top), start_vertex: top_a, end_vertex: top_b, same_sense: major })
+    let e6 = m.add_edge(typeo_core.Edge { start_vertex: top_b, end_vertex: ob })
+    let wall = m.add_loop(typeo_core.Loop { coedges: [
+        typeo_core.CoEdge { edge: e0, forward: false }, typeo_core.CoEdge { edge: e4 },
+        typeo_core.CoEdge { edge: e5 }, typeo_core.CoEdge { edge: e6 },
+    ] })
+    let cylinder = m.add_surface(.Cylinder { frame, radius: 5.0f64 })
+    let f1 = m.add_face(typeo_core.Face { surface: cylinder, loops: [wall], same_sense: false })
+    let sh = m.add_shell(typeo_core.Shell { closed: false, faces: [f1, f0] })
+    let _ = m.add_body(typeo_core.BRepBody { name: "Strip", kind: .Sheet, shells: [sh] })
+    m
+}
+
+test "STEP bisects concentric major arcs on narrow planar strips and shares the pair with reversed neighboring uses" {
+    let model = arc_strip(4.999f64, true)
+    for scale in [1.0f64, -1.0f64] {
+        model.bodies[0].transform = typeo_core.Mat4.scale_xyz(1.0f64, scale, 1.0f64)
+        let out = export_step(model, StepOptions.default())?
+        let _ = check_step_structure(out)
+        assert std.text.count(out, "=CIRCLE(") == 3u64
+        assert std.text.count(out, "=VERTEX_POINT(") == 8u64
+        assert std.text.count(out, "=EDGE_CURVE(") == 9u64
+        assert std.text.count(out, "=ORIENTED_EDGE(") == 11u64
+        let mid = if scale > 0.0f64 { "(0.0,5.0,0.0)" } else { "(0.0,-5.0,0.0)" }
+        assert std.text.count(out, mid) == 1u64
+        let shared: Vec<str> = []
+        for line in out.lines() {
+            if line.contains("=EDGE_CURVE(") && shared.len() < 2u64 {
+                let prefix: view str = line[0u64..(line.find("=") ?? 0u64)]
+                shared.push(prefix.to_owned())
+            }
+        }
+        for id in shared {
+            assert std.text.count(out, "=ORIENTED_EDGE('',*,*,$id,.T.)") == 1u64
+            assert std.text.count(out, "=ORIENTED_EDGE('',*,*,$id,.F.)") == 1u64
+        }
+    }
+}
+
+test "STEP leaves broad strips, minor arcs and full circles unsplit" {
+    for (r, major) in [(4.0f64, true), (4.999f64, false)] {
+        let model = arc_strip(r, major)
+        let out = export_step(model, StepOptions.default())?
+        assert std.text.count(out, "=EDGE_CURVE(") == 7u64
+        assert std.text.count(out, "=VERTEX_POINT(") == 6u64
+    }
+    let cylinder = export_step(make_cylinder_r20_h60(), StepOptions.default())?
+    assert std.text.count(cylinder, "=EDGE_CURVE(") == 2u64
+}

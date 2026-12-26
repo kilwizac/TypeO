@@ -1431,6 +1431,91 @@ priv fn revolution_enclosed_pole(
     }
 }
 
+priv struct MajorArc {
+    priv origin: typeo_core.Vec3
+    priv radius: f64
+    priv axis: typeo_core.Vec3
+    priv midpoint: typeo_core.Vec3
+}
+
+priv fn major_arc(model: typeo_core.BRepModel, ei: u64) -> Option<MajorArc> {
+    let edge = model.edges[ei]
+    let .Some(cid) = edge.curve else { return .None }
+    let .Some(ci) = peek_curve3d_index(model, cid.to_u64()) else { return .None }
+    let .Circle { frame, radius } = model.curves_3d[ci] else { return .None }
+    let .Some(axis) = frame.axis.normalize() else { return .None }
+    let start = model.vertices[edge.start_vertex.to_u64()].point.sub(frame.origin)
+    let end = model.vertices[edge.end_vertex.to_u64()].point.sub(frame.origin)
+    let .Some(a) = start.sub(axis.scale(start.dot(axis))).normalize() else { return .None }
+    let .Some(b) = end.sub(axis.scale(end.dot(axis))).normalize() else { return .None }
+    let directed_axis = if edge.same_sense { axis } else { axis.neg() }
+    if a.cross(b).dot(directed_axis) >= -1.0e-8f64 { return .None }
+    let .Some(bisector) = a.add(b).normalize() else { return .None }
+    .Some(MajorArc {
+        origin: frame.origin, radius, axis: directed_axis,
+        midpoint: frame.origin.sub(bisector.scale(radius)),
+    })
+}
+
+priv fn thin_annular_arc_splits(model: typeo_core.BRepModel) -> Vec<bool> {
+    let split: Vec<bool> = Vec.filled(model.edges.len(), false)
+    for face in model.faces {
+        let .Some(si) = peek_surface_index(model, face.surface.to_u64()) else { continue }
+        if !(model.surfaces[si] is .Plane { .. }) { continue }
+        for lid in face.loops {
+            let uses = model.loops[lid.to_u64()].coedges.view_of()
+            if uses.len() != 4u64 { continue }
+            for i in 0..2u64 {
+                let left = uses[i]
+                let right = uses[i + 2u64]
+                let .Some(a) = major_arc(model, left.edge.to_u64()) else { continue }
+                let .Some(b) = major_arc(model, right.edge.to_u64()) else { continue }
+                let gap = (a.radius - b.radius).abs()
+                if gap <= 0.0f64 || gap > 0.001f64 * std.f64.min(a.radius, b.radius) { continue }
+                if a.origin.dist(b.origin) > 1.0e-8f64 * a.radius { continue }
+                let orientation = if left.forward == right.forward { -1.0f64 } else { 1.0f64 }
+                if orientation * a.axis.dot(b.axis) < 1.0f64 - 1.0e-10f64 { continue }
+                split[left.edge.to_u64()] = true
+                split[right.edge.to_u64()] = true
+            }
+        }
+    }
+    split
+}
+
+priv fn emit_vertex_point(mut w: StepWriter, point: typeo_core.Vec3) -> u64 fails { typeo_core.ExportError } {
+    let cp = emit_cartesian_point(mut w, "", point)?
+    let vp = w.begin_entity("VERTEX_POINT('',")
+    w.push_ref(cp)
+    w.buf.push_byte(')')
+    w.end_entity()
+    vp
+}
+
+priv fn emit_edge_curve(mut w: StepWriter, start: u64, end: u64, curve: u64, sense: bool) -> u64 {
+    let ec = w.begin_entity("EDGE_CURVE('',")
+    w.push_ref(start)
+    w.buf.push_byte(',')
+    w.push_ref(end)
+    w.buf.push_byte(',')
+    w.push_ref(curve)
+    w.buf.push_byte(',')
+    w.buf.push_str(step_bool(sense))
+    w.buf.push_byte(')')
+    w.end_entity()
+    ec
+}
+
+priv fn emit_oriented_edge(mut w: StepWriter, ec: u64, forward: bool) -> u64 {
+    let oe = w.begin_entity("ORIENTED_EDGE('',*,*,")
+    w.push_ref(ec)
+    w.buf.push_byte(',')
+    w.buf.push_str(step_bool(forward))
+    w.buf.push_byte(')')
+    w.end_entity()
+    oe
+}
+
 /// Emits all bodies, shells, faces, loops, edges, vertices, surfaces, curves, and color styles
 /// for `model`, sharing emitted `VERTEX_POINT`, `EDGE_CURVE`, and `SURFACE` entities within each body.
 priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> EmittedBodies fails { typeo_core.ExportError } {
@@ -1441,7 +1526,8 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
     // Allocate vertex/edge/surface STEP ID caches ONCE and reuse across bodies via generation stamps.
     let vtx_step: Vec<u64> = Vec.filled(model.vertices.len(), 0u64)
     let vtx_gen: Vec<u32> = Vec.filled(model.vertices.len(), 0u32)
-    let edge_step: Vec<u64> = Vec.filled(model.edges.len(), 0u64)
+    let split = thin_annular_arc_splits(model)
+    let edge_step: Vec<(u64, u64)> = Vec.filled(model.edges.len(), (0u64, 0u64))
     let edge_gen: Vec<u32> = Vec.filled(model.edges.len(), 0u32)
     let surf_step: Vec<u64> = Vec.filled(model.surfaces.len(), 0u64)
     let surf_gen: Vec<u32> = Vec.filled(model.surfaces.len(), 0u32)
@@ -1470,9 +1556,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                     let oe_ids: Vec<u64> = Vec.with_capacity(model.loops[li].coedges.len())
                     for ce in model.loops[li].coedges {
                         let ei = ce.edge.to_u64()
-                        let ec_id = if edge_gen[ei] == body_gen {
-                            edge_step[ei]
-                        } else {
+                        if edge_gen[ei] != body_gen {
                             let e = model.edges[ei]
                             let sv_i = e.start_vertex.to_u64()
                             let ev_i = e.end_vertex.to_u64()
@@ -1481,11 +1565,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                             let sv_step = if vtx_gen[sv_i] == body_gen {
                                 vtx_step[sv_i]
                             } else {
-                                let cp = emit_cartesian_point(mut w, "", sv_pt)?
-                                let vp = w.begin_entity("VERTEX_POINT('',")
-                                w.push_ref(cp)
-                                w.buf.push_byte(')')
-                                w.end_entity()
+                                let vp = emit_vertex_point(mut w, sv_pt)?
                                 vtx_step[sv_i] = vp
                                 vtx_gen[sv_i] = body_gen
                                 vp
@@ -1493,11 +1573,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                             let ev_step = if vtx_gen[ev_i] == body_gen {
                                 vtx_step[ev_i]
                             } else {
-                                let cp = emit_cartesian_point(mut w, "", ev_pt)?
-                                let vp = w.begin_entity("VERTEX_POINT('',")
-                                w.push_ref(cp)
-                                w.buf.push_byte(')')
-                                w.end_entity()
+                                let vp = emit_vertex_point(mut w, ev_pt)?
                                 vtx_step[ev_i] = vp
                                 vtx_gen[ev_i] = body_gen
                                 vp
@@ -1508,28 +1584,21 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                                 .None => false,
                             }
                             let ec_sense = if flip_ec { !e.same_sense } else { e.same_sense }
-                            let ec = w.begin_entity("EDGE_CURVE('',")
-                            w.push_ref(sv_step)
-                            w.buf.push_byte(',')
-                            w.push_ref(ev_step)
-                            w.buf.push_byte(',')
-                            w.push_ref(c_step)
-                            w.buf.push_byte(',')
-                            w.buf.push_str(step_bool(ec_sense))
-                            w.buf.push_byte(')')
-                            w.end_entity()
-                            edge_step[ei] = ec
+                            if split[ei] && major_arc(model, ei) is .Some(arc) {
+                                let mid = emit_vertex_point(mut w, transform_point_mm(body_mat, body_is_id, scale, arc.midpoint))?
+                                let first = emit_edge_curve(mut w, sv_step, mid, c_step, ec_sense)
+                                let second = emit_edge_curve(mut w, mid, ev_step, c_step, ec_sense)
+                                edge_step[ei] = (first, second)
+                            } else {
+                                edge_step[ei] = (emit_edge_curve(mut w, sv_step, ev_step, c_step, ec_sense), 0u64)
+                            }
                             edge_gen[ei] = body_gen
-                            ec
                         }
+                        let (first, second) = edge_step[ei]
                         let oe_fwd = if body_reflected { !ce.forward } else { ce.forward }
-                        let oe = w.begin_entity("ORIENTED_EDGE('',*,*,")
-                        w.push_ref(ec_id)
-                        w.buf.push_byte(',')
-                        w.buf.push_str(step_bool(oe_fwd))
-                        w.buf.push_byte(')')
-                        w.end_entity()
-                        oe_ids.push(oe)
+                        if second != 0u64 && !ce.forward { oe_ids.push(emit_oriented_edge(mut w, second, oe_fwd)) }
+                        oe_ids.push(emit_oriented_edge(mut w, first, oe_fwd))
+                        if second != 0u64 && ce.forward { oe_ids.push(emit_oriented_edge(mut w, second, oe_fwd)) }
                     }
                     if body_reflected {
                         oe_ids.reverse()
@@ -1555,11 +1624,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                 }
                 if revolution_enclosed_pole(model, fi) is .Some(pole_pt) {
                     let pole_mm = transform_point_mm(body_mat, body_is_id, scale, pole_pt)
-                    let cp_pole = emit_cartesian_point(mut w, "", pole_mm)?
-                    let vp_pole = w.begin_entity("VERTEX_POINT('',")
-                    w.push_ref(cp_pole)
-                    w.buf.push_byte(')')
-                    w.end_entity()
+                    let vp_pole = emit_vertex_point(mut w, pole_mm)?
                     let vl_pole = w.begin_entity("VERTEX_LOOP('',")
                     w.push_ref(vp_pole)
                     w.buf.push_byte(')')
