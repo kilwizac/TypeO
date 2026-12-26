@@ -189,6 +189,29 @@ pub fn Mat4.translation(t: Vec3) -> Mat4 {
     }
 }
 
+pub fn Mat4.scaled_translation(mat: Mat4, factor: f64) -> Mat4 {
+    let out = mat.clone()
+    out.m[3] *= factor
+    out.m[7] *= factor
+    out.m[11] *= factor
+    out
+}
+
+pub fn Mat4.is_rigid_placement(mat: Mat4) -> bool {
+    for v in mat.m {
+        if !v.is_finite() { return false }
+    }
+    if mat.m[12] != 0.0f64 || mat.m[13] != 0.0f64 || mat.m[14] != 0.0f64 || mat.m[15] != 1.0f64 {
+        return false
+    }
+    let x = mat.transform_dir(VEC3_X)
+    let y = mat.transform_dir(VEC3_Y)
+    let z = mat.transform_dir(VEC3_Z)
+    let eps = 1.0e-8f64
+    (x.norm_sq() - 1.0f64).abs() <= eps && (y.norm_sq() - 1.0f64).abs() <= eps
+        && x.dot(y).abs() <= eps && x.cross(y).approx_eq(z, eps)
+}
+
 pub fn Mat4.scale_uniform(s: f64) -> Mat4 {
     Mat4.scale_xyz(s, s, s)
 }

@@ -1,0 +1,70 @@
+namespace typeo_export
+
+test "STEP shares part and subassembly definitions across differently placed occurrences" {
+    let parts = [StepAssemblyPart { name: "Pin", model: make_box_100x50x25() }]
+    let group = StepAssemblyGroup {
+        name: "Carriage",
+        children: [
+            StepOccurrence { component: .Part { index: 0u64 }, name: "Pin-1" },
+            StepOccurrence {
+                component: .Part { index: 0u64 },
+                name: "Pin-2",
+                placement_mm: typeo_core.Mat4.translation(typeo_core.Vec3.new(120.0f64, 0.0f64, 0.0f64)),
+            },
+        ],
+    }
+    let root = StepAssemblyGroup {
+        name: "Fixture",
+        children: [
+            StepOccurrence { component: .Assembly { index: 0u64 }, name: "Carriage-1" },
+            StepOccurrence {
+                component: .Assembly { index: 0u64 },
+                name: "Carriage-2",
+                placement_mm: typeo_core.Mat4.translation(typeo_core.Vec3.new(0.0f64, 60.0f64, 0.0f64)),
+            },
+        ],
+    }
+    let groups = [move group, move root]
+    for schema in [StepSchema.Ap214, StepSchema.Ap242] {
+        let step = export_step_hierarchy(parts, groups, StepOptions { schema, product_name: "Fixture" })?
+        let _ = check_step_structure(step)
+        assert std.text.count(step, "=PRODUCT(") == 3u64
+        assert std.text.count(step, "=MANIFOLD_SOLID_BREP(") == 1u64
+        assert std.text.count(step, "=NEXT_ASSEMBLY_USAGE_OCCURRENCE(") == 4u64
+        assert std.text.count(step, "=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(") == 4u64
+        assert step.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('4','Carriage-2',")
+        assert step.contains("CARTESIAN_POINT('',(120.0,0.0,0.0))")
+        assert step.contains("CARTESIAN_POINT('',(0.0,60.0,0.0))")
+    }
+}
+
+test "STEP rejects dangling, cyclic and detached assembly definitions" {
+    let parts = [StepAssemblyPart { name: "P", model: make_box_100x50x25() }]
+    for component in [StepComponent.Part { index: 1u64 }, StepComponent.Assembly { index: 0u64 }] {
+        let root = StepAssemblyGroup { name: "A", children: [StepOccurrence { component, name: "X" }] }
+        let result = try export_step_hierarchy(parts, [move root], StepOptions {})
+        assert result is .Err(.InvalidTopology { .. })
+    }
+    let a = StepAssemblyGroup {
+        name: "A",
+        children: [StepOccurrence { component: .Part { index: 0u64 }, name: "P" }],
+    }
+    let result = try export_step_hierarchy(parts, [a.clone(), move a], StepOptions {})
+    assert result is .Err(.InvalidTopology { .. })
+}
+
+test "STEP never normalizes a mirrored, scaled or sheared occurrence into a different rigid placement" {
+    let shear = typeo_core.Mat4.identity()
+    shear.m[1] = 0.2f64
+    for mat in [typeo_core.Mat4.scale_xyz(-1.0f64, 1.0f64, 1.0f64), typeo_core.Mat4.scale_uniform(2.0f64), move shear] {
+        let part = StepAssemblyPart { name: "A", model: make_box_100x50x25(), transform: mat.clone() }
+        let result = try export_step_assembly([move part], StepOptions {})
+        assert result is .Err(.UnsupportedGeometry { .. })
+    }
+}
+
+test "STEP uses Part 21 encoding for international product names and literal reverse solidus" {
+    let out = std.bytes.Bytes.new()
+    push_step_str(mut out, "O'Brien\\轴承 Ø𝄞\n")
+    assert out.to_str()? == "'O''Brien\\\\\\X2\\8F74627F\\X0\\ \\X2\\00D8\\X0\\\\X4\\0001D11E\\X0\\ '"
+}

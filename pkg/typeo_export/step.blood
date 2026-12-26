@@ -38,6 +38,25 @@ pub struct StepAssemblyPart {
     pub transform_in_mm: bool = true
 }
 
+@derive(Copy, Eq, Show)
+pub enum StepComponent {
+    Part { index: u64 }
+    Assembly { index: u64 }
+}
+
+@derive(Eq, Show)
+pub struct StepOccurrence {
+    pub component: StepComponent
+    pub name: str
+    pub placement_mm: typeo_core.Mat4 = typeo_core.Mat4.identity()
+}
+
+@derive(Eq, Show)
+pub struct StepAssemblyGroup {
+    pub name: str
+    pub children: Vec<StepOccurrence>
+}
+
 /// Sequential STEP Part 21 entity buffer with deterministic `#1, #2, ...` numbering.
 /// Streams directly into a pre-sized `std.bytes.Bytes` buffer and converts via zero-copy move.
 priv struct StepWriter {
@@ -112,33 +131,28 @@ priv fn StepWriter.push_real_list(mut w: StepWriter, vals: [f64]) fails { typeo_
     w.buf.push_byte(')')
 }
 
-/// Appends a STEP Part 21 single-quoted string literal with `'` escaped as `''` and control
-/// characters sanitized to spaces, using a single-slice fast path when clean.
 priv fn push_step_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('\'')
-    let n = s.len()
-    let chunk_start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b = s.byte(i)
-        if b == '\'' || b < 32u8 || b == 127u8 {
-            if i > chunk_start {
-                out.push_str_range(s, chunk_start, i - chunk_start)
-            }
-            if b == '\'' {
-                out.push_str("''")
-            } else {
-                out.push_byte(' ')
-            }
-            chunk_start = i + 1u64
+    let width = 0u64
+    for cp in s.chars() {
+        let next = if cp > 0xffffu32 { 8u64 } else if cp > 127u32 { 4u64 } else { 0u64 }
+        if width != next {
+            if width != 0u64 { out.push_str("\\X0\\") }
+            if next == 4u64 { out.push_str("\\X2\\") }
+            if next == 8u64 { out.push_str("\\X4\\") }
+            width = next
         }
-        i += 1u64
+        if width != 0u64 {
+            out.push_hex(cp.to_u64(), width, std.enc.Case.Upper)
+        } else if cp < 32u32 || cp == 127u32 {
+            out.push_byte(' ')
+        } else {
+            let b = cp.to_u8()
+            if b == '\'' || b == '\\' { out.push_byte(b) }
+            out.push_byte(b)
+        }
     }
-    if chunk_start == 0u64 {
-        out.push_str(s)
-    } else if chunk_start < n {
-        out.push_str_range(s, chunk_start, n - chunk_start)
-    }
+    if width != 0u64 { out.push_str("\\X0\\") }
     out.push_byte('\'')
 }
 
@@ -302,8 +316,13 @@ priv fn emit_axis2_from_frame(
 }
 
 /// Extracts a rigid `AXIS2_PLACEMENT_3D` from a 4x4 row-major placement transform.
-priv fn emit_axis2_from_mat4(mut w: StepWriter, name: str, mat: typeo_core.Mat4, trans_scale: f64) -> u64 fails { typeo_core.ExportError } {
-    let origin = typeo_core.Vec3.new(mat.m[3] * trans_scale, mat.m[7] * trans_scale, mat.m[11] * trans_scale)
+priv fn emit_axis2_from_mat4(mut w: StepWriter, name: str, mat: typeo_core.Mat4) -> u64 fails { typeo_core.ExportError } {
+    if !mat.is_rigid_placement() {
+        fail typeo_core.ExportError.UnsupportedGeometry {
+            detail: "assembly occurrence '$name' requires a finite, right-handed rigid placement",
+        }
+    }
+    let origin = typeo_core.Vec3.new(mat.m[3], mat.m[7], mat.m[11])
     let x_raw = typeo_core.Vec3.new(mat.m[0], mat.m[4], mat.m[8])
     let z_raw = typeo_core.Vec3.new(mat.m[2], mat.m[6], mat.m[10])
     emit_axis2(mut w, name, origin, z_raw, x_raw)?
@@ -1807,19 +1826,11 @@ priv fn estimate_step_cap(model: typeo_core.BRepModel) -> u64 {
     std.num.min<u64>(est, 64u64 * 1024u64 * 1024u64)
 }
 
-/// Exports a single [[typeo_core.BRepModel]] to ISO 10303-21 STEP (AP214 or AP242).
-pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fails { typeo_core.ExportError } {
-    validate_brep_for_step(model)?
-    let w = StepWriter.new(estimate_step_cap(model))
-    emit_step_header(mut w.buf, options)
-
-    let unc = compute_uncertainty_mm(model)
-    let ctx = emit_shared_context(mut w, options.schema, unc)?
-
+priv fn emit_product(mut w: StepWriter, name: str, ctx: StepContextIds) -> (u64, u64, u64) {
     let prod = w.begin_entity("PRODUCT(")
-    push_step_str(mut w.buf, options.product_name)
+    push_step_str(mut w.buf, name)
     w.buf.push_byte(',')
-    push_step_str(mut w.buf, options.product_name)
+    push_step_str(mut w.buf, name)
     w.buf.push_str(",'',(")
     w.push_ref(ctx.prod_ctx)
     w.buf.push_str("))")
@@ -1827,11 +1838,10 @@ pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fai
     let pdf = w.emit("PRODUCT_DEFINITION_FORMATION('','',#$prod)")
     let pd = w.emit("PRODUCT_DEFINITION('design','',#$pdf,#${ctx.pd_ctx})")
     let pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$pd)")
-    let _cat = w.emit("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$prod))")
+    (prod, pd, pds)
+}
 
-    let bodies = emit_model_bodies(mut w, model)?
-    let _ = emit_product_shape(mut w, options.product_name, pds, ctx.geom_ctx, bodies)?
-
+priv fn finish_step(move w: StepWriter, ctx: StepContextIds) -> str {
     if !w.styled_items.is_empty() {
         let _pres = w.begin_entity("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',")
         w.push_ref_list(w.styled_items.view_of())
@@ -1845,23 +1855,106 @@ pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fai
     w.buf.into_str_lossy()
 }
 
-/// Internal per-part emitted STEP handles for assembly linking (keeps zero forward references).
-priv struct EmittedPartHandle {
-    priv prod_id: u64
-    priv pd_id: u64
-    priv sr_id: u64
-    priv child_origin_ax: u64
-    priv placed_ax: u64
-    priv inst_name: str
+/// Exports a single [[typeo_core.BRepModel]] to ISO 10303-21 STEP (AP214 or AP242).
+pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fails { typeo_core.ExportError } {
+    validate_brep_for_step(model)?
+    let w = StepWriter.new(estimate_step_cap(model))
+    emit_step_header(mut w.buf, options)
+    let ctx = emit_shared_context(mut w, options.schema, compute_uncertainty_mm(model))?
+    let (prod, _, pds) = emit_product(mut w, options.product_name, ctx)
+    let _cat = w.emit("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$prod))")
+    let bodies = emit_model_bodies(mut w, model)?
+    let _ = emit_product_shape(mut w, options.product_name, pds, ctx.geom_ctx, bodies)?
+    finish_step(move w, ctx)
 }
 
-/// Exports a multi-part assembly to ISO 10303-21 STEP (AP214 or AP242) using
-/// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`, `ITEM_DEFINED_TRANSFORMATION`, and
-/// `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`.
+@derive(Copy)
+priv struct ProductHandle {
+    priv pd_id: u64
+    priv sr_id: u64
+    priv origin_ax: u64
+}
+
 pub fn export_step_assembly(parts: [StepAssemblyPart], options: StepOptions) -> str fails { typeo_core.ExportError } {
-    if parts.is_empty() {
-        fail typeo_core.ExportError.EmptyModel
+    let children: Vec<StepOccurrence> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let name = if parts[i].instance_name.is_empty() {
+            let base = if parts[i].name.is_empty() { "Part_$i" } else { parts[i].name.clone() }
+            "${base}-${i + 1u64}"
+        } else {
+            parts[i].instance_name.clone()
+        }
+        let scale = if parts[i].transform_in_mm { 1.0f64 } else { 1000.0f64 }
+        children.push(StepOccurrence {
+            component: .Part { index: i },
+            name,
+            placement_mm: parts[i].transform.scaled_translation(scale),
+        })
     }
+    let root = StepAssemblyGroup { name: options.product_name.clone(), children: move children }
+    export_step_hierarchy(parts, [move root], options)?
+}
+
+priv fn validate_hierarchy(part_count: u64, groups: [StepAssemblyGroup]) fails { typeo_core.ExportError } {
+    if part_count == 0u64 || groups.is_empty() { fail typeo_core.ExportError.EmptyModel }
+    let used: Vec<bool> = Vec.with_capacity(part_count + groups.len())
+    for _ in 0..part_count + groups.len() { used.push(false) }
+    for i in 0..groups.len() {
+        if groups[i].children.is_empty() { fail typeo_core.ExportError.EmptyModel }
+        for child in groups[i].children {
+            match child.component {
+                .Part { index } => {
+                    if index >= part_count {
+                        fail typeo_core.ExportError.InvalidTopology { detail: "unknown assembly part index $index" }
+                    }
+                    used[index] = true
+                },
+                .Assembly { index } => {
+                    if index >= i {
+                        fail typeo_core.ExportError.InvalidTopology { detail: "subassembly $index must precede group $i" }
+                    }
+                    used[part_count + index] = true
+                },
+            }
+        }
+    }
+    for i in 0..used.len() - 1u64 {
+        if !used[i] {
+            fail typeo_core.ExportError.InvalidTopology { detail: "unreferenced STEP assembly product" }
+        }
+    }
+}
+
+priv fn emit_occurrence(
+    mut w: StepWriter,
+    number: u64,
+    name: str,
+    parent: ProductHandle,
+    child: ProductHandle,
+    placed_ax: u64,
+) {
+    let nauo = w.begin_entity("NEXT_ASSEMBLY_USAGE_OCCURRENCE('")
+    w.buf.push_u64(number)
+    w.buf.push_str("',")
+    push_step_str(mut w.buf, name)
+    w.buf.push_str(",'',")
+    w.push_ref(parent.pd_id)
+    w.buf.push_byte(',')
+    w.push_ref(child.pd_id)
+    w.buf.push_str(",$)")
+    w.end_entity()
+    let nauo_pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$nauo)")
+    let idt = w.emit("ITEM_DEFINED_TRANSFORMATION('','',#${child.origin_ax},#$placed_ax)")
+    let rr = w.emit("(REPRESENTATION_RELATIONSHIP('','',#${child.sr_id},#${parent.sr_id})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$idt)SHAPE_REPRESENTATION_RELATIONSHIP())")
+    let _cdsr = w.emit("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rr,#$nauo_pds)")
+}
+
+pub fn export_step_hierarchy(
+    parts: [StepAssemblyPart],
+    groups: [StepAssemblyGroup],
+    options: StepOptions,
+) -> str fails { typeo_core.ExportError } {
+    validate_hierarchy(parts.len(), groups)?
     let max_unc = 1.0e-5f64
     let est_cap: u64 = 8192u64
     for i in 0..parts.len() {
@@ -1875,82 +1968,46 @@ pub fn export_step_assembly(parts: [StepAssemblyPart], options: StepOptions) -> 
     emit_step_header(mut w.buf, options)
     let ctx = emit_shared_context(mut w, options.schema, max_unc)?
 
-    let asm_prod = w.begin_entity("PRODUCT(")
-    push_step_str(mut w.buf, options.product_name)
-    w.buf.push_byte(',')
-    push_step_str(mut w.buf, options.product_name)
-    w.buf.push_str(",'',(")
-    w.push_ref(ctx.prod_ctx)
-    w.buf.push_str("))")
-    w.end_entity()
-    let asm_pdf = w.emit("PRODUCT_DEFINITION_FORMATION('','',#$asm_prod)")
-    let asm_pd = w.emit("PRODUCT_DEFINITION('design','',#$asm_pdf,#${ctx.pd_ctx})")
-    let asm_pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$asm_pd)")
-    let asm_origin_ax = emit_axis2_world(mut w, "")?
-
-    let all_prods: Vec<u64> = [asm_prod]
-    let asm_items: Vec<u64> = [asm_origin_ax]
-    let handles: Vec<EmittedPartHandle> = Vec.with_capacity(parts.len())
+    let all_prods: Vec<u64> = Vec.with_capacity(parts.len() + groups.len())
+    let handles: Vec<ProductHandle> = Vec.with_capacity(parts.len() + groups.len())
 
     for i in 0..parts.len() {
         let pname = if parts[i].name.len() > 0u64 { parts[i].name.clone() } else { "Part_$i" }
-        let inst = if parts[i].instance_name.len() > 0u64 { parts[i].instance_name.clone() } else { "${pname}-${i + 1u64}" }
-        let prod = w.begin_entity("PRODUCT(")
-        push_step_str(mut w.buf, pname)
-        w.buf.push_byte(',')
-        push_step_str(mut w.buf, pname)
-        w.buf.push_str(",'',(")
-        w.push_ref(ctx.prod_ctx)
-        w.buf.push_str("))")
-        w.end_entity()
-        let pdf = w.emit("PRODUCT_DEFINITION_FORMATION('','',#$prod)")
-        let pd = w.emit("PRODUCT_DEFINITION('design','',#$pdf,#${ctx.pd_ctx})")
-        let pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$pd)")
+        let (prod, pd_id, pds) = emit_product(mut w, pname, ctx)
         all_prods.push(prod)
-
         let bodies = emit_model_bodies(mut w, parts[i].model)?
-        let (sr_id, child_origin_ax) = emit_product_shape(mut w, pname, pds, ctx.geom_ctx, bodies)?
-
-        let trans_scale = if parts[i].transform_in_mm { 1.0f64 } else { 1000.0f64 }
-        let placed_ax = emit_axis2_from_mat4(mut w, inst, parts[i].transform, trans_scale)?
-        asm_items.push(placed_ax)
-        handles.push(EmittedPartHandle {
-            prod_id: prod,
-            pd_id: pd,
-            sr_id,
-            child_origin_ax,
-            placed_ax,
-            inst_name: inst,
-        })
+        let (sr_id, origin_ax) = emit_product_shape(mut w, pname, pds, ctx.geom_ctx, bodies)?
+        handles.push(ProductHandle { pd_id, sr_id, origin_ax })
     }
 
-    let asm_sr = w.begin_entity("SHAPE_REPRESENTATION(")
-    push_step_str(mut w.buf, options.product_name)
-    w.buf.push_byte(',')
-    w.push_ref_list(asm_items.view_of())
-    w.buf.push_byte(',')
-    w.push_ref(ctx.geom_ctx)
-    w.buf.push_byte(')')
-    w.end_entity()
-    let _asm_sdr = w.emit("SHAPE_DEFINITION_REPRESENTATION(#$asm_pds,#$asm_sr)")
-
-    for i in 0..handles.len() {
-        let nauo = w.begin_entity("NEXT_ASSEMBLY_USAGE_OCCURRENCE('")
-        w.buf.push_u64(i + 1u64)
-        w.buf.push_str("',")
-        push_step_str(mut w.buf, handles[i].inst_name)
-        w.buf.push_str(",'',")
-        w.push_ref(asm_pd)
+    let number = 0u64
+    for group in groups {
+        let (prod, pd_id, pds) = emit_product(mut w, group.name, ctx)
+        all_prods.push(prod)
+        let origin_ax = emit_axis2_world(mut w, "")?
+        let items: Vec<u64> = [origin_ax]
+        for occ in group.children {
+            items.push(emit_axis2_from_mat4(mut w, occ.name, occ.placement_mm)?)
+        }
+        let sr_id = w.begin_entity("SHAPE_REPRESENTATION(")
+        push_step_str(mut w.buf, group.name)
         w.buf.push_byte(',')
-        w.push_ref(handles[i].pd_id)
-        w.buf.push_str(",$)")
+        w.push_ref_list(items.view_of())
+        w.buf.push_byte(',')
+        w.push_ref(ctx.geom_ctx)
+        w.buf.push_byte(')')
         w.end_entity()
-        let nauo_pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$nauo)")
-        let idt = w.emit("ITEM_DEFINED_TRANSFORMATION('','',#${handles[i].child_origin_ax},#${handles[i].placed_ax})")
-        // Alphabetical complex entity: REPRESENTATION_RELATIONSHIP < REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION < SHAPE_REPRESENTATION_RELATIONSHIP
-        let rr = w.emit("(REPRESENTATION_RELATIONSHIP('','',#${handles[i].sr_id},#$asm_sr)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$idt)SHAPE_REPRESENTATION_RELATIONSHIP())")
-        let _cdsr = w.emit("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rr,#$nauo_pds)")
-        let _keep = handles[i].prod_id
+        let _sdr = w.emit("SHAPE_DEFINITION_REPRESENTATION(#$pds,#$sr_id)")
+        let parent = ProductHandle { pd_id, sr_id, origin_ax }
+        for i in 0..group.children.len() {
+            let slot = match group.children[i].component {
+                .Part { index } => index,
+                .Assembly { index } => parts.len() + index,
+            }
+            number += 1u64
+            emit_occurrence(mut w, number, group.children[i].name, parent, handles[slot], items[i + 1u64])
+        }
+        handles.push(parent)
     }
 
     let _cat = w.begin_entity("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',")
@@ -1958,15 +2015,5 @@ pub fn export_step_assembly(parts: [StepAssemblyPart], options: StepOptions) -> 
     w.buf.push_byte(')')
     w.end_entity()
 
-    if !w.styled_items.is_empty() {
-        let _pres = w.begin_entity("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',")
-        w.push_ref_list(w.styled_items.view_of())
-        w.buf.push_byte(',')
-        w.push_ref(ctx.geom_ctx)
-        w.buf.push_byte(')')
-        w.end_entity()
-    }
-
-    w.buf.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
-    w.buf.into_str_lossy()
+    finish_step(move w, ctx)
 }
