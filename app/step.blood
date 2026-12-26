@@ -1,0 +1,420 @@
+namespace typeo
+
+@derive(Eq, Show, std.Json)
+pub struct StepPartReport {
+    pub reference: str
+    pub configuration: Option<str>
+    pub source: Option<str>
+    pub embedded: bool = false
+    pub instances: u64 = 1u64
+    pub bodies: u64 = 0u64
+    pub solids: u64 = 0u64
+    pub faces: u64 = 0u64
+    pub edges: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StepReport {
+    pub file_path: str
+    pub configuration: Option<str> = .None
+    pub ready: bool = false
+    pub step_bytes: u64 = 0u64
+    pub part_instances: u64 = 0u64
+    pub subassembly_instances: u64 = 0u64
+    pub solid_bodies: u64 = 0u64
+    pub non_solid_bodies: u64 = 0u64
+    pub suppressed: u64 = 0u64
+    pub parts: Vec<StepPartReport> = []
+    pub diagnostics: typeo_core.DiagnosticLog = typeo_core.DiagnosticLog.new()
+}
+
+priv fn exact_options(configuration: Option<str>) -> typeo_sw.ParseOptions {
+    typeo_sw.ParseOptions {
+        need_scene: false, need_thumbnail: false, need_bom: false,
+        need_parasolid: true, assembly_configuration: configuration.clone(),
+    }
+}
+
+priv fn collect_occurrences(
+    slots: [Option<typeo_export.StepOccurrence>],
+    ids: [u32],
+) -> Vec<typeo_export.StepOccurrence> {
+    let children: Vec<typeo_export.StepOccurrence> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if slots[id.to_u64()] is .Some(occ) { children.push(occ.clone()) }
+    }
+    children
+}
+
+priv fn plan_assembly(
+    file: std.path.OsPath,
+    tree: typeo_sw.AssemblyTree,
+    archive: typeo_core.ContainerArchive,
+    selection: ExchangeSelection,
+    name: str,
+    scale: f64,
+    mut report: StepReport,
+) -> Vec<typeo_export.StepAssemblyGroup> needs { std.sys.Fs } {
+    let resolver = new_part_resolver(file, selection, mut report.diagnostics)
+    let part_ids: std.SecureMap<str, u64> = reference_map()
+    let group_ids: std.SecureMap<str, u64> = reference_map()
+    let slots: Vec<Option<typeo_export.StepOccurrence>> = Vec.with_capacity(tree.instances.len())
+    let groups: Vec<typeo_export.StepAssemblyGroup> = []
+    for inst in tree.instances {
+        if inst.suppressed {
+            report.suppressed += 1u64
+            slots.push(.None)
+            continue
+        }
+        let label = inst.occurrence_name()
+        let placement_mm = inst.transform.scaled_translation(1000.0f64 * scale)
+        if !inst.has_transform || !placement_mm.is_rigid_placement() {
+            report.diagnostics.error("assembly.invalid_placement", "'$label' has no usable right-handed rigid transform")
+        }
+        let kind = typeo_core.SwFileKind.from_path(inst.file_path)
+        let component: typeo_export.StepComponent = if !inst.children.is_empty() {
+            report.subassembly_instances += 1u64
+            let index = if group_ids.get_cloned_str(inst.model_ref) is .Some(id) {
+                id
+            } else {
+                let children = collect_occurrences(slots.view_of(), inst.children.view_of())
+                if children.is_empty() {
+                    report.diagnostics.error("assembly.empty_group", "'$label' has no exportable children")
+                }
+                let id = groups.len()
+                let group_name = typeo_sw.path_stem(inst.file_path)
+                groups.push(typeo_export.StepAssemblyGroup { name: move group_name, children: move children })
+                group_ids.insert(inst.model_ref.clone(), id)
+                id
+            }
+            .Assembly { index }
+        } else if kind is .Part {
+            report.part_instances += 1u64
+            let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.virtual_component}"
+            let index = if part_ids.get_cloned_str(key) is .Some(id) {
+                report.parts[id].instances += 1u64
+                id
+            } else {
+                let id = report.parts.len()
+                if id >= 4096u64 {
+                    report.diagnostics.error("assembly.part_limit", "more than 4096 distinct part configurations")
+                    return []
+                }
+                let (source, embedded) = resolve_part(mut resolver, inst, archive, mut report.diagnostics)
+                let configuration: Option<str> = if inst.config_name.is_empty() { .None } else { .Some(inst.config_name.clone()) }
+                report.parts.push(StepPartReport {
+                    reference: typeo_sw.path_basename(inst.file_path),
+                    configuration,
+                    source,
+                    embedded,
+                })
+                part_ids.insert(move key, id)
+                id
+            }
+            .Part { index }
+        } else {
+            report.diagnostics.error("assembly.incomplete_reference", "no part file or saved child tree for '$label'")
+            slots.push(.None)
+            continue
+        }
+        slots.push(.Some(typeo_export.StepOccurrence { name: move label, component, placement_mm: move placement_mm }))
+    }
+    let roots = collect_occurrences(slots.view_of(), tree.root_instances.view_of())
+    if roots.is_empty() || report.parts.is_empty() {
+        report.diagnostics.error("assembly.empty", "no unsuppressed part instances in '${tree.active_config_name}'")
+    }
+    groups.push(typeo_export.StepAssemblyGroup { name: name.clone(), children: move roots })
+    groups
+}
+
+priv fn exact_diagnostic(d: typeo_core.Diagnostic) -> typeo_core.Diagnostic {
+    let copy = d.clone()
+    if !(d.severity is .Warning) { return copy }
+    if d.code.starts_with("sw.parasolid_") || d.code == "sw.asm_cycle" || d.code == "sw.assembly_features"
+        || d.code == "sw.configuration_needs_update" || d.code == "PARASOLID_FACE_NO_SURFACE"
+        || d.code == "PARASOLID_SURFACE_DEPTH" || d.code == "PARASOLID_DEGENERATE_WEIGHT"
+        || (d.code.starts_with("PARASOLID_") && d.code.ends_with("_CYCLE")) {
+        copy.severity = .Error
+    } else if d.code.starts_with("modern.") && d.stream_path is .Some(stream) {
+        let path = typeo_core.ascii_lower(stream)
+        if path.contains("config-") || path.ends_with("localbodies") || path.ends_with("cmgrhdr2")
+            || path.ends_with("compinstancetree") || path.ends_with("keywords")
+            || path.starts_with("importedcomp/") || path.starts_with("virtualcomp/") {
+            copy.severity = .Error
+        }
+    }
+    copy
+}
+
+priv fn decode_part(
+    doc: typeo_sw.SwDocument,
+    scale: f64,
+    require_solids: bool,
+    mut part: StepPartReport,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<typeo_core.BRepModel> {
+    if diag.has_errors() { return .None }
+    if doc.assembly is .Some(_) || doc.meta.file_kind is .Drawing | .Assembly {
+        diag.error("step.not_part", "expected a part document containing saved geometry")
+        return .None
+    }
+    if doc.parasolid_blobs.is_empty() {
+        diag.error("parasolid.no_geometry", "no embedded Parasolid B-Rep data found")
+        return .None
+    }
+    if part.configuration is .None { part.configuration = doc.meta.active_configuration.clone() }
+    if part.configuration is .None { part.configuration = .Some(doc.parasolid_blobs[0].config_name.clone()) }
+    let model = try {
+        decode_active_configuration(doc, mut diag, part.configuration)?
+    } catch {
+        e => {
+            if !diag.has_errors() { diag.error("parasolid.decode_failed", std.text.show(e)) }
+            return .None
+        },
+    }
+    if diag.has_errors() { return .None }
+    if model.bodies.is_empty() {
+        diag.error("parasolid.empty_model", "decoded Parasolid stream(s) contained no exportable B-Rep bodies")
+        return .None
+    }
+    part.bodies = model.bodies.len()
+    part.faces = model.faces.len()
+    part.edges = model.edges.len()
+    for body in model.bodies {
+        if body.shells.is_empty() {
+            diag.error("parasolid.body_without_shell", "a body has no exportable shells")
+            return .None
+        }
+        let solid = body.kind is .Solid
+        for id in body.shells {
+            if id.to_u64() >= model.shells.len() || !model.shells[id.to_u64()].closed { solid = false }
+        }
+        if solid { part.solids += 1u64 }
+    }
+    if part.solids < part.bodies {
+        let detail = "${part.bodies - part.solids} of ${part.bodies} bodies are not closed solids"
+        if require_solids {
+            diag.error("step.non_solid_bodies", detail)
+        } else {
+            diag.warn("step.non_solid_bodies", detail)
+        }
+    }
+    if diag.has_errors() { return .None }
+    scale_brep_model(mut model, scale)
+    .Some(move model)
+}
+
+priv fn load_component(
+    archive: typeo_core.ContainerArchive,
+    part: StepPartReport,
+    mut remaining: u64,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<LoadedSw> needs { std.sys.Fs } {
+    let .Some(path) = part.source else { return .None }
+    try {
+        let bytes = std.bytes.Bytes.new()
+        let data: [u8] = if part.embedded {
+            let .Some(raw) = archive.get_bytes_ci(path) else {
+                diag.error("assembly.missing_payload", "could not extract '$path'")
+                return .None
+            }
+            raw
+        } else {
+            bytes = std.sys.Fs.read_regular_bounded_nofollow(path, remaining)?
+            bytes.view_of()
+        }
+        if data.len() > remaining {
+            diag.error("assembly.byte_limit", "assembly input exceeds the cumulative component limit")
+            return .None
+        }
+        remaining -= data.len()
+        .Some(load_sw_from_bytes(data, part.reference, typeo_container.StreamFilter.BRep, exact_options(.None))?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            diag.error("assembly.read_failed", "cannot read regular part file '$path': ${kind.message()}")
+            .None
+        },
+        e => {
+            diag.error("assembly.container_error", "cannot open '$path': ${std.text.show(e)}")
+            .None
+        },
+    }
+}
+
+priv fn assembly_step(
+    file: std.path.OsPath,
+    loaded: LoadedSw,
+    selection: ExchangeSelection,
+    opts: typeo_export.StepOptions,
+    scale: f64,
+    mut report: StepReport,
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(tree) = loaded.doc.assembly else {
+        report.diagnostics.error("assembly.missing_tree", "no usable saved assembly tree")
+        return .None
+    }
+    if !loaded.doc.parasolid_blobs.is_empty() {
+        report.diagnostics.error("assembly.local_geometry", "cannot combine assembly-local bodies with external parts")
+        return .None
+    }
+    let groups = plan_assembly(file, tree, loaded.archive, selection, opts.product_name, scale, mut report)
+    if report.diagnostics.has_errors() { return .None }
+    let remaining = typeo_container.DEFAULT_MAX_ARCHIVE_BYTES
+    let parts: Vec<typeo_export.StepAssemblyPart> = Vec.with_capacity(report.parts.len())
+    for part in mut report.parts {
+        let diag = typeo_core.DiagnosticLog.new()
+        if load_component(loaded.archive, part, mut remaining, mut diag) is .Some(child) {
+            for d in child.doc.diagnostics.entries_view() {
+                if !(d.severity is .Info) { diag.push(exact_diagnostic(d)) }
+            }
+            if part.configuration is .None && child.doc.meta.configurations.len() > 1u64 {
+                diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
+            }
+            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag) is .Some(model) {
+                let stem = typeo_sw.path_stem(part.reference)
+                let name = if child.doc.meta.configurations.len() > 1u64 && part.configuration is .Some(cfg) {
+                    "$stem [$cfg]"
+                } else {
+                    stem
+                }
+                parts.push(typeo_export.StepAssemblyPart { name, model: move model })
+            }
+        }
+        for d in move diag.entries {
+            d.message = "${part.reference}: ${d.message}"
+            report.diagnostics.push(move d)
+        }
+    }
+    if report.diagnostics.has_errors() || parts.len() != report.parts.len() { return .None }
+    try {
+        .Some(typeo_export.export_step_hierarchy(parts.view_of(), groups.view_of(), opts)?)
+    } catch {
+        e => {
+            report.diagnostics.error("step.export_failed", std.text.show(e))
+            .None
+        },
+    }
+}
+
+priv fn prepare_step(
+    file: std.path.OsPath,
+    selection: ExchangeSelection,
+    opts: typeo_export.StepOptions,
+    scale: f64,
+    mut report: StepReport,
+) -> Option<str> needs { std.sys.Fs } {
+    report.configuration = selection.configuration.clone()
+    let loaded = try {
+        load_sw_from_path(file, typeo_container.StreamFilter.BRep, exact_options(selection.configuration))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            report.diagnostics.error("step.read_failed", "cannot open '$path': ${kind.message()}")
+            return .None
+        },
+        e => {
+            report.diagnostics.error("step.container_error", std.text.show(e))
+            return .None
+        },
+    }
+    if report.configuration is .None { report.configuration = loaded.doc.meta.active_configuration.clone() }
+    for d in loaded.doc.diagnostics.entries_view() { report.diagnostics.push(exact_diagnostic(d)) }
+    if report.diagnostics.has_errors() { return .None }
+    if loaded.doc.meta.file_kind is .Assembly {
+        return assembly_step(file, loaded, selection, opts, scale, mut report)
+    }
+    if selection.no_local || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
+        report.diagnostics.error("step.not_assembly", "--no-local, --search-dir and --map-part require an assembly")
+        return .None
+    }
+    let part = StepPartReport {
+        reference: typeo_sw.path_basename(report.file_path),
+        configuration: selection.configuration.clone(),
+        source: .Some(report.file_path.clone()),
+    }
+    let result = decode_part(loaded.doc, scale, selection.require_solids, mut part, mut report.diagnostics)
+    report.configuration = part.configuration.clone()
+    report.part_instances = 1u64
+    report.parts.push(move part)
+    let .Some(model) = move result else { return .None }
+    if report.diagnostics.has_errors() { return .None }
+    try {
+        .Some(typeo_export.export_step(model, opts)?)
+    } catch {
+        e => {
+            report.diagnostics.error("step.export_failed", std.text.show(e))
+            .None
+        },
+    }
+}
+
+priv fn format_step_report(report: StepReport) -> str {
+    let status = if report.ready { "ready" } else { "blocked" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("STEP: $status — ${report.file_path}\n")
+    if report.configuration is .Some(cfg) { out.push_str("Configuration: $cfg\n") }
+    out.push_str("${report.parts.len()} part definition(s), ${report.part_instances} part instance(s), ${report.subassembly_instances} subassembly instance(s), ${report.suppressed} suppressed\n")
+    out.push_str("Decoded bodies including repeats: ${report.solid_bodies} solid, ${report.non_solid_bodies} non-solid\n")
+    for p in report.parts {
+        let source = p.source ?? "unresolved"
+        let cfg = p.configuration ?? "unspecified"
+        out.push_str("  ${p.instances}x ${p.reference} [$cfg] -> $source")
+        if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
+        out.push_byte('\n')
+    }
+    if report.ready { out.push_str("STEP encoded in memory: ${report.step_bytes} bytes. No kernel shape check performed.\n") }
+    out.into_str_lossy()
+}
+
+priv fn run_step(
+    file: std.path.OsPath,
+    output: Option<std.path.OsPath>,
+    selection: ExchangeSelection,
+    opts: typeo_export.StepOptions,
+    scale: f64,
+    json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let report = StepReport { file_path: file.display_safe() }
+    let result = prepare_step(file, selection, opts, scale, mut report)
+    for part in report.parts {
+        report.solid_bodies += part.instances * part.solids
+        report.non_solid_bodies += part.instances * (part.bodies - part.solids)
+    }
+    if result is .Some(step) {
+        report.ready = true
+        report.step_bytes = step.len()
+    }
+    if !json { emit_diagnostics_stderr(report.diagnostics) }
+    if output is .Some(path) {
+        let .Some(step) = move result else {
+            std.sys.Stdio.eprintln("typeo convert: STEP export failed for ${report.file_path}; no file was written")
+            return 1u8
+        }
+        if std.sys.Fs.exists_os(path) ?? false {
+            for part in report.parts {
+                if !part.embedded && part.source is .Some(source) && same_file(path, std.path.OsPath.from_str(source)) {
+                    std.sys.Stdio.eprintln("typeo convert: refusing to replace input part '$source'")
+                    return 1u8
+                }
+            }
+        }
+        try {
+            write_output_bytes(path, step, file)?
+        } catch {
+            std.sys.IoError { kind, path: dest } => {
+                std.sys.Stdio.eprintln("typeo convert: write failed ($dest): ${kind.message()}")
+                return 1u8
+            },
+        }
+    } else {
+        let text = if json { "${std.json.encode(report)}\n" } else { format_step_report(report) }
+        try {
+            std.sys.Stdio.write_out(text)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("typeo check: stdout write failed: ${kind.message()}")
+                return 1u8
+            },
+        }
+    }
+    if report.ready { 0u8 } else { 1u8 }
+}

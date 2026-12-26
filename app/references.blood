@@ -1,0 +1,215 @@
+namespace typeo
+
+@derive(Eq, Show)
+pub struct ExchangeSelection {
+    pub configuration: Option<str> = .None
+    pub search_dirs: Vec<str> = []
+    pub map_parts: Vec<str> = []
+    pub no_local: bool = false
+    pub require_solids: bool = false
+}
+
+priv fn reference_map<V>() -> std.SecureMap<str, V> {
+    let key: [u8; 16] = [
+        'T', 'y', 'p', 'e', 'O', 'S', 'T', 'E', 'P', 'L', 'o', 'o', 'k', 'u', 'p', '1',
+    ]
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key))
+}
+
+priv struct PartResolver {
+    priv roots: Vec<str> = []
+    priv aliases: std.SecureMap<str, str> = reference_map()
+    priv listings: std.SecureMap<str, std.SecureMap<str, Option<std.sys.DirEntry>>> = reference_map()
+    priv resolved: std.SecureMap<str, str> = reference_map()
+    priv entries: u64 = 0u64
+}
+
+priv fn new_part_resolver(
+    owner: std.path.OsPath,
+    selection: ExchangeSelection,
+    mut diag: typeo_core.DiagnosticLog,
+) -> PartResolver needs { std.sys.Fs } {
+    let resolver = PartResolver {}
+    let root = if owner.parent() is .Some(p) && p.len() > 0u64 {
+        std.text.from_utf8_slice(p) ?? ""
+    } else {
+        "."
+    }
+    if !selection.no_local && !root.is_empty() { resolver.roots.push(move root) }
+    for dir in selection.search_dirs {
+        if dir.is_empty() || resolver.roots.len() >= 64u64 {
+            diag.error("assembly.bad_search_dir", "expected a nonempty directory and at most 64 search roots")
+            continue
+        }
+        let stat = std.sys.Fs.stat(dir) ?? {
+            diag.error("assembly.bad_search_dir", "cannot access search directory '$dir'")
+            continue
+        }
+        if !(stat.kind is .Dir) {
+            diag.error("assembly.bad_search_dir", "not a regular directory: '$dir'")
+        } else if !resolver.roots.contains(dir) {
+            resolver.roots.push(dir.clone())
+        }
+    }
+    for spec in selection.map_parts {
+        let eq = spec.find("=") ?? spec.len()
+        let prefix: view str = spec[0..eq]
+        let name = prefix.to_owned()
+        if eq + 1u64 >= spec.len() || !(typeo_core.SwFileKind.from_path(name) is .Part)
+            || typeo_sw.path_basename(name) != name {
+            diag.error("assembly.bad_mapping", "--map-part requires a part filename and local path: NAME.SLDPRT=PATH")
+            continue
+        }
+        let key = std.text.lower(name)
+        if resolver.aliases.contains_str(key) {
+            diag.error("assembly.bad_mapping", "duplicate --map-part for '$name'")
+            continue
+        }
+        let path: view str = spec[eq + 1u64..]
+        resolver.aliases.insert(move key, path.to_owned())
+    }
+    resolver
+}
+
+priv fn safe_reference_segments(raw: str) -> Option<Vec<str>> {
+    if raw.is_empty() || raw.len() > 4096u64 { return .None }
+    for i in 0..raw.len() {
+        if raw.byte(i) < 32u8 || raw.byte(i) == 127u8 { return .None }
+    }
+    if raw.replace("\\", "/").split("/").contains("..") { return .None }
+    let norm = typeo_sw.normalize_windows_path(raw)
+    let parts = norm.split("/")
+    if parts.is_empty() || parts.len() > 64u64 { return .None }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part.contains(":")
+            || part.ends_with(".") || part.ends_with(" ") {
+            return .None
+        }
+    }
+    .Some(move parts)
+}
+
+@derive(Copy)
+priv enum LookupError {
+    Ambiguous
+    Limit
+    Blocked
+}
+
+priv fn PartResolver.child(
+    mut resolver: PartResolver,
+    dir: str,
+    name: str,
+    leaf: bool,
+) -> Option<str> needs { std.sys.Fs } fails { LookupError } {
+    if !resolver.listings.contains_str(dir) {
+        let entries = std.sys.Fs.list(dir) ?? fail LookupError.Blocked
+        if resolver.listings.len() >= 4096u64 || resolver.entries + entries.len() > 1_000_000u64 {
+            fail LookupError.Limit
+        }
+        resolver.entries += entries.len()
+        let by_name: std.SecureMap<str, Option<std.sys.DirEntry>> = reference_map()
+        for entry in move entries {
+            let key = std.text.lower(entry.name)
+            if by_name.contains_str(key) {
+                by_name.insert(move key, .None)
+            } else {
+                by_name.insert(move key, .Some(move entry))
+            }
+        }
+        resolver.listings.insert(dir.clone(), move by_name)
+    }
+    let .Some(entries) = resolver.listings.get_view_str(dir) else { return .None }
+    let .Some(match_opt) = entries.get_view_str(std.text.lower(name)) else { return .None }
+    let .Some(entry) = match_opt else { fail LookupError.Ambiguous }
+    if (leaf && !(entry.kind is .File)) || (!leaf && !(entry.kind is .Dir)) {
+        fail LookupError.Blocked
+    }
+    .Some(std.path.join(dir, entry.name))
+}
+
+priv fn PartResolver.find(
+    mut resolver: PartResolver,
+    segments: [str],
+) -> Option<str> needs { std.sys.Fs } fails { LookupError } {
+    for start in 0..segments.len() {
+        let best: Option<str> = .None
+        for ri in 0..resolver.roots.len() {
+            let current: Option<str> = .Some(resolver.roots[ri].clone())
+            for i in start..segments.len() {
+                let .Some(dir) = current else { break }
+                let next = resolver.child(dir, segments[i], i + 1u64 == segments.len())?
+                current = move next
+            }
+            if current is .Some(path) {
+                if best is .Some(previous) && previous != path {
+                    fail LookupError.Ambiguous
+                }
+                best = move current
+            }
+        }
+        if best is .Some(_) { return best }
+    }
+    .None
+}
+
+priv fn embedded_part_stream(parts: Vec<str>, virtual_component: bool) -> Option<str> {
+    let name = parts[parts.len() - 1u64].clone()
+    if virtual_component || parts.contains("VC~~") {
+        let stem = typeo_sw.path_stem(name)
+        let end = stem.find("^") ?? stem.len()
+        let local: view str = stem[0..end]
+        return .Some("VirtualComp/$local")
+    }
+    if parts.contains("IC~~") { return .Some("ImportedComp/$name") }
+    .None
+}
+
+priv fn resolve_part(
+    mut resolver: PartResolver,
+    inst: typeo_sw.AssemblyInstance,
+    archive: typeo_core.ContainerArchive,
+    mut diag: typeo_core.DiagnosticLog,
+) -> (Option<str>, bool) needs { std.sys.Fs } {
+    let .Some(parts) = safe_reference_segments(inst.file_path) else {
+        diag.error("assembly.invalid_reference", "missing or unsafe path for '${inst.occurrence_name()}'")
+        return (.None, false)
+    }
+    let base = typeo_sw.path_basename(inst.file_path)
+    if resolver.aliases.get_cloned_str(std.text.lower(base)) is .Some(path) {
+        diag.info("assembly.mapped_reference", "using '$path' for '$base'")
+        return (.Some(path), false)
+    }
+    if embedded_part_stream(parts, inst.virtual_component) is .Some(stream) {
+        if archive.get_entry_ci(stream) is .Some(entry) { return (.Some(entry.path.clone()), true) }
+        diag.error("assembly.missing_embedded_part", "no embedded '$stream' for '$base'; supply --map-part to use a local copy")
+        return (.None, true)
+    }
+    let source = try {
+        resolver.find(parts.view_of())?
+    } catch {
+        LookupError.Ambiguous => {
+            diag.error("assembly.ambiguous_reference", "multiple matches for '$base'; use --map-part")
+            return (.None, false)
+        },
+        LookupError.Blocked => {
+            diag.error("assembly.blocked_reference", "inaccessible directory, symbolic link or unexpected file type while resolving '$base'")
+            return (.None, false)
+        },
+        LookupError.Limit => {
+            diag.error("assembly.search_limit", "directory search budget exhausted while resolving '$base'")
+            return (.None, false)
+        },
+    }
+    if source is .None {
+        diag.error("assembly.missing_reference", "could not find '$base'; supply --search-dir or --map-part")
+    } else if source is .Some(path) {
+        let original = std.text.lower(inst.file_path.replace("\\", "/"))
+        if resolver.resolved.get_view_str(path) is .Some(previous) && previous != original {
+            diag.error("assembly.ambiguous_reference", "different saved paths resolve to '$path'; preserve their subdirectories or use --map-part")
+            return (.None, false)
+        }
+        resolver.resolved.insert(path.clone(), move original)
+    }
+    (source, false)
+}

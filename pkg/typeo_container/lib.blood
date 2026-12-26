@@ -108,6 +108,10 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
                 }
             }
             if want_brep {
+                if filter is .BRep && (typeo_core.str_starts_with_ascii_ci(path, "importedcomp/")
+                    || typeo_core.str_starts_with_ascii_ci(path, "virtualcomp/")) {
+                    return true
+                }
                 if !typeo_core.str_contains_ascii_ci(path, "ghostpartition")
                     && (typeo_core.str_ends_with_ascii_ci(path, "-partition")
                         || typeo_core.str_contains_ascii_ci(path, "localbodies")
@@ -117,9 +121,7 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
                 }
             }
             if want_scene {
-                let is_face_tess = typeo_core.str_contains_ascii_ci(path, "facetessellations")
-                    && !typeo_core.str_ends_with_ascii_ci(path, "/directory")
-                if is_face_tess
+                if typeo_core.str_contains_ascii_ci(path, "facetessellations")
                     || typeo_core.str_contains_ascii_ci(path, "displaylists")
                     || typeo_core.str_ends_with_ascii_ci(path, "tessellation") {
                     return true

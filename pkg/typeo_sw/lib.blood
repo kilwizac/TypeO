@@ -14,15 +14,17 @@ pub struct SwDocument {
     pub external_refs: Vec<str>
     pub parasolid_blobs: Vec<ExtractedParasolid>
     pub diagnostics: typeo_core.DiagnosticLog
+    pub assembly: Option<AssemblyTree> = .None
 }
 
 /// Controls which heavy document subsystems [[parse_document_with_options]] decodes.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ParseOptions {
     pub need_thumbnail: bool = true
     pub need_bom: bool = true
     pub need_parasolid: bool = true
     pub need_scene: bool = true
+    pub assembly_configuration: Option<str> = .None
 }
 
 /// Parses a SOLIDWORKS document from an already-unpacked [[typeo_core.ContainerArchive]] and
@@ -70,7 +72,7 @@ pub fn parse_document_with_options(
 
     // 2. Parse assembly hierarchy (`swXmlContents/COMPINSTANCETREE`) if present
     let tree_opt: Option<AssemblyTree> = if archive.get_bytes_ci("swXmlContents/COMPINSTANCETREE") is .Some(comp_bytes) {
-        parse_comp_instance_tree(comp_bytes, .None, mut diag)
+        parse_comp_instance_tree(comp_bytes, .None, mut diag, options.assembly_configuration)
     } else {
         .None
     }
@@ -91,6 +93,11 @@ pub fn parse_document_with_options(
         meta.configurations.push(cfg.name.clone())
     }
     meta.active_configuration = active_cfg
+    if tree_opt is .Some(tree) {
+        if !tree.active_config_name.is_empty() {
+            meta.active_configuration = .Some(tree.active_config_name.clone())
+        }
+    }
     for p in move cfg_props {
         meta.custom_properties.push(move p)
     }
@@ -164,6 +171,7 @@ pub fn parse_document_with_options(
         external_refs: move external_refs,
         parasolid_blobs: move parasolid_blobs,
         diagnostics: move diag,
+        assembly: move tree_opt,
     }
 }
 

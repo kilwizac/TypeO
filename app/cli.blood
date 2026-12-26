@@ -46,6 +46,23 @@ pub enum TypeoCmd {
         @cli.Command(long: "json", help: "Print full structured JSON inspection report")
         json: bool
     }
+    /// Check STEP exportability, resolve components and report saved geometry without writing a file.
+    Check {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input part or assembly")
+        file: cli.RawOperand
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration by name")
+        configuration: Option<str>
+        @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for referenced parts (repeatable)")
+        search_dir: Vec<str>
+        @cli.Command(long: "map-part", value_name: "NAME=PATH", help: "Map a referenced part filename to a local file (repeatable)")
+        map_part: Vec<str>
+        @cli.Command(long: "no-local", help: "Do not search beside the assembly; use embedded files, mappings or explicit search directories")
+        no_local: bool
+        @cli.Command(long: "require-solids", help: "Reject STEP exports containing non-solid bodies")
+        require_solids: bool
+        @cli.Command(long: "json", help: "Print a machine-readable STEP readiness report")
+        json: bool
+    }
     /// List internal container streams and optionally dump extracted stream bytes to a directory.
     Streams {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
@@ -68,6 +85,8 @@ pub enum TypeoCmd {
         file: cli.RawOperand
         @cli.Command(long: "format", default: "json", help: "BOM output format (json or csv)")
         format: BomFormat
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select a saved assembly configuration by name")
+        configuration: Option<str>
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write BOM to file instead of stdout")
         out: Option<std.path.OsPath>
     }
@@ -79,6 +98,8 @@ pub enum TypeoCmd {
         out: Option<std.path.OsPath>
         @cli.Command(long: "all-dir", value_name: "DIR", help: "Write all extracted Parasolid blobs into DIR")
         all_dir: Option<std.path.OsPath>
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Limit extraction to one exact saved part configuration")
+        configuration: Option<str>
     }
     /// Convert a native SOLIDWORKS file to STEP (AP214/AP242), GLB, Binary STL, OBJ+MTL, raw x_b, or JSON.
     Convert {
@@ -94,5 +115,15 @@ pub enum TypeoCmd {
         scale: Option<f64>
         @cli.Command(long: "product-name", value_name: "NAME", help: "Override STEP product name")
         product_name: Option<str>
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration for STEP or x_b")
+        configuration: Option<str>
+        @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for STEP assembly parts (repeatable)")
+        search_dir: Vec<str>
+        @cli.Command(long: "map-part", value_name: "NAME=PATH", help: "Map a referenced part filename to a local file (repeatable)")
+        map_part: Vec<str>
+        @cli.Command(long: "no-local", help: "Do not search beside the assembly; use embedded files, mappings or explicit search directories")
+        no_local: bool
+        @cli.Command(long: "require-solids", help: "Reject STEP exports containing non-solid bodies")
+        require_solids: bool
     }
 }

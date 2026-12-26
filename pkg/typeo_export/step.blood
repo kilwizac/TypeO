@@ -1949,6 +1949,16 @@ priv fn emit_occurrence(
     let _cdsr = w.emit("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rr,#$nauo_pds)")
 }
 
+priv fn part_export_error(name: str, move err: typeo_core.ExportError) -> typeo_core.ExportError {
+    match move err {
+        .InvalidTopology { detail } => .InvalidTopology { detail: "$name: $detail" },
+        .UnsupportedGeometry { detail } => .UnsupportedGeometry { detail: "$name: $detail" },
+        .EncodeFailed { detail } => .EncodeFailed { detail: "$name: $detail" },
+        .InvalidMesh { detail } => .InvalidMesh { detail: "$name: $detail" },
+        .EmptyModel => .InvalidTopology { detail: "$name: no exportable bodies" },
+    }
+}
+
 pub fn export_step_hierarchy(
     parts: [StepAssemblyPart],
     groups: [StepAssemblyGroup],
@@ -1958,7 +1968,11 @@ pub fn export_step_hierarchy(
     let max_unc = 1.0e-5f64
     let est_cap: u64 = 8192u64
     for i in 0..parts.len() {
-        validate_brep_for_step(parts[i].model)?
+        try {
+            validate_brep_for_step(parts[i].model)?
+        } catch {
+            e => fail part_export_error(parts[i].name, move e),
+        }
         let u = compute_uncertainty_mm(parts[i].model)
         if u > max_unc { max_unc = u }
         est_cap = std.num.min<u64>(est_cap + estimate_step_cap(parts[i].model), 64u64 * 1024u64 * 1024u64)
@@ -1975,8 +1989,12 @@ pub fn export_step_hierarchy(
         let pname = if parts[i].name.len() > 0u64 { parts[i].name.clone() } else { "Part_$i" }
         let (prod, pd_id, pds) = emit_product(mut w, pname, ctx)
         all_prods.push(prod)
-        let bodies = emit_model_bodies(mut w, parts[i].model)?
-        let (sr_id, origin_ax) = emit_product_shape(mut w, pname, pds, ctx.geom_ctx, bodies)?
+        let (sr_id, origin_ax) = try {
+            let bodies = emit_model_bodies(mut w, parts[i].model)?
+            emit_product_shape(mut w, pname, pds, ctx.geom_ctx, bodies)?
+        } catch {
+            e => fail part_export_error(pname, move e),
+        }
         handles.push(ProductHandle { pd_id, sr_id, origin_ax })
     }
 

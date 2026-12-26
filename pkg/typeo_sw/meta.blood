@@ -491,7 +491,7 @@ pub fn parse_custom_properties_xml(
 }
 
 /// Parses a whitespace/comma-separated list of `f64` numbers.
-pub fn parse_f64_list(text: str) -> Vec<f64> {
+pub fn parse_f64_list(text: str, strict: bool = false) -> Vec<f64> {
     let out: Vec<f64> = []
     let bytes: [u8] = text
     let n = bytes.len()
@@ -510,7 +510,10 @@ pub fn parse_f64_list(text: str) -> Vec<f64> {
             std.Malformed { .. } => .None,
         }
         if parsed is .Some(v) {
+            if strict && !v.is_finite() { return [] }
             out.push(v)
+        } else if strict {
+            return []
         }
     }
     out
@@ -863,9 +866,8 @@ pub fn parse_config_headers(bytes: [u8]) -> Vec<ConfigHeader> {
     if out.len() == count && active == 1u64 { out } else { [] }
 }
 
-/// Scans `swXmlContents/KeyWords` for `<Configuration SourceIndex="..." id="..."/>` mappings.
-priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<(u32, u32)> {
-    let out: Vec<(u32, u32)> = []
+priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<ConfigInfo> {
+    let out: Vec<ConfigInfo> = []
     let .Some(bs) = archive.get_bytes_ci("swXmlContents/KeyWords") else { return out }
     let doc: XmlDoc = try {
         parse_xml("swXmlContents/KeyWords", bs)?
@@ -884,29 +886,23 @@ priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag
     }
     for cid in doc.find_all_local_ci("configuration") {
         let .Some(cnode) = doc.node_view(cid) else { continue }
-        if cnode.attr_local_ci("id") is .Some(id_s) {
-            if cnode.attr_local_ci("sourceindex") is .Some(src_s) {
-                let id_v: Option<u32> = try { .Some(std.num.parse_u64(id_s.to_owned())?.to_u32()) } catch {
-                    std.Malformed { .. } => .None,
-                    std.Overflow => .None,
-                }
-                let src_v: Option<u32> = try { .Some(std.num.parse_u64(src_s.to_owned())?.to_u32()) } catch {
-                    std.Malformed { .. } => .None,
-                    std.Overflow => .None,
-                }
-                if id_v is .Some(id_n) {
-                    if src_v is .Some(src_n) {
-                        out.push((id_n, src_n))
-                    }
-                }
+        let .Some(id_s) = cnode.attr_local_ci("id") else { continue }
+        let index = std.num.parse_u32(id_s) ?? continue
+        let name = if cnode.attr_local_ci("name") is .Some(n) { n.to_owned() } else { "" }
+        let source_index: Option<u32> = if cnode.attr_local_ci("sourceindex") is .Some(src_s) {
+            try { .Some(std.num.parse_u32(src_s)?) } catch {
+                std.Malformed { .. } | std.Overflow => .None,
             }
+        } else {
+            .None
         }
+        out.push(ConfigInfo { index, name, source_index })
     }
     out
 }
 
 /// Discovers configurations from stream names and resolves their display names using priority:
-/// `CMgrHdr2` -> `comp_configs` -> `cutlist` -> `Config-<N>-Properties.xml` -> `ISolidWorksInformation.xml` -> `"Config-<N>"`.
+/// `CMgrHdr2` -> `comp_configs` -> `KeyWords` -> `cutlist` -> `Config-<N>-Properties.xml` -> `ISolidWorksInformation.xml` -> `"Config-<N>"`.
 pub fn discover_configurations(
     archive: typeo_core.ContainerArchive,
     comp_configs: [(u32, str)],
@@ -926,17 +922,20 @@ pub fn discover_configurations(
             indices.push(pair.0)
         }
     }
-    indices.sort()
-    if indices.is_empty() {
-        indices.push(0u32)
-    }
-
     let headers: Vec<ConfigHeader> = if archive.get_bytes_ci("Contents/CMgrHdr2") is .Some(hb) {
         parse_config_headers(hb)
     } else {
         []
     }
     let kw_map = parse_keywords_config_map(archive, mut diag)
+    for h in headers {
+        if !indices.contains(h.index) { indices.push(h.index) }
+    }
+    for kw in kw_map {
+        if !indices.contains(kw.index) { indices.push(kw.index) }
+    }
+    indices.sort()
+    if indices.is_empty() { indices.push(0u32) }
     let configs: Vec<ConfigInfo> = []
     let all_cfg_props: Vec<typeo_core.CustomProperty> = []
 
@@ -955,6 +954,14 @@ pub fn discover_configurations(
                 resolved = pair.1.clone()
                 break
             }
+        }
+        let src_idx: Option<u32> = for kw in kw_map {
+            if kw.index == idx {
+                if resolved.is_empty() { resolved = kw.name.clone() }
+                break kw.source_index
+            }
+        } else {
+            .None
         }
         // 2. From Config-<N>-Cutlist-Properties.xml
         let cutlist_path = "docProps/Config-${idx}-Cutlist-Properties.xml"
@@ -985,7 +992,7 @@ pub fn discover_configurations(
             []
         }
         // 4. From ISolidWorksInformation.xml for config 0
-        if resolved.is_empty() && idx == 0u32 {
+        if resolved.is_empty() && idx == 0u32 && indices.len() == 1u64 {
             if info_config_name is .Some(nm) {
                 resolved = nm.clone()
             }
@@ -1000,11 +1007,6 @@ pub fn discover_configurations(
                 typeo_core.CustomProperty { name: p.name.clone(), value: p.value.clone(), configuration: .Some(resolved.clone()) },
                 true,
             )
-        }
-        let src_idx: Option<u32> = for kv in kw_map {
-            if kv.0 == idx { break .Some(kv.1) }
-        } else {
-            .None
         }
         configs.push(ConfigInfo { index: idx, name: move resolved, source_index: src_idx })
     }

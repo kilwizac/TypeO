@@ -1,0 +1,237 @@
+namespace typeo
+
+priv fn exchange_document(streams: [(str, Vec<u8>)]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_bytes([0x53u8, 0x57u8, 0x24u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    w.push_bytes([0u8; 8])
+    for (name, bytes) in streams {
+        e2e_push_modern_chunk(mut w, 3u8, name, bytes.view_of())
+    }
+    w.into_vec()
+}
+
+priv fn exchange_part() -> Vec<u8> {
+    e2e_build_part(["Short", "Long"], [
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+        ("Contents/Config-1-Partition", e2e_build_xt_box_at(1.0f64)),
+    ])
+}
+
+priv const TEST_PLACEMENT: str = "1 0 0 0 0 1 0 0 0 0 1 0 0.025 0 0 1"
+
+priv fn exchange_tree(path: str, config: str = "Short", placement: str = TEST_PLACEMENT) -> str {
+    let xml = "<swSolidWorks><swHeader><swFile id='a' swPath='Cell.SLDASM'/><swFile id='b' swPath='Holder.SLDASM'/><swFile id='c' swPath='$path'/></swHeader>"
+    xml.push("<swConfigurationList><swConfiguration swModelRef='m0' swMostRecentConfiguration='YES'/><swConfiguration swModelRef='m3' swMostRecentConfiguration='NO'/></swConfigurationList>")
+    xml.push("<swModelList><swModel id='m0' swFileRef='a' swConfigurationId='0' swConfigurationName='Two'>")
+    xml.push("<swReference swName='Holder' swID='55' swReferenceNumber='1' swModelRef='m1' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/>")
+    xml.push("<swReference swName='Holder' swID='67' swReferenceNumber='2' swModelRef='m1' swSuppressed='NO' swTransform='0 1 0 0 -1 0 0 0 0 0 1 0 0.4 0 0 1'/>")
+    xml.push("<swReference swName='Omitted' swModelRef='missing'/></swModel>")
+    xml.push("<swModel id='m1' swFileRef='b' swConfigurationName='Default'>")
+    xml.push("<swReference swName='Pin' swReferenceNumber='4' swID='61' swModelRef='m2' swSuppressed='NO' swHidden='YES' swExcludeFromBOM='YES' swTransform='$placement'/></swModel>")
+    xml.push("<swModel id='m2' swFileRef='c' swConfigurationName='$config'/>")
+    xml.push("<swModel id='m3' swFileRef='a' swConfigurationId='1' swConfigurationName='One'>")
+    xml.push("<swReference swName='Pin' swReferenceNumber='7' swModelRef='m2' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/>")
+    xml.push("</swModel></swModelList></swSolidWorks>")
+    xml
+}
+
+priv fn exchange_assembly(tree: str) -> Vec<u8> {
+    exchange_document([("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(tree))])
+}
+
+priv fn has_code(report: StepReport, code: str) -> bool {
+    for d in report.diagnostics.entries_view() {
+        if d.code == code { return true }
+    }
+    false
+}
+
+test "STEP dry run resolves a moved Unicode part, preserves repeats and reports the referenced configuration" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("cad")?
+        std.sys.Fs.make_dir_all("lib/Parts")?
+        std.sys.Fs.write("lib/Parts/Écrou.SLDPRT", exchange_part())?
+        std.sys.Fs.write("cad/Cell.SLDASM", exchange_assembly(exchange_tree("C:\\Old\\PARTS\\écrou.sldprt")))?
+        let check = cli.parse<TypeoCmd>([
+            "check", "cad/Cell.SLDASM", "--no-local", "--require-solids", "--json",
+            "--search-dir", "cad", "--search-dir", "lib",
+        ])?
+        assert dispatch_command(move check) == 0u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.ready && report.step_bytes > 0u64
+        assert report.configuration == .Some("Two")
+        assert report.part_instances == 2u64 && report.subassembly_instances == 2u64
+        assert report.suppressed == 1u64 && report.solid_bodies == 2u64
+        assert report.non_solid_bodies == 0u64
+        assert report.parts.len() == 1u64 && report.parts[0].instances == 2u64
+        assert report.parts[0].configuration == .Some("Short")
+        assert report.parts[0].source == .Some("lib/Parts/Écrou.SLDPRT")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Fs.list("cad")?.len() == 1u64
+        let command = cli.parse<TypeoCmd>([
+            "convert", "cad/Cell.SLDASM", "--to", "ap214", "--search-dir", "lib",
+            "--scale", "2", "--product-name", "Line", "-o", "exports/cell.stp",
+        ])?
+        assert dispatch_command(move command) == 0u8
+        let step = std.sys.Fs.read_text("exports/cell.stp")?
+        assert step.contains("AUTOMOTIVE_DESIGN") && step.contains("Line")
+        assert step.contains("Holder-1") && step.contains("Holder-2") && step.contains("Pin-4")
+        assert step.split("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").len() == 4u64
+        assert step.split("MANIFOLD_SOLID_BREP(").len() == 2u64
+        assert step.contains("[Short]") && !step.contains("[Long]") && !step.contains("Omitted")
+    }
+}
+
+test "exact assembly selection applies to BOM and STEP without a fallback on bad names" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("cad")?
+        std.sys.Fs.write("cad/Pin.SLDPRT", exchange_part())?
+        std.sys.Fs.write("cad/Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        let file = std.path.OsPath.from_str("cad/Cell.SLDASM")
+        let output = std.path.OsPath.from_str("one.step")
+        let one = ExchangeSelection { configuration: .Some("One") }
+        assert run_convert(file, .Step, output, false, .None, .None, one) == 0u8
+        let step = std.sys.Fs.read_text("one.step")?
+        assert step.contains("Pin-7") && !step.contains("Holder")
+        let bom = std.path.OsPath.from_str("one.csv")
+        assert run_bom(file, .Csv, .Some(bom.clone()), .Some("One")) == 0u8
+        let csv = std.sys.Fs.read_text("one.csv")?
+        assert csv.contains("Pin") && !csv.contains("Holder")
+        assert run_bom(file, .Csv, .Some(bom), .Some("NotReal")) == 1u8
+        assert std.sys.Fs.read_text("one.csv")? == csv
+        let wrong = cli.parse<TypeoCmd>(["check", "cad/Cell.SLDASM", "--json", "--configuration", "NotReal"])?
+        assert dispatch_command(move wrong) == 1u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !report.ready && report.configuration == .Some("NotReal")
+        assert has_code(report, "sw.assembly_configuration_missing")
+        assert run_convert(file, .Step, output, false, .None, .None, ExchangeSelection { no_local: true }) == 1u8
+        assert std.sys.Fs.read_text("one.step")? == step
+    }
+}
+
+test "assembly mappings are explicit, unique and never replace source files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let assembly = exchange_assembly(exchange_tree("Z:\\Moved\\Pin.SLDPRT"))
+        let part = exchange_part()
+        std.sys.Fs.write("Cell.SLDASM", assembly)?
+        std.sys.Fs.write("New.SLDPRT", part)?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let output = std.path.OsPath.from_str("top.step")
+        let flags = ExchangeSelection { map_parts: ["pin.sldprt=New.SLDPRT"], no_local: true }
+        assert run_convert(file, .Step, output, false, .None, .None, flags) == 0u8
+        assert run_convert(file, .Step, file, false, .None, .None, flags) == 1u8
+        let source = std.path.OsPath.from_str("New.SLDPRT")
+        assert run_convert(file, .Ap242, source, false, .None, .None, flags) == 1u8
+        assert std.sys.Fs.read("Cell.SLDASM")? == assembly
+        assert std.sys.Fs.read("New.SLDPRT")? == part
+        let specs: Vec<Vec<str>> = [
+            ["pin.sldprt=New.SLDPRT", "Pin.SLDPRT=missing"],
+            ["pin.sldprt="], ["../Pin.SLDPRT=New.SLDPRT"], ["pin=New.SLDPRT"],
+        ]
+        for maps in specs {
+            let invalid = ExchangeSelection { map_parts: maps.clone(), no_local: true }
+            let report = StepReport { file_path: file.display_safe() }
+            assert prepare_step(file, invalid, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+            assert has_code(report, "assembly.bad_mapping")
+        }
+    }
+}
+
+test "saved virtual and imported part payloads work without a file search and never use adjacent substitutes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        for (path, stream) in [
+            ("IC~~\\part.STEP.SLDPRT", "ImportedComp/part.STEP.SLDPRT"),
+            ("VC~~\\Plug^Cell.SLDPRT", "VirtualComp/Plug"),
+        ] {
+            let xml = exchange_tree(path)
+            let data = exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+                (stream.clone(), exchange_part()),
+            ])
+            std.sys.Fs.write("Cell.SLDASM", data)?
+            let report = StepReport { file_path: file.display_safe() }
+            let flags = ExchangeSelection { no_local: true }
+            assert prepare_step(file, flags, typeo_export.StepOptions {}, 1.0f64, mut report) is .Some(_)
+            assert report.parts.len() == 1u64 && report.parts[0].embedded
+            assert report.parts[0].source == .Some(stream.clone())
+            std.sys.Fs.write("Cell.SLDASM", exchange_assembly(xml))?
+            std.sys.Fs.write(typeo_sw.path_basename(path), exchange_part())?
+            let blocked = StepReport { file_path: file.display_safe() }
+            assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut blocked) is .None
+            assert has_code(blocked, "assembly.missing_embedded_part")
+        }
+    }
+}
+
+test "exact part selection is shared by STEP, raw exchange and multi-file extraction" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("part.SLDPRT", exchange_part())?
+        let input = std.path.OsPath.from_str("part.SLDPRT")
+        let step = std.path.OsPath.from_str("short.step")
+        let xb = std.path.OsPath.from_str("short.x_b")
+        let selection = ExchangeSelection { configuration: .Some("Short") }
+        assert run_convert(input, .Step, step, false, .None, .None, selection) == 0u8
+        assert run_convert(input, .Xb, xb, false, .None, .None, selection) == 0u8
+        assert std.sys.Fs.read("short.x_b")? == e2e_build_xt_box_at(0.0f64)
+        assert run_extract_xt(input, .None, .Some(std.path.OsPath.from_str("all")), .Some("Long")) == 0u8
+        assert std.sys.Fs.list("all")?.len() == 1u64
+        assert std.sys.Fs.read("all/1_Long.x_b")? == e2e_build_xt_box_at(1.0f64)
+        assert run_convert(input, .Glb, step, false, .None, .None, selection) == 2u8
+        let before = std.sys.Fs.read("short.step")?
+        for names in [["Short", "Missing"], ["Short", "Short"]] {
+            let data = e2e_build_part(names, [("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64))])
+            std.sys.Fs.write("part.SLDPRT", data)?
+            assert run_convert(input, .Step, step, false, .None, .None) == 1u8
+            assert std.sys.Fs.read("short.step")? == before
+        }
+    }
+}
+
+test "unsafe, missing, ambiguous or malformed assembly components block output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("cad")?
+        std.sys.Fs.write("cad/pin.sldprt", exchange_part())?
+        let file = std.path.OsPath.from_str("cad/Cell.SLDASM")
+        for (tree, code) in [
+            (exchange_tree("..\\pin.sldprt"), "assembly.invalid_reference"),
+            (exchange_tree("A\\..\\pin.sldprt"), "assembly.invalid_reference"),
+            (exchange_tree("MISSING.SLDPRT"), "assembly.missing_reference"),
+            (exchange_tree("Pin.SLDPRT", "short"), "parasolid.configuration_missing"),
+            (exchange_tree("Pin.SLDPRT", ""), "assembly.unspecified_configuration"),
+            (exchange_tree("Pin.SLDPRT", "Short", "1 0 BAD"), "assembly.invalid_placement"),
+            (exchange_tree("Pin.SLDPRT", "Short", "-1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"), "assembly.invalid_placement"),
+            (exchange_tree("Pin.SLDPRT").replace("swModelRef='m2'", "swModelRef='m0'"), "sw.asm_cycle"),
+            (exchange_tree("Pin.SLDPRT").replace("swMostRecentConfiguration='YES'", "swMostRecentConfiguration='YES' swConfigurationNeedsUpdate='YES'"), "sw.configuration_needs_update"),
+            (exchange_tree("Pin.SLDPRT").replace("swFileRef='b'", "swFileRef='b' swAssemblyFeatureEffectedComponents='4'"), "sw.assembly_features"),
+        ] {
+            std.sys.Fs.write("cad/Cell.SLDASM", exchange_assembly(tree))?
+            let report = StepReport { file_path: file.display_safe() }
+            assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+            assert has_code(report, code)
+        }
+        std.sys.Fs.write("cad/Pin.SLDPRT", exchange_part())?
+        std.sys.Fs.write("cad/Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        let report = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+        assert has_code(report, "assembly.ambiguous_reference")
+    }
+}
+
+test "a damaged second Parasolid stream is not silently skipped during STEP export" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let valid = e2e_wrap_xt_blob(e2e_build_xt_box_at(0.0f64).view_of())
+        let corrupt = valid.clone()
+        let last = corrupt.len() - 1u64
+        corrupt[last] = corrupt[last] ^ 1u8
+        let data = exchange_document([
+            ("Contents/Config-0-Partition", move valid),
+            ("Contents/Config-0-FeatureBodies/LocalBodies", move corrupt),
+        ])
+        std.sys.Fs.write("bad.SLDPRT", data)?
+        let report = StepReport { file_path: "bad.SLDPRT" }
+        let input = std.path.OsPath.from_str("bad.SLDPRT")
+        assert prepare_step(input, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+        assert report.diagnostics.has_errors() && has_code(report, "sw.parasolid_inflate_failed")
+    }
+}

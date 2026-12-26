@@ -1,0 +1,63 @@
+namespace typeo_sw
+
+priv fn selection_fixture() -> str {
+    let xml = "<swSolidWorks><swHeader><swFile id='a' swPath='Main.SLDASM'/><swFile id='b' swPath='Bar.SLDPRT'/></swHeader><swModelList>"
+    xml.push("<swModel id='ma' swFileRef='a' swConfigurationId='0' swConfigurationName='First'>")
+    xml.push("<swReference swModelRef='mb' swName='Bar' swID='472' swReferenceNumber='17' swConfigurationName='Cut' swSuppressed='NO' swTransform='1 0 0 0 0 1 0 0 0 0 1 0 0.3 0 0 1'/></swModel>")
+    xml.push("<swModel id='mc' swFileRef='a' swConfigurationId='2' swConfigurationName='Last'/>")
+    xml.push("<swModel id='mb' swFileRef='b' swConfigurationId='17' swConfigurationName='Cut'/></swModelList>")
+    xml.push("<swConfigurationList><swConfiguration swModelRef='ma' swMostRecentConfiguration='YES'/><swConfiguration swModelRef='mc' swConfigurationNeedsUpdate='YES'/></swConfigurationList></swSolidWorks>")
+    xml
+}
+
+test "saved reference identity stays local to the selected assembly model" {
+    let xml = selection_fixture()
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = parse_comp_instance_tree(xml, .None, mut diag) else { assert false; return }
+    assert diag.is_empty()
+    assert tree.instances.len() == 1u64 && tree.instances[0].component_id == "472"
+    assert tree.instances[0].occurrence_name() == "Bar-17"
+    assert tree.instances[0].has_transform && tree.instances[0].config_name == "Cut"
+    let .Some(empty) = parse_comp_instance_tree(xml, .None, mut diag, .Some("Last")) else { assert false; return }
+    assert empty.active_config_name == "Last" && empty.instances.is_empty()
+    assert diag.entries[0].code == "sw.configuration_needs_update"
+    assert parse_comp_instance_tree(xml, .None, mut diag, .Some("Cut")) is .None
+    assert diag.has_errors()
+}
+
+test "duplicate identities and ambiguous root selection are rejected before expansion" {
+    let xml = selection_fixture()
+    for (bad, code) in [
+        (xml.replace("id='b'", "id='a'"), "sw.ambiguous_file"),
+        (xml.replace("id='mb'", "id='ma'"), "sw.ambiguous_model"),
+        (xml.replace("swConfigurationNeedsUpdate='YES'", "swMostRecentConfiguration='YES'"), "sw.ambiguous_configuration"),
+        (xml.replace("swModelRef='ma'", "swModelRef='unknown'"), "sw.assembly_configuration_missing"),
+    ] {
+        let diag = typeo_core.DiagnosticLog.new()
+        assert parse_comp_instance_tree(bad, .None, mut diag) is .None
+        assert diag.entries[0].code == code
+    }
+    let diag = typeo_core.DiagnosticLog.new()
+    assert parse_comp_instance_tree(xml.replace("'Last'", "'First'"), .None, mut diag, .Some("First")) is .None
+    assert diag.entries[0].code == "sw.ambiguous_configuration"
+}
+
+test "malformed transform numbers cannot shift placement fields" {
+    assert parse_sw_transform("1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 extra") is .None
+    assert parse_sw_transform("1 0 0 0 0 1 0 0 0 0 1 0 0 0 NaN 1") is .None
+    assert parse_sw_transform("1 0 0 7 0 1 0 0 0 0 1 0 0 0 0 1") is .None
+    assert parse_sw_transform("1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0") is .None
+}
+
+test "an excessively deep assembly stops instead of producing a plausible partial export" {
+    let xml = "<swSolidWorks><swHeader><swFile id='a' swPath='A.SLDASM'/><swFile id='b' swPath='B.SLDASM'/></swHeader><swModelList>"
+    for i in 0..70u64 {
+        let file = if i == 0u64 { "a" } else { "b" }
+        xml.push("<swModel id='m$i' swFileRef='$file'><swReference swName='Node' swModelRef='m${i + 1u64}' swSuppressed='NO'/></swModel>")
+    }
+    xml.push("</swModelList></swSolidWorks>")
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = parse_comp_instance_tree(xml, .None, mut diag) else { assert false; return }
+    assert tree.truncated && tree.instances.len() <= 64u64
+    assert diag.has_errors() && diag.entries[0].code == "sw.assembly_limit"
+}
