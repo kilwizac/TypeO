@@ -73,7 +73,7 @@ pub enum TypeoCmd {
         file: cli.RawOperand
         @cli.Command(long: "json", help: "Print stream listing as JSON")
         json: bool
-        @cli.Command(long: "dump", value_name: "DIR", help: "Dump all streams into DIR (paths sanitized)")
+        @cli.Command(long: "dump", value_name: "DIR", help: "Dump streams to a new or empty directory (paths sanitized)")
         dump: Option<std.path.OsPath>
     }
     /// Extract a saved document preview or the active drawing sheet PNG.
@@ -102,7 +102,7 @@ pub enum TypeoCmd {
         file: cli.RawOperand
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write first Parasolid transmit blob to OUT")
         out: Option<std.path.OsPath>
-        @cli.Command(long: "all-dir", value_name: "DIR", help: "Write all extracted Parasolid blobs into DIR")
+        @cli.Command(long: "all-dir", value_name: "DIR", help: "Write all selected Parasolid blobs to a new or empty directory")
         all_dir: Option<std.path.OsPath>
         @cli.Command(long: "configuration", value_name: "NAME", help: "Limit extraction to one exact saved part configuration")
         configuration: Option<str>

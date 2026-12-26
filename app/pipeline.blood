@@ -261,36 +261,6 @@ pub fn sanitize_relative_segments(raw_path: str) -> Vec<str> {
     out
 }
 
-/// Joins sanitized stream segments beneath `root_dir`, returning `(parent_dirs, full_path)`.
-priv fn build_safe_dump_path(
-    root_dir: std.path.OsPath,
-    raw_path: str,
-    fallback_idx: u64,
-) -> (Option<str>, std.path.OsPath) {
-    let segs = sanitize_relative_segments(raw_path)
-    if segs.is_empty() {
-        let fname = "stream_${fallback_idx}.bin"
-        return (.None, root_dir.join_str(fname))
-    }
-    let full = root_dir.clone()
-    let parent_rel = std.bytes.Bytes.new()
-    let n = segs.len()
-    for i in 0..n {
-        full.push_str(segs[i])
-        if i + 1u64 < n {
-            if !parent_rel.is_empty() { parent_rel.push_byte('/') }
-            parent_rel.push_str(segs[i])
-        }
-    }
-    if parent_rel.is_empty() {
-        (.None, full)
-    } else {
-        let rel = parent_rel.to_str() ?? ""
-        let parent_dir = root_dir.join_str(rel).to_str_lossy()
-        (.Some(parent_dir), full)
-    }
-}
-
 /// Returns the filename stem of `path` (or `fallback` if absent/empty).
 priv fn path_stem_or(path: std.path.OsPath, fallback: str) -> str {
     if path.file_stem() is .Some(stem_bytes) {
@@ -863,22 +833,8 @@ pub fn run_streams(
     let .Some(archive) = load_archive_filtered_or_report("streams", file, filter) else { return 1u8 }
 
     if dump is .Some(dump_dir) {
-        let root_str = dump_dir.to_str_lossy()
-        let dumped: u64 = 0u64
-        try {
-            std.sys.Fs.make_dir_all(root_str)?
-            let entries = archive.entries_view()
-            for i in 0..entries.len() {
-                if !(entries[i].kind is .Stream) { continue }
-                let (parent_opt, dest) = build_safe_dump_path(dump_dir, entries[i].path, i)
-                if parent_opt is .Some(pdir) {
-                    std.sys.Fs.make_dir_all(pdir)?
-                }
-                if archive.payload_at(i) is .Some(data) {
-                    write_output_bytes(dest, data, file)?
-                    dumped += 1u64
-                }
-            }
+        let dumped = try {
+            dump_streams(dump_dir, archive)?
         } catch {
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("typeo streams: dump failed (${path}): ${kind.message()}")
@@ -1033,6 +989,7 @@ pub fn run_extract_xt(
     out_opt: Option<std.path.OsPath>,
     all_dir_opt: Option<std.path.OsPath>,
     configuration: Option<str> = .None,
+    binary_only: bool = false,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if out_opt is .None && all_dir_opt is .None {
         std.sys.Stdio.eprintln("typeo extract-xt: specify -o <OUT> and/or --all-dir <DIR>")
@@ -1049,16 +1006,35 @@ pub fn run_extract_xt(
         return 1u8
     }
     let diag = typeo_core.DiagnosticLog.new()
+    for d in loaded.doc.diagnostics.entries_view() {
+        let checked = exact_diagnostic(d)
+        if checked.severity is .Error { diag.push(move checked) }
+    }
     let selected = if configuration is .None && out_opt is .None {
         []
+    } else if configuration is .None {
+        selected_blobs(loaded.doc, loaded.doc.meta.active_configuration, mut diag)
     } else {
         selected_blobs(loaded.doc, configuration, mut diag)
+    }
+    if binary_only && !selected.is_empty() && loaded.doc.parasolid_blobs[selected[0]].is_text {
+        diag.error("parasolid.not_binary", "the saved transmit is text; use extract-xt to copy the raw payload")
     }
     if out_opt is .Some(_) && selected.len() > 1u64 {
         diag.warn("parasolid.more_blobs", "writing 1 of ${selected.len()} blobs to the output file; use --all-dir for the rest")
     }
     emit_diagnostics_stderr(diag)
     if diag.has_errors() || (out_opt is .Some(_) && selected.is_empty()) { return 1u8 }
+    let plan = if all_dir_opt is .Some(root) {
+        try {
+            plan_transmits(root, loaded.doc.parasolid_blobs.view_of(), configuration, out_opt)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("typeo extract-xt: cannot prepare output (${path}): ${kind.message()}")
+                return 1u8
+            },
+        }
+    } else { ExtractionPlan {} }
     if out_opt is .Some(out_path) {
         let first = selected[0]
         let first_bytes = loaded.doc.parasolid_blobs[first].bytes.view_of()
@@ -1073,18 +1049,9 @@ pub fn run_extract_xt(
         std.sys.Stdio.eprintln("typeo extract-xt: wrote ${first_bytes.len()} bytes to ${out_path.display_safe()}")
     }
     if all_dir_opt is .Some(dir_path) {
-        let count = 0u64
         try {
-            std.sys.Fs.make_dir_all(dir_path.to_str_lossy())?
-            for i in 0..loaded.doc.parasolid_blobs.len() {
-                if configuration is .Some(wanted) && loaded.doc.parasolid_blobs[i].config_name != wanted { continue }
-                let ext = if loaded.doc.parasolid_blobs[i].is_text { "x_t" } else { "x_b" }
-                let cfg_segs = sanitize_relative_segments(loaded.doc.parasolid_blobs[i].config_name)
-                let cfg_tag = if cfg_segs.is_empty() { "config" } else { cfg_segs[0].clone() }
-                let fname = "${i}_${cfg_tag}.${ext}"
-                let dest = dir_path.join_str(fname)
-                write_output_bytes(dest, loaded.doc.parasolid_blobs[i].bytes.view_of(), file)?
-                count += 1u64
+            for (i, name) in plan.entries {
+                write_new_output(dir_path.join_str(name), loaded.doc.parasolid_blobs[i].bytes.view_of())?
             }
         } catch {
             std.sys.IoError { kind, path } => {
@@ -1092,7 +1059,7 @@ pub fn run_extract_xt(
                 return 1u8
             },
         }
-        std.sys.Stdio.eprintln("typeo extract-xt: extracted ${count} blob(s) into ${dir_path.display_safe()}")
+        std.sys.Stdio.eprintln("typeo extract-xt: extracted ${plan.entries.len()} blob(s) into ${dir_path.display_safe()}")
     }
     0u8
 }
@@ -1152,7 +1119,7 @@ pub fn run_convert(
                 let opts = typeo_export.StepOptions { schema, product_name }
                 return run_step(file, .Some(out_path.clone()), selection, opts, scale_opt ?? 1.0f64, false)
             },
-            .Xb => return run_extract_xt(file, .Some(out_path.clone()), .None, selection.configuration),
+            .Xb => return run_extract_xt(file, .Some(out_path.clone()), .None, selection.configuration, true),
             .Json => {
                 let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Inspect, typeo_sw.ParseOptions {}) else { return 1u8 }
                 emit_diagnostics_stderr(loaded.doc.diagnostics)
