@@ -1,0 +1,55 @@
+namespace typeo_export
+
+priv fn spline_lens(sag: f64, mm: bool) -> typeo_core.BRepModel {
+    let m = typeo_core.BRepModel.new(mm)
+    let scale = if mm { 1.0f64 } else { 0.001f64 }
+    let a = typeo_core.VEC3_ZERO
+    let b = typeo_core.Vec3.new(0.025f64 * scale, 0.0f64, 0.0f64)
+    let start = m.add_vertex(typeo_core.Vertex { point: a })
+    let end = m.add_vertex(typeo_core.Vertex { point: b })
+    let uses: Vec<typeo_core.CoEdge> = []
+    for y in [-sag, sag] {
+        let mid = typeo_core.Vec3.new(0.0125f64 * scale, y * scale, 0.0f64)
+        let curve = m.add_curve_3d(.BSplineCurve {
+            degree: 2u32, control_points: [a, mid, b], weights: [], knots: [0.0f64, 1.0f64],
+            mults: [3u32, 3u32], closed: false, rational: false,
+        })
+        let edge = m.add_edge(typeo_core.Edge {
+            start_vertex: start, end_vertex: end, curve: .Some(curve), tolerance: 0.002f64 * scale,
+        })
+        uses.push(typeo_core.CoEdge { edge, forward: y < 0.0f64 })
+    }
+    let ring = m.add_loop(typeo_core.Loop { coedges: move uses })
+    let surface = m.add_surface(.Plane { frame: typeo_core.Axis2Placement3D.standard() })
+    let f = m.add_face(typeo_core.Face { surface, loops: [ring] })
+    let shell = m.add_shell(typeo_core.Shell { closed: false, faces: [f] })
+    let _ = m.add_body(typeo_core.BRepBody { name: "Lens", kind: .Sheet, shells: [shell] })
+    m
+}
+
+test "STEP protects narrow two-spline faces without altering their topology or broad neighbors" {
+    for mm in [true, false] {
+        let small = spline_lens(0.0005f64, mm)
+        let data = export_step(small, StepOptions {})?
+        let _ = check_step_structure(data)
+        assert data.contains("LENGTH_MEASURE(1.E-5)")
+        assert std.text.count(data, "=EDGE_CURVE(") == 2u64
+        assert std.text.count(data, "=ADVANCED_FACE(") == 1u64
+        let broad = spline_lens(0.01f64, mm)
+        assert export_step(broad, StepOptions {})?.contains("LENGTH_MEASURE(0.002)")
+    }
+}
+
+test "a loose part cannot collapse a thin spline lens in the shared assembly context" {
+    let coarse = make_box_100x50x25()
+    coarse.edges[0].tolerance = 0.1f64
+    let lens = spline_lens(0.001f64, true)
+    for edge in mut lens.edges { edge.tolerance = 0.0001f64 }
+    let parts = [
+        StepAssemblyPart { name: "Pin", model: move lens },
+        StepAssemblyPart { name: "Housing", model: move coarse },
+    ]
+    let step = export_step_assembly(parts, StepOptions {})?
+    let _ = check_step_structure(step)
+    assert step.contains("LENGTH_MEASURE(1.E-5)")
+}

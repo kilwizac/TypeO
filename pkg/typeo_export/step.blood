@@ -1172,11 +1172,12 @@ priv fn emit_curve_3d(
 /// Largest `UNCERTAINTY_MEASURE_WITH_UNIT` written, in millimeters. Readers simplify and merge
 /// geometry within it across the whole file, so one loose edge must not coarsen every other face.
 priv const MAX_UNCERTAINTY_MM: f64 = 5.0e-3f64
+priv const MIN_UNCERTAINTY_MM: f64 = 1.0e-5f64
 
 /// Computes the geometric tolerance in millimeters across a model, from `1e-5` to `MAX_UNCERTAINTY_MM`.
 priv fn compute_uncertainty_mm(model: typeo_core.BRepModel) -> f64 {
     let scale = if model.units_mm { 1.0f64 } else { 1000.0f64 }
-    let tol = 1.0e-5f64
+    let tol = MIN_UNCERTAINTY_MM
     for v in model.vertices {
         let vt = v.tolerance * scale
         if vt.is_finite() && vt > tol && vt <= 1.0f64 { tol = vt }
@@ -1186,6 +1187,48 @@ priv fn compute_uncertainty_mm(model: typeo_core.BRepModel) -> f64 {
         if et.is_finite() && et > tol && et <= 1.0f64 { tol = et }
     }
     std.f64.min(tol, MAX_UNCERTAINTY_MM)
+}
+
+priv fn spline_within_chord(
+    model: typeo_core.BRepModel, curve: typeo_core.Curve3DId, origin: typeo_core.Vec3,
+    axis: typeo_core.Vec3, length: f64, radius: f64,
+) -> bool {
+    let .Some(i) = peek_curve3d_index(model, curve.to_u64()) else { return false }
+    let .BSplineCurve { control_points, closed, .. } = model.curves_3d[i] else { return false }
+    if closed || control_points.len() < 3u64 || control_points.len() > 256u64 { return false }
+    let curved = false
+    for p in control_points {
+        let delta = p.sub(origin)
+        let along = delta.dot(axis)
+        if along < -radius || along > length + radius { return false }
+        let sag_sq = delta.cross(axis).norm_sq()
+        if sag_sq > radius * radius { return false }
+        if sag_sq > 1.0e-20f64 * length * length { curved = true }
+    }
+    curved
+}
+
+priv fn has_subtolerance_lens(model: typeo_core.BRepModel, uncertainty_mm: f64) -> bool {
+    if uncertainty_mm <= MIN_UNCERTAINTY_MM { return false }
+    let tol = if model.units_mm { uncertainty_mm } else { uncertainty_mm * 0.001f64 }
+    for ring in model.loops {
+        if !ring.outer || ring.coedges.len() != 2u64 { continue }
+        let a = model.edges[ring.coedges[0].edge.to_u64()]
+        let b = model.edges[ring.coedges[1].edge.to_u64()]
+        if a.start_vertex == a.end_vertex || a.curve == b.curve { continue }
+        if !(a.start_vertex == b.start_vertex && a.end_vertex == b.end_vertex)
+            && !(a.start_vertex == b.end_vertex && a.end_vertex == b.start_vertex) { continue }
+        let .Some(ca) = a.curve else { continue }
+        let .Some(cb) = b.curve else { continue }
+        let start = model.vertices[a.start_vertex.to_u64()].point
+        let chord = model.vertices[a.end_vertex.to_u64()].point.sub(start)
+        let .Some(axis) = chord.normalize() else { continue }
+        let length = chord.norm()
+        let radius = std.f64.min(tol, 0.1f64 * length)
+        if spline_within_chord(model, ca, start, axis, length, radius)
+            && spline_within_chord(model, cb, start, axis, length, radius) { return true }
+    }
+    false
 }
 
 /// Validates a [[typeo_core.BRepModel]] before STEP emission.
@@ -1925,7 +1968,9 @@ pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fai
     validate_brep_for_step(model)?
     let w = StepWriter.new(estimate_step_cap(model))
     emit_step_header(mut w.buf, options)
-    let ctx = emit_shared_context(mut w, options.schema, compute_uncertainty_mm(model))?
+    let uncertainty = compute_uncertainty_mm(model)
+    if has_subtolerance_lens(model, uncertainty) { uncertainty = MIN_UNCERTAINTY_MM }
+    let ctx = emit_shared_context(mut w, options.schema, uncertainty)?
     let (prod, _, pds) = emit_product(mut w, options.product_name, ctx)
     let _cat = w.emit("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$prod))")
     let bodies = emit_model_bodies(mut w, model)?
@@ -2030,7 +2075,7 @@ pub fn export_step_hierarchy(
     options: StepOptions,
 ) -> str fails { typeo_core.ExportError } {
     validate_hierarchy(parts.len(), groups)?
-    let max_unc = 1.0e-5f64
+    let max_unc = MIN_UNCERTAINTY_MM
     let est_cap: u64 = 8192u64
     for i in 0..parts.len() {
         try {
@@ -2043,6 +2088,12 @@ pub fn export_step_hierarchy(
         est_cap = std.num.min<u64>(est_cap + estimate_step_cap(parts[i].model), 64u64 * 1024u64 * 1024u64)
     }
 
+    for part in parts {
+        if has_subtolerance_lens(part.model, max_unc) {
+            max_unc = MIN_UNCERTAINTY_MM
+            break
+        }
+    }
     let w = StepWriter.new(est_cap)
     emit_step_header(mut w.buf, options)
     let ctx = emit_shared_context(mut w, options.schema, max_unc)?
