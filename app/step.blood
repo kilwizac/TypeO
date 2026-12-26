@@ -135,8 +135,11 @@ priv fn exact_diagnostic(d: typeo_core.Diagnostic) -> typeo_core.Diagnostic {
         || d.code == "PARASOLID_SURFACE_DEPTH" || d.code == "PARASOLID_DEGENERATE_WEIGHT"
         || (d.code.starts_with("PARASOLID_") && d.code.ends_with("_CYCLE")) {
         copy.severity = .Error
-    } else if d.code.starts_with("modern.") && d.stream_path is .Some(stream) {
-        let path = typeo_core.ascii_lower(stream)
+    } else if (d.code.starts_with("modern.") || d.code == "cfb.invalid_zlb" || d.code == "cfb.duplicate_zlb")
+        && d.stream_path is .Some(stream) {
+        let full = typeo_core.ascii_lower(stream)
+        let end = if full.ends_with("__zlb") { full.len() - 5u64 } else { full.len() }
+        let path: view str = full[0u64..end]
         if path.contains("config-") || path.ends_with("localbodies") || path.ends_with("cmgrhdr2")
             || path.ends_with("compinstancetree") || path.ends_with("keywords")
             || path.starts_with("importedcomp/") || path.starts_with("virtualcomp/") {
@@ -260,10 +263,19 @@ priv fn assembly_step(
     let groups = plan_assembly(file, tree, loaded.archive, selection, opts.product_name, scale, mut report)
     if report.diagnostics.has_errors() { return .None }
     let remaining = typeo_container.DEFAULT_MAX_ARCHIVE_BYTES
+    let xt_left = 536_870_912u64
+    let topology_left = 5_000_000u64
     let parts: Vec<typeo_export.StepAssemblyPart> = Vec.with_capacity(report.parts.len())
     for part in mut report.parts {
         let diag = typeo_core.DiagnosticLog.new()
         if load_component(loaded.archive, part, mut remaining, mut diag) is .Some(child) {
+            for blob in child.doc.parasolid_blobs {
+                if blob.bytes.len() > xt_left {
+                    report.diagnostics.error("assembly.transmit_limit", "combined component Parasolid payloads exceed 512 MiB")
+                    return .None
+                }
+                xt_left -= blob.bytes.len()
+            }
             for d in child.doc.diagnostics.entries_view() {
                 if !(d.severity is .Info) { diag.push(exact_diagnostic(d)) }
             }
@@ -271,6 +283,14 @@ priv fn assembly_step(
                 diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
             }
             if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag) is .Some(model) {
+                let count = model.bodies.len() + model.shells.len() + model.faces.len() + model.loops.len()
+                    + model.edges.len() + model.vertices.len() + model.surfaces.len() + model.curves_3d.len()
+                for ring in model.loops { count += ring.coedges.len() }
+                if count > topology_left {
+                    report.diagnostics.error("assembly.topology_limit", "combined part definitions exceed five million B-Rep records")
+                    return .None
+                }
+                topology_left -= count
                 let stem = typeo_sw.path_stem(part.reference)
                 let name = if child.doc.meta.configurations.len() > 1u64 && part.configuration is .Some(cfg) {
                     "$stem [$cfg]"

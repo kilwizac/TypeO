@@ -547,7 +547,11 @@ priv fn parse_cfb_with_budget(
                     detail: "CFB stream '${full_path}' size ${stream_size} exceeds limit ${max_stream_bytes}",
                 }
             }
-            let want_payload = stream_matches_filter(full_path, filter)
+            let want_payload = if typeo_core.str_ends_with_ascii_ci(full_path, "__zlb") {
+                stream_matches_filter(full_path[0u64..full_path.len() - 5u64], filter)
+            } else {
+                stream_matches_filter(full_path, filter)
+            }
                 || cfb_stream_has_modern_marker(
                     bytes,
                     ministream.view_of(),

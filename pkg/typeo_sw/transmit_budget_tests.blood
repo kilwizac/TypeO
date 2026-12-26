@@ -1,0 +1,63 @@
+namespace typeo_sw
+
+test "direct, inline and bare zlib transmits share the extraction ceiling" {
+    let data = b"PS\x00\x00\x00\x1CParasolid (partition)"
+    let inline = std.bytes.Writer.new()
+    inline.push_bytes(b"opaque prefix")
+    inline.push_bytes(data)
+    let direct: Vec<u8> = []
+    direct.push_bytes(data)
+    let inputs = [move direct, inline.into_vec(), std.compress.deflate.deflate_zlib(data)]
+    for input in inputs {
+        let diag = typeo_core.DiagnosticLog.new()
+        let blobs = extract_parasolid_from_stream("Partition", "Main", input.view_of(), data.len(), mut diag)
+        assert blobs.len() == 1u64 && blobs[0].bytes.view_of().eq(data)
+        assert diag.is_empty()
+        let over = extract_parasolid_from_stream("Partition", "Main", input.view_of(), data.len() - 1u64, mut diag)
+        assert over.is_empty() && diag.entries[0].code == "sw.parasolid_max_out"
+    }
+}
+
+test "transmit budget spans chunks, wrapped blobs and configurations without retaining partial results" {
+    let a = b"PS\x00\x00\x00\x1CParasolid"
+    let b = b" (partition)"
+    let size = a.len() + b.len()
+    let one = build_guid_blob_multi(a, b)
+    let two = one.clone()
+    two.push_bytes(one.view_of())
+    for (input, budget) in [(one.clone(), size - 1u64), (move two, size * 2u64 - 1u64)] {
+        let diag = typeo_core.DiagnosticLog.new()
+        let over = extract_parasolid_from_stream("Partition", "Default", input.view_of(), budget, mut diag)
+        assert over.is_empty() && diag.entries[0].code == "sw.parasolid_max_out"
+    }
+    let archive = typeo_core.ContainerArchive.new(.ModernSw)
+    archive.add_stream("Contents/Config-0-Partition", one.clone(), false)
+    archive.add_stream("Contents/Config-1-Partition", move one, false)
+    let configs = [ConfigInfo { index: 0u32, name: "Short" }, ConfigInfo { index: 1u32, name: "Long" }]
+    let diag = typeo_core.DiagnosticLog.new()
+    assert extract_parasolid_blobs_with_limit(archive, configs, 2u64 * size, mut diag).len() == 2u64
+    assert extract_parasolid_blobs_with_limit(archive, configs, 2u64 * size - 1u64, mut diag).is_empty()
+    assert diag.entries[0].code == "sw.parasolid_max_out"
+}
+
+test "truncated chunks, false sizes, zlib garbage and nonzero terminators never yield a partial transmit" {
+    let wrapped = build_guid_blob_multi(b"PS\x00\x00\x00\x1CParasolid", b" (partition)")
+    let size = wrapped.len()
+    wrapped.push_bytes([0u8; 8])
+    wrapped[2] += 8u8
+    let diag = typeo_core.DiagnosticLog.new()
+    assert extract_parasolid_from_stream("Partition", "Default", wrapped.view_of(), 1024u64, mut diag).len() == 1u64
+    let second = 30u64 + std.bytes.load_u32_le(wrapped.view_of(), 26u64).to_u64()
+    for offset in [2u64, 22u64, 26u64, second, second + 4u64, second + 8u64, size, size + 7u64] {
+        let corrupt = wrapped.clone()
+        corrupt[offset] += 1u8
+        let d = typeo_core.DiagnosticLog.new()
+        let blobs = extract_parasolid_from_stream("Partition", "Default", corrupt.view_of(), 1024u64, mut d)
+        assert blobs.is_empty() && d.warning_count() == 1u64
+    }
+    for cut in [22u64, second, second + 5u64, size - 1u64, size + 3u64] {
+        let d = typeo_core.DiagnosticLog.new()
+        assert extract_parasolid_from_stream("Partition", "Default", wrapped.view_of()[0..cut], 1024u64, mut d).is_empty()
+        assert d.warning_count() == 1u64
+    }
+}

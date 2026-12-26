@@ -3,7 +3,7 @@
 /// and `Config-<N>` for imported STEP/IGES/vendor parts (§3.6, §8).
 namespace typeo_sw
 
-/// Default zip-bomb cap per extracted Parasolid transmit payload (128 MiB).
+/// Cumulative extraction cap across all Parasolid streams in one document (128 MiB).
 pub const PARASOLID_MAX_OUT: u64 = 134_217_728u64
 
 /// 16-byte SOLIDWORKS Parasolid blob GUID marker (§3.6):
@@ -53,197 +53,156 @@ priv fn classify_parasolid_payload(bytes: [u8]) -> u8 {
     0u8
 }
 
-/// Extracts single- or multi-chunk GUID-wrapped zlib Parasolid payloads (as well as raw
-/// uncompressed `PS\0\0` / `**` transmits) from one stream buffer, reusing `scratch`.
-priv fn extract_parasolid_from_stream_with_scratch(
+priv struct TransmitBudget {
+    priv remaining: u64
+    priv records_left: u64 = 65_536u64
+    priv labels_left: u64 = 16_777_216u64
+    priv failed: bool = false
+    priv scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+}
+
+@derive(Copy)
+priv enum TransmitError {
+    Limit
+    Length
+    Inflate
+}
+
+priv fn TransmitBudget.charge(mut budget: TransmitBudget, count: u64) fails { TransmitError } {
+    if count > budget.remaining || budget.records_left == 0u64 { fail TransmitError.Limit }
+    budget.remaining -= count
+    budget.records_left -= 1u64
+}
+
+priv fn TransmitBudget.label(mut budget: TransmitBudget, path: str, name: str) fails { TransmitError } {
+    let size = path.len() + name.len()
+    if size > budget.labels_left { fail TransmitError.Limit }
+    budget.labels_left -= size
+}
+
+priv fn inflate_transmit(
+    data: [u8],
+    marker: u64,
+    mut budget: TransmitBudget,
+) -> (Vec<u8>, u64) fails { TransmitError } {
+    let declared = if marker >= 4u64 { std.bytes.load_u32_le(data, marker - 4u64).to_u64() } else { 0u64 }
+    let end = if declared > 0u64 { marker + declared } else { data.len() }
+    let pos = marker + 16u64
+    if end > data.len() || pos + 8u64 > end { fail TransmitError.Length }
+    let combined: Vec<u8> = []
+    while pos < end {
+        if pos + 8u64 > end { fail TransmitError.Length }
+        let dsz = std.bytes.load_u32_le(data, pos).to_u64()
+        let csz = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        pos += 8u64
+        if dsz == 0u64 && csz == 0u64 {
+            if declared != 0u64 && pos != end { fail TransmitError.Length }
+            break
+        }
+        if dsz == 0u64 || csz < 2u64 || csz > end - pos { fail TransmitError.Length }
+        budget.charge(dsz)?
+        let opts = std.compress.deflate.Options { max_out: dsz, size_hint: std.num.min<u64>(dsz, 1_048_576u64) }
+        let result = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+            data[pos..pos + csz], opts, mut budget.scratch, mut combined,
+        ) ?? fail TransmitError.Inflate
+        if result.written != dsz || result.consumed != csz { fail TransmitError.Length }
+        pos += csz
+    }
+    if combined.is_empty() { fail TransmitError.Length }
+    (move combined, pos)
+}
+
+priv fn extract_transmits(
     stream_path: str,
     config_name: str,
     data: [u8],
-    max_out: u64,
-    mut scratch: std.compress.deflate.InflateScratch,
+    mut budget: TransmitBudget,
     mut diag: typeo_core.DiagnosticLog,
-) -> Vec<ExtractedParasolid> {
-    let out: Vec<ExtractedParasolid> = []
+) -> Vec<ExtractedParasolid> fails { TransmitError } {
     let n = data.len()
-    if n < 4u64 { return out }
-
-    // 1. Direct uncompressed binary `PS\0\0` or ASCII `**` transmit at offset 0
+    if n < 4u64 { return [] }
     let direct_kind = classify_parasolid_payload(data)
-    if direct_kind == 1u8 || direct_kind == 3u8 {
-        let copy_vec: Vec<u8> = Vec.with_capacity(n)
-        copy_vec.push_bytes(data)
-        out.push(ExtractedParasolid {
-            config_name: config_name.clone(),
-            source_stream: stream_path.clone(),
-            bytes: move copy_vec,
-            is_text: direct_kind == 3u8,
-        })
-        return out
-    }
-
-    // 2. GUID-wrapped single- or multi-chunk RFC 1950 zlib blobs (§3.6)
-    let search_pos: u64 = 0u64
-    while search_pos + 24u64 <= n {
-        let marker_pos = data.find(search_pos, n, PARASOLID_BLOB_GUID)
-        if marker_pos >= n { break }
-
-        let blob_limit: u64 = if marker_pos >= 4u64 && marker_pos + 24u64 <= n {
-            let bsz = std.bytes.load_u32_le(data, marker_pos - 4u64).to_u64()
-            let csz0 = std.bytes.load_u32_le(data, marker_pos + 20u64).to_u64()
-            if bsz >= 24u64 && 24u64 + csz0 <= bsz && marker_pos + bsz <= n {
-                marker_pos + bsz
-            } else if bsz >= 8u64 && 8u64 + csz0 <= bsz && marker_pos + 16u64 + bsz <= n {
-                marker_pos + 16u64 + bsz
-            } else {
-                n
-            }
-        } else {
-            n
-        }
-
-        let pos = marker_pos + 16u64
-        let combined: Vec<u8> = []
-        let chunk_count: u64 = 0u64
-        let failed = false
-
-        while pos + 10u64 <= blob_limit {
-            let dsz = std.bytes.load_u32_le(data, pos).to_u64()
-            let csz = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
-            let zstart = pos + 8u64
-            if csz < 2u64 || zstart + csz > n {
-                break
-            }
-            if !is_zlib_header(data[zstart..zstart + csz]) {
-                break
-            }
-            if combined.len() >= max_out {
-                diag.push(
-                    typeo_core.Diagnostic.warn("sw.parasolid_max_out", "Parasolid blob exceeded max_out cap (${max_out} bytes)")
-                        .with_stream(stream_path.clone()),
-                )
-                failed = true
-                break
-            }
-            let remaining_cap = max_out - combined.len()
-            let chunk_cap = if dsz > 0u64 && dsz < remaining_cap { dsz } else { remaining_cap }
-            let opts = std.compress.deflate.Options { max_out: chunk_cap, size_hint: chunk_cap }
-            let inflated_ok = try {
-                let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
-                    data[zstart..zstart + csz],
-                    opts,
-                    mut scratch,
-                    mut combined,
-                )?
-                true
-            } catch {
-                std.compress.deflate.Error.OutputTooLarge => {
-                    diag.push(
-                        typeo_core.Diagnostic.warn("sw.parasolid_output_too_large", "Parasolid zlib chunk exceeded max_out cap")
-                            .with_stream(stream_path.clone()),
-                    )
-                    false
-                },
-                std.compress.deflate.Error.Malformed
-                | std.compress.deflate.Error.Truncated
-                | std.compress.deflate.Error.ChecksumMismatch
-                | std.compress.deflate.Error.BlockLimit
-                | std.compress.deflate.Error.UnsupportedDictionary => {
-                    diag.push(
-                        typeo_core.Diagnostic.warn("sw.parasolid_inflate_failed", "failed to inflate Parasolid zlib chunk at offset ${zstart}")
-                            .with_stream(stream_path.clone()),
-                    )
-                    false
-                },
-            }
-            if !inflated_ok {
-                failed = true
-                break
-            }
-            chunk_count += 1u64
-            pos = zstart + csz
-            // Stop continuation if next chunk does not start with a zlib header
-            if pos + 10u64 > blob_limit || !is_zlib_header(data[pos + 8u64..n]) {
-                break
-            }
-        }
-
-        if !failed && chunk_count > 0u64 && !combined.is_empty() {
+    let out: Vec<ExtractedParasolid> = []
+    if direct_kind == 0u8 {
+        let search_pos = 0u64
+        while search_pos + 16u64 <= n {
+            let marker = data.find(search_pos, n, PARASOLID_BLOB_GUID)
+            if marker >= n { break }
+            let (combined, next) = inflate_transmit(data, marker, mut budget)?
+            budget.label(stream_path, config_name)?
             let kind = classify_parasolid_payload(combined.view_of())
             if kind == 1u8 || kind == 3u8 {
                 out.push(ExtractedParasolid {
-                    config_name: config_name.clone(),
-                    source_stream: stream_path.clone(),
-                    bytes: move combined,
-                    is_text: kind == 3u8,
+                    config_name: config_name.clone(), source_stream: stream_path.clone(),
+                    bytes: move combined, is_text: kind == 3u8,
                 })
             } else if kind == 2u8 {
-                diag.push(
-                    typeo_core.Diagnostic.info("sw.parasolid_deltas_skipped", "skipped Parasolid rollback (deltas) blob")
-                        .with_stream(stream_path.clone()),
-                )
+                diag.push(typeo_core.Diagnostic.info("sw.parasolid_deltas_skipped", "skipped Parasolid rollback (deltas) blob")
+                    .with_stream(stream_path.clone()))
             } else {
-                diag.push(
-                    typeo_core.Diagnostic.warn("sw.parasolid_unknown_payload", "GUID-wrapped zlib blob did not begin with PS or ** header")
-                        .with_stream(stream_path.clone()),
-                )
+                diag.push(typeo_core.Diagnostic.warn("sw.parasolid_unknown_payload", "GUID-wrapped zlib blob did not begin with PS or ** header")
+                    .with_stream(stream_path.clone()))
             }
+            search_pos = next
         }
-        search_pos = if pos > marker_pos + 16u64 { pos } else { marker_pos + 16u64 }
+        if search_pos > 0u64 { return out }
     }
 
-    if !out.is_empty() { return out }
-
-    // 3. Fallback: bare zlib stream at offset 0 inflating to Parasolid transmit
+    let bytes: Vec<u8> = []
     if is_zlib_header(data) {
-        let inflated: Vec<u8> = []
-        let opts = std.compress.deflate.Options { max_out }
-        let ok = try {
-            let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(data, opts, mut scratch, mut inflated)?
-            true
+        if budget.remaining == 0u64 { fail TransmitError.Limit }
+        let opts = std.compress.deflate.Options { max_out: budget.remaining }
+        let result = try {
+            std.compress.deflate.inflate_zlib_consumed_with_scratch_into(data, opts, mut budget.scratch, mut bytes)?
         } catch {
-            std.compress.deflate.Error.Malformed
-            | std.compress.deflate.Error.Truncated
-            | std.compress.deflate.Error.OutputTooLarge
-            | std.compress.deflate.Error.ChecksumMismatch
-            | std.compress.deflate.Error.BlockLimit
-            | std.compress.deflate.Error.UnsupportedDictionary => false,
+            std.compress.deflate.Error.OutputTooLarge => fail TransmitError.Limit,
+            _ => fail TransmitError.Inflate,
         }
-        if ok {
-            let kind = classify_parasolid_payload(inflated.view_of())
-            if kind == 1u8 || kind == 3u8 {
-                out.push(ExtractedParasolid {
-                    config_name: config_name.clone(),
-                    source_stream: stream_path.clone(),
-                    bytes: move inflated,
-                    is_text: kind == 3u8,
-                })
-                return out
-            }
-        }
+        if result.consumed != n { fail TransmitError.Length }
+        budget.charge(bytes.len())?
+    } else {
+        let pos = if direct_kind > 0u8 { 0u64 } else { data.find(0u64, n, b"PS\x00\x00") }
+        if pos >= n || (pos != 0u64 && n - pos < 16u64) { return [] }
+        budget.charge(n - pos)?
+        bytes.push_bytes(data[pos..n])
     }
-
-    // 4. Fallback: inline uncompressed `PS\0\0` embedded inside a wrapper stream
-    let ps_magic: [u8; 4] = [0x50u8, 0x53u8, 0x00u8, 0x00u8]
-    let ps_pos = data.find(0u64, n, ps_magic)
-    if ps_pos < n && n - ps_pos >= 16u64 {
-        let kind = classify_parasolid_payload(data[ps_pos..n])
-        if kind == 1u8 {
-            let copy_vec: Vec<u8> = Vec.with_capacity(n - ps_pos)
-            copy_vec.push_bytes(data[ps_pos..n])
-            out.push(ExtractedParasolid {
-                config_name: config_name.clone(),
-                source_stream: stream_path.clone(),
-                bytes: move copy_vec,
-                is_text: false,
-            })
-        }
+    let kind = classify_parasolid_payload(bytes.view_of())
+    if kind == 1u8 || kind == 3u8 {
+        budget.label(stream_path, config_name)?
+        out.push(ExtractedParasolid {
+            config_name: config_name.clone(), source_stream: stream_path.clone(),
+            bytes: move bytes, is_text: kind == 3u8,
+        })
     }
-
     out
 }
 
+priv fn extract_with_budget(
+    stream_path: str,
+    config_name: str,
+    data: [u8],
+    mut budget: TransmitBudget,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Vec<ExtractedParasolid> {
+    if budget.failed { return [] }
+    try {
+        extract_transmits(stream_path, config_name, data, mut budget, mut diag)?
+    } catch {
+        e => {
+            budget.failed = true
+            let d = match e {
+                .Limit => typeo_core.Diagnostic.warn("sw.parasolid_max_out", "Parasolid extraction exceeded the cumulative byte or record limit"),
+                .Length => typeo_core.Diagnostic.warn("sw.parasolid_length_mismatch", "truncated Parasolid blob or inconsistent chunk lengths"),
+                .Inflate => typeo_core.Diagnostic.warn("sw.parasolid_inflate_failed", "failed to inflate Parasolid zlib data"),
+            }
+            diag.push(d.with_stream(stream_path.clone()))
+            []
+        },
+    }
+}
+
 /// Extracts single- or multi-chunk GUID-wrapped zlib Parasolid payloads (as well as raw
-/// uncompressed `PS\0\0` / `**` transmits) from one stream buffer.
+/// uncompressed PS or ASCII transmits) from one stream buffer.
 pub fn extract_parasolid_from_stream(
     stream_path: str,
     config_name: str,
@@ -251,8 +210,8 @@ pub fn extract_parasolid_from_stream(
     max_out: u64,
     mut diag: typeo_core.DiagnosticLog,
 ) -> Vec<ExtractedParasolid> {
-    let scratch = std.compress.deflate.InflateScratch.new()
-    extract_parasolid_from_stream_with_scratch(stream_path, config_name, data, max_out, mut scratch, mut diag)
+    let budget = TransmitBudget { remaining: max_out }
+    extract_with_budget(stream_path, config_name, data, mut budget, mut diag)
 }
 
 /// Locates and unpacks embedded Parasolid XT payloads across configurations using the §3.6 / §8
@@ -277,7 +236,7 @@ pub fn extract_parasolid_blobs_with_limit(
 ) -> Vec<ExtractedParasolid> {
     let all_blobs: Vec<ExtractedParasolid> = []
     let visited_streams: std.SecureMap<str, u8> = sw_secure_map()
-    let scratch = std.compress.deflate.InflateScratch.new()
+    let budget = TransmitBudget { remaining: max_out }
 
     // Report GhostPartition streams transparently without extracting them as active geometry
     for entry in archive.entries_view() {
@@ -307,7 +266,8 @@ pub fn extract_parasolid_blobs_with_limit(
             if archive.get_bytes_ci(p) is .Some(bs) {
                 visited_streams.insert(move key, 1u8)
                 let real_path = if archive.get_entry_ci(p) is .Some(e) { e.path.clone() } else { p.clone() }
-                let blobs = extract_parasolid_from_stream_with_scratch(real_path, cfg.name, bs, max_out, mut scratch, mut diag)
+                let blobs = extract_with_budget(real_path, cfg.name, bs, mut budget, mut diag)
+                if budget.failed { return [] }
                 cfg_found += blobs.len()
                 all_blobs.append_move(move blobs)
             }
@@ -327,7 +287,8 @@ pub fn extract_parasolid_blobs_with_limit(
                 if archive.get_bytes_ci(p) is .Some(bs) {
                     visited_streams.insert(move key, 1u8)
                     let real_path = if archive.get_entry_ci(p) is .Some(e) { e.path.clone() } else { p.clone() }
-                    let blobs = extract_parasolid_from_stream_with_scratch(real_path, cfg.name, bs, max_out, mut scratch, mut diag)
+                    let blobs = extract_with_budget(real_path, cfg.name, bs, mut budget, mut diag)
+                    if budget.failed { return [] }
                     if !blobs.is_empty() {
                         diag.push(
                             typeo_core.Diagnostic.info("sw.parasolid_localbodies_fallback", "extracted Parasolid body from fallback stream '$real_path'")
@@ -362,7 +323,8 @@ pub fn extract_parasolid_blobs_with_limit(
             } else {
                 "Default"
             }
-            let blobs = extract_parasolid_from_stream_with_scratch(entry.path, cname, bs, max_out, mut scratch, mut diag)
+            let blobs = extract_with_budget(entry.path, cname, bs, mut budget, mut diag)
+            if budget.failed { return [] }
             all_blobs.append_move(move blobs)
         }
     }

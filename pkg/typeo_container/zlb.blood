@@ -43,7 +43,10 @@ priv fn decode_cfb_zlb(
         let path = archive.entries_view()[i].path.clone()
         if path.len() <= 5u64 { continue }
         let .Some(raw) = archive.payload_at(i) else { continue }
-        if raw.len() < 16u64 || !raw[0..16u64].eq(ZLB_GUID) { continue }
+        if raw.len() < 16u64 || !raw[0..16u64].eq(ZLB_GUID) {
+            archive.diagnostics.push(typeo_core.Diagnostic.warn("cfb.invalid_zlb", "missing GUID on classic zlib stream").with_stream(path))
+            continue
+        }
         let prefix: view str = path[0..path.len() - 5u64]
         let name = prefix.to_owned()
         if archive.contains_ci(name) {
