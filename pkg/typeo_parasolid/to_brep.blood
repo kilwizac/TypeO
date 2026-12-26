@@ -1125,6 +1125,9 @@ priv fn convert_edge(
         if unwrap_intersection_curve(doc, curve_idx) is .Some((inter_idx, combined_sense)) {
             let cid = build_intersection_curve_for_edge(doc, inter_idx, combined_sense, edge_ends_pts, mut ctx)
             (.Some(cid), combined_sense != '-')
+        } else if edge_ends_pts.is_some() && is_surface_curve(doc, curve_idx) {
+            let sampled = sample_fin_curve_cached_mm(doc, curve_idx, mut ctx.blend_cache, edge_ends_pts)
+            (.Some(add_sampled_curve(sampled, curve_idx, mut ctx)), true)
         } else {
             let (cid, csense) = convert_curve_3d(doc, curve_idx, 0u64, mut ctx)?
             (.Some(cid), csense != '-')
@@ -1382,6 +1385,48 @@ priv fn assign_planar_outer_loop(
     }
 }
 
+/// A vertex-only loop marks a pole of the outer sheet of a spindle torus. A bare torus and the
+/// other boundary alone also admit the self-intersecting continuation through that pole. Bound the
+/// meridian by both physical poles, using four exact quadratic circular arcs of at most 90 degrees.
+priv fn bounded_spindle_surface(
+    doc: XtDocument,
+    loop_idx: u32,
+    surf_id: typeo_core.SurfaceId,
+    mut model: typeo_core.BRepModel,
+) -> Option<typeo_core.SurfaceId> {
+    let .Torus { frame, major_radius, minor_radius } = model.surfaces[surf_id.to_u64()] else { return .None }
+    if !(major_radius > 0.0f64 && major_radius < minor_radius && minor_radius.is_finite()) { return .None }
+    let lnode = doc.node_view(loop_idx)?
+    let fin = doc.node_view(lnode.ptr("halfedge"))?
+    if fin.ptr("edge") != 0u32 || fin.ptr("forward") != fin.index || fin.ptr("backward") != fin.index { return .None }
+    let p = vertex_point_mm(doc, fin.ptr("vertex"))?
+    let half_height = ((minor_radius - major_radius) * (minor_radius + major_radius)).sqrt()
+    let up = frame.axis.scale(half_height)
+    let lower = frame.origin.sub(up)
+    let upper = frame.origin.add(up)
+    if !half_height.is_finite() || std.f64.min(p.dist(lower), p.dist(upper)) > DEFAULT_TOL_M * M_TO_MM { return .None }
+    let half_arc = std.f64.acos(-major_radius / minor_radius)
+    let weight = (0.25f64 * half_arc).cos()
+    let poles: Vec<typeo_core.Vec3> = [lower]
+    for i in 1u64..8u64 {
+        let (s, c) = ((0.25f64 * i.to_f64() - 1.0f64) * half_arc).sin_cos()
+        let r = if i % 2u64 == 0u64 { minor_radius } else { minor_radius / weight }
+        let radial = frame.ref_direction.scale(major_radius + r * c)
+        poles.push(frame.origin.add(radial).add(frame.axis.scale(r * s)))
+    }
+    poles.push(upper)
+    let profile = model.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+        degree: 2u32,
+        control_points: poles,
+        weights: [1.0f64, weight, 1.0f64, weight, 1.0f64, weight, 1.0f64, weight, 1.0f64],
+        knots: [0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64],
+        mults: [3u32, 2u32, 2u32, 2u32, 3u32],
+        closed: false,
+        rational: true,
+    })
+    .Some(model.add_surface(typeo_core.Surface.Revolution { profile, origin: frame.origin, axis: frame.axis }))
+}
+
 /// Converts a `14 FACE` node into `BRepModel.faces`.
 priv fn convert_face(
     doc: XtDocument,
@@ -1420,8 +1465,19 @@ priv fn convert_face(
         visited.insert(cur_loop, ())
         steps += 1u64
         if convert_loop(doc, cur_loop, first_loop, mut ctx)? is .Some(lid) {
+            if ctx.model.surfaces[surf_id.to_u64()] is .Plane { .. } {
+                let n = ctx.model.loops[lid.to_u64()].coedges.len()
+                for i in 0..n {
+                    let a = ctx.model.loops[lid.to_u64()].coedges[i]
+                    let b = ctx.model.loops[lid.to_u64()].coedges[(i + 1u64) % n]
+                    align_tapered_intersection(mut ctx.model, a, b)
+                    align_tapered_intersection(mut ctx.model, b, a)
+                }
+            }
             loops.push(lid)
             first_loop = false
+        } else if bounded_spindle_surface(doc, cur_loop, surf_id, mut ctx.model) is .Some(bounded) {
+            surf_id = bounded
         }
         let .Some(lnode) = doc.node_view(cur_loop) else { break }
         cur_loop = lnode.ptr("next")
@@ -1476,6 +1532,7 @@ priv fn convert_shell(
     }
 
     if faces.is_empty() { return .None }
+    if closed { split_pinched_extrusions(mut ctx.model, mut faces) }
     .Some(ctx.model.add_shell(typeo_core.Shell { closed, faces }))
 }
 

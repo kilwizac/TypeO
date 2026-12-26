@@ -1,0 +1,259 @@
+namespace typeo_parasolid
+
+priv struct ExtrusionCut {
+    priv ring_index: u64
+    priv outer_index: u64
+    priv on_ring: typeo_core.Vec3
+    priv on_outer: typeo_core.Vec3
+    priv section: typeo_core.Curve3D
+    priv same_sense: bool
+}
+
+@derive(Copy)
+priv enum SectionContact {
+    OneSide
+    Crossing { point: typeo_core.Vec3, positive_after: bool }
+}
+
+/// One sign change of the clamped control polygon brackets exactly one interior section
+/// crossing. No changes mean a one-sided trim; more than one leaves the cut ambiguous.
+priv fn section_crossing(
+    model: typeo_core.BRepModel,
+    use: typeo_core.CoEdge,
+    origin: typeo_core.Vec3,
+    normal: typeo_core.Vec3,
+) -> Option<SectionContact> {
+    let edge = model.edges[use.edge.to_u64()]
+    let cid = edge.curve?
+    let a = model.vertices[edge.start_vertex.to_u64()].point
+    let b = model.vertices[edge.end_vertex.to_u64()].point
+    if model.curves_3d[cid.to_u64()] is .Line { .. } {
+        if a.sub(origin).dot(normal) * b.sub(origin).dot(normal) > 0.0f64 { return .Some(.OneSide) }
+        return .None
+    }
+    let .ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fid) } = model.curves_3d[cid.to_u64()] else { return .None }
+    let .BSplineCurve { degree, control_points, weights, knots, mults, rational: false, .. } = model.curves_3d[fid.to_u64()] else {
+        return .None
+    }
+    let n = control_points.len()
+    let deg = degree.to_u64()
+    if (deg != 1u64 && deg != 3u64) || n <= deg || !weights.is_empty() { return .None }
+    let (start, end) = if edge.same_sense { (a, b) } else { (b, a) }
+    if control_points[0] != start || control_points[n - 1u64] != end { return .None }
+    let sign = 0.0f64
+    let crossed = false
+    for i in 0..n {
+        let h = control_points[i].sub(origin).dot(normal)
+        if !h.is_finite() { return .None }
+        if h == 0.0f64 {
+            if i != 0u64 && i != n - 1u64 {
+                if deg != 1u64 || sign * control_points[i + 1u64].sub(origin).dot(normal) >= 0.0f64 { return .None }
+            }
+            continue
+        }
+        if sign * h < 0.0f64 {
+            if crossed { return .None }
+            crossed = true
+        }
+        sign = h
+    }
+    if sign == 0.0f64 { return .None }
+    if !crossed { return .Some(.OneSide) }
+    let flat = expand_flat_knots(knots.view_of(), mults.view_of())?
+    if flat.len() != n + deg + 1u64 { return .None }
+    let basis = SplineBasis { degree: deg, count: n, knots: flat, periodic: false }
+    let lo = basis.knots[deg]
+    let hi = basis.knots[n]
+    for _ in 0..64u64 {
+        let mid = 0.5f64 * (lo + hi)
+        let p = cached_bcurve_eval_point(basis, control_points.view_of(), weights.view_of(), mid)
+        let h = p.sub(origin).dot(normal)
+        if !h.is_finite() { return .None }
+        if h == 0.0f64 || lo == mid || hi == mid {
+            let positive_after = (sign > 0.0f64) == (edge.same_sense == use.forward)
+            return .Some(.Crossing { point: p, positive_after })
+        }
+        if h * sign > 0.0f64 { hi = mid } else { lo = mid }
+    }
+    .None
+}
+
+priv fn section_radius(
+    frame: typeo_core.Axis2Placement3D,
+    major: f64,
+    minor: f64,
+    p: typeo_core.Vec3,
+) -> Option<typeo_core.Vec3> {
+    let y = frame.y_axis()?
+    let d = p.sub(frame.origin)
+    let radial = typeo_core.Vec3.new(d.dot(frame.ref_direction) / major, d.dot(y) / minor, 0.0f64).normalize()?
+    let on_ellipse = frame.ref_direction.scale(major * radial.x).add(y.scale(minor * radial.y))
+    if !on_ellipse.is_finite() || d.dist(on_ellipse) > INTERSECTION_NEWTON_TOL_MM { return .None }
+    .Some(radial)
+}
+
+/// The only boundary crossings of a section through the pinched vertex must be the far
+/// side of its aperture and the opposite outer trim, in that order on a single half-ellipse.
+priv fn pinched_extrusion_cut(model: typeo_core.BRepModel, face: typeo_core.Face) -> Option<ExtrusionCut> {
+    if face.loops.len() != 1u64 { return .None }
+    let .LinearExtrusion { section, direction } = model.surfaces[face.surface.to_u64()] else { return .None }
+    let .Ellipse { frame, semi_major, semi_minor } = model.curves_3d[section.to_u64()] else { return .None }
+    if semi_minor <= 0.0f64 || semi_major < semi_minor { return .None }
+    let coedges = model.loops[face.loops[0].to_u64()].coedges.view_of()
+    if coedges.len() < 4u64 { return .None }
+    let ring: Option<u64> = .None
+    for i in 0..coedges.len() {
+        let e = model.edges[coedges[i].edge.to_u64()]
+        if e.start_vertex == e.end_vertex {
+            if ring.is_some() { return .None }
+            ring = .Some(i)
+        }
+    }
+    let ring_index = ring?
+    let apex = model.edges[coedges[ring_index].edge.to_u64()].start_vertex
+    let p = model.vertices[apex.to_u64()].point
+    let den = direction.dot(frame.axis)
+    if den.abs() <= 1.0e-12f64 { return .None }
+    let center = frame.origin.add(direction.scale(p.sub(frame.origin).dot(frame.axis) / den))
+    let iso = typeo_core.Axis2Placement3D.new(center, frame.axis, frame.ref_direction)
+    let outer_hit: Option<(u64, typeo_core.Vec3)> = .None
+    let ring_hit: Option<(typeo_core.Vec3, bool)> = .None
+    let vertices = make_visited_set()
+    let prev = apex
+    for step in 0..coedges.len() {
+        let i = (ring_index + step) % coedges.len()
+        let ce = coedges[i]
+        let e = model.edges[ce.edge.to_u64()]
+        let (s, t) = if ce.forward { (e.start_vertex, e.end_vertex) } else { (e.end_vertex, e.start_vertex) }
+        if s != prev { return .None }
+        prev = t
+        if i != ring_index {
+            if vertices.contains(s.index) { return .None }
+            vertices.insert(s.index, ())
+            if s != apex && model.vertices[s.to_u64()].point.sub(p).dot(frame.axis).abs() <= INTERSECTION_CHORD_TOL_MM {
+                return .None
+            }
+        }
+        if section_crossing(model, ce, p, frame.axis)? is .Crossing { point, positive_after } {
+            if ce.pcurve.is_some() { return .None }
+            if i == ring_index {
+                ring_hit = .Some((point, positive_after))
+            } else {
+                let (_, ring_positive) = ring_hit?
+                if positive_after == ring_positive || s == apex || t == apex || outer_hit.is_some() { return .None }
+                outer_hit = .Some((i, point))
+            }
+        }
+    }
+    if prev != apex { return .None }
+    let (on_ring, _) = ring_hit?
+    let (outer_index, on_outer) = outer_hit?
+    let a = section_radius(iso, semi_major, semi_minor, p)?
+    let b = section_radius(iso, semi_major, semi_minor, on_ring)?
+    let c = section_radius(iso, semi_major, semi_minor, on_outer)?
+    if a.cross(b).z * a.cross(c).z <= 0.0f64 || a.dot(b) <= a.dot(c) { return .None }
+    if on_ring.dist(p) <= INTERSECTION_CHORD_TOL_MM || on_ring.dist(on_outer) <= INTERSECTION_CHORD_TOL_MM { return .None }
+    .Some(ExtrusionCut {
+        ring_index, outer_index, on_ring, on_outer,
+        section: typeo_core.Curve3D.Ellipse { frame: iso, semi_major, semi_minor },
+        same_sense: c.cross(b).z > 0.0f64,
+    })
+}
+
+priv fn opposite_loop(
+    model: typeo_core.BRepModel,
+    faces: [typeo_core.FaceId],
+    own: typeo_core.LoopId,
+    coedge: typeo_core.CoEdge,
+) -> Option<typeo_core.LoopId> {
+    let opposite: Option<typeo_core.LoopId> = .None
+    for fid in faces {
+        for lid in model.faces[fid.to_u64()].loops {
+            if lid == own { continue }
+            for ce in model.loops[lid.to_u64()].coedges {
+                if ce.edge != coedge.edge { continue }
+                if opposite.is_some() || ce.forward == coedge.forward || ce.pcurve.is_some() { return .None }
+                opposite = .Some(lid)
+            }
+        }
+    }
+    opposite
+}
+
+/// Split both uses of the same carrier, retaining the native curve and its parameter direction.
+priv fn split_section_edge(
+    mut model: typeo_core.BRepModel,
+    ce: typeo_core.CoEdge,
+    opposite: typeo_core.LoopId,
+    p: typeo_core.Vec3,
+) -> (typeo_core.VertexId, typeo_core.CoEdge, typeo_core.CoEdge) {
+    let index = ce.edge.to_u64()
+    let edge = model.edges[index]
+    let v = model.add_vertex(typeo_core.Vertex { point: p, tolerance: edge.tolerance })
+    model.edges[index].end_vertex = v
+    edge.start_vertex = v
+    let second = model.add_edge(edge)
+    let other = typeo_core.CoEdge { edge: second, forward: ce.forward }
+    let (left, right) = if ce.forward { (ce, other) } else { (other, ce) }
+    let uses: Vec<typeo_core.CoEdge> = []
+    for item in model.loops[opposite.to_u64()].coedges {
+        if item.edge == ce.edge {
+            uses.push(typeo_core.CoEdge { edge: right.edge, forward: !ce.forward })
+            uses.push(typeo_core.CoEdge { edge: left.edge, forward: !ce.forward })
+        } else {
+            uses.push(item)
+        }
+    }
+    model.loops[opposite.to_u64()].coedges = move uses
+    (v, left, right)
+}
+
+/// Replace a self-touching outer loop by two simple faces on the same extrusion. No aperture
+/// or boundary is discarded: the new section is shared in opposite directions.
+priv fn split_pinched_extrusions(mut model: typeo_core.BRepModel, mut faces: Vec<typeo_core.FaceId>) {
+    let count = faces.len()
+    for i in 0..count {
+        let fi = faces[i].to_u64()
+        let .Some(cut) = pinched_extrusion_cut(model, model.faces[fi]) else { continue }
+        let lid = model.faces[fi].loops[0]
+        let li = lid.to_u64()
+        let ring = model.loops[li].coedges[cut.ring_index]
+        let outer = model.loops[li].coedges[cut.outer_index]
+        let .Some(ring_loop) = opposite_loop(model, faces.view_of(), lid, ring) else { continue }
+        let .Some(outer_loop) = opposite_loop(model, faces.view_of(), lid, outer) else { continue }
+        let (vo, o0, o1) = split_section_edge(mut model, outer, outer_loop, cut.on_outer)
+        let (vr, r0, r1) = split_section_edge(mut model, ring, ring_loop, cut.on_ring)
+        let curve = model.add_curve_3d(move cut.section)
+        let edge = model.add_edge(typeo_core.Edge {
+            start_vertex: vo, end_vertex: vr, curve: .Some(curve), same_sense: cut.same_sense,
+        })
+        let first: Vec<typeo_core.CoEdge> = [o1]
+        let second: Vec<typeo_core.CoEdge> = [r1]
+        let n = model.loops[li].coedges.len()
+        let to_first = true
+        for step in 1u64..n {
+            let j = (cut.outer_index + step) % n
+            if j == cut.ring_index {
+                to_first = false
+            } else if to_first {
+                first.push(model.loops[li].coedges[j])
+            } else {
+                second.push(model.loops[li].coedges[j])
+            }
+        }
+        first.push(r0)
+        first.push(typeo_core.CoEdge { edge, forward: false })
+        second.push(o0)
+        second.push(typeo_core.CoEdge { edge, forward: true })
+        model.loops[li].coedges = move first
+        let split = model.add_loop(typeo_core.Loop { outer: true, coedges: second })
+        let new_face = typeo_core.Face {
+            surface: model.faces[fi].surface,
+            same_sense: model.faces[fi].same_sense,
+            color: model.faces[fi].color,
+            name: "${model.faces[fi].name}_split",
+            loops: [split],
+        }
+        faces.push(model.add_face(move new_face))
+    }
+}

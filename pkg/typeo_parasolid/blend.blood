@@ -395,8 +395,9 @@ priv fn fit_bspline_vec4(
 }
 
 /// Fits a non-rational clamped chord-length cubic B-spline through 3D points (in mm) and prepares
-/// its precomputed coarse sample table for fast spine projection.
-priv fn fit_cached_bcurve_3d(pts: [typeo_core.Vec3]) -> Option<CachedBCurve> {
+/// its coarse table for spine projection. Keep the cleaned samples and their chord parameters
+/// together so the error pass checks the same intervals used by the interpolant.
+priv fn fit_cached_bcurve_3d(pts: [typeo_core.Vec3]) -> Option<(CachedBCurve, Vec<typeo_core.Vec3>, Vec<f64>)> {
     if pts.len() < 2u64 { return .None }
     let clean: Vec<typeo_core.Vec3> = Vec.with_capacity(pts.len())
     clean.push(pts[0])
@@ -431,7 +432,48 @@ priv fn fit_cached_bcurve_3d(pts: [typeo_core.Vec3]) -> Option<CachedBCurve> {
         knots: flat,
         periodic: false,
     }
-    .Some(cached_bcurve_from_parts(move basis, move poles, []))
+    .Some((cached_bcurve_from_parts(move basis, move poles, []), clean, params))
+}
+
+/// A global cubic can bow off a long straight chord next to a tightly curved run even when the
+/// sampled polyline is within tolerance. Refit only with verified points on the two supports.
+priv fn fit_intersection_spine(
+    doc: XtDocument,
+    s0: SurfEval,
+    s1: SurfEval,
+    samples: [typeo_core.Vec3],
+) -> Option<CachedBCurve> {
+    let (curve, pts, params) = fit_cached_bcurve_3d(samples)?
+    for _round in 0..BLEND_MAX_REFINE_ROUNDS {
+        let n = pts.len()
+        if n < 3u64 || n >= BLEND_SPINE_MAX_POINTS { break }
+        let length = params[n - 1u64]
+        let next: Vec<typeo_core.Vec3> = Vec.with_capacity(n * 2u64)
+        next.push(pts[0])
+        for i in 1u64..n {
+            let a = pts[i - 1u64]
+            let b = pts[i]
+            let mid = a.add(b).scale(0.5f64)
+            let t = (params[i - 1u64] + params[i]) * 0.5f64 / length
+            let fit = cached_bcurve_eval_point(curve.basis, curve.poles.view_of(), curve.weights.view_of(), t)
+            if next.len() + n - i < BLEND_SPINE_MAX_POINTS && fit.dist(mid) > BLEND_SPINE_CHORD_TOL_MM {
+                if project_intersection_exact_surfs(doc, s0, s1, fit, .None, BLEND_NEWTON_TOL_MM) is .Some((p, err, _, _, _, _)) {
+                    if err <= BLEND_SPINE_CHORD_TOL_MM && fit.dist(p) > BLEND_SPINE_CHORD_TOL_MM
+                        && subdiv_mid_is_valid(a, b, p, a.dist(b), 0.50f64) {
+                        next.push(p)
+                    }
+                }
+            }
+            next.push(b)
+        }
+        if next.len() == n { break }
+        let .Some((refitted, retained, chords)) = fit_cached_bcurve_3d(next.view_of()) else { break }
+        if retained.len() == n { break }
+        pts = move retained
+        params = move chords
+        curve = move refitted
+    }
+    .Some(curve)
 }
 
 // ---------------------------------------------------------------------------
@@ -938,7 +980,9 @@ priv fn ensure_spine(
         let last_d = dense.len() - 1u64
         dense[last_d] = dense[0]
     }
-    let .Some(bc) = fit_cached_bcurve_3d(dense.view_of()) else { return false }
+    let .Some(s0) = cache.surfs.get_view(s0_idx) else { return false }
+    let .Some(s1) = cache.surfs.get_view(s1_idx) else { return false }
+    let .Some(bc) = fit_intersection_spine(doc, s0, s1, dense.view_of()) else { return false }
     if is_closed_seed {
         bc.basis.periodic = true
     }

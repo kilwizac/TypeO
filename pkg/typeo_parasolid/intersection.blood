@@ -942,6 +942,67 @@ priv fn intersection_seam_tangent(
     .Some(dir)
 }
 
+priv fn taper_samples(curve: typeo_core.Curve3D) -> Option<[typeo_core.Vec3; 5]> {
+    let .BSplineCurve { degree: 3u32, control_points, knots, mults, rational: false, closed: false, .. } = curve else {
+        return .None
+    }
+    let n = control_points.len()
+    if n < 4u64 || mults.is_empty() || mults[0] != 4u32 || mults[mults.len() - 1u64] != 4u32 { return .None }
+    let flat = expand_flat_knots(knots.view_of(), mults.view_of())?
+    if flat.len() != n + 4u64 || flat[3] != 0.0f64 || flat[n] != 1.0f64 { return .None }
+    .Some([
+        control_points[0],
+        eval_cubic_bspline(flat.view_of(), control_points.view_of(), 0.25f64),
+        eval_cubic_bspline(flat.view_of(), control_points.view_of(), 0.5f64),
+        eval_cubic_bspline(flat.view_of(), control_points.view_of(), 0.75f64),
+        control_points[n - 1u64],
+    ])
+}
+
+/// Opposing trims of a narrow planar taper can cross when discretized from opposite ends.
+/// Keep their chord-length parameters running together, without moving the intersection
+/// or changing either edge's traversal. Only the per-edge INTERSECTION fit is reparameterized.
+priv fn align_tapered_intersection(
+    mut model: typeo_core.BRepModel,
+    a: typeo_core.CoEdge,
+    b: typeo_core.CoEdge,
+) {
+    let ea = model.edges[a.edge.to_u64()]
+    let eb = model.edges[b.edge.to_u64()]
+    if (ea.same_sense == a.forward) != (eb.same_sense == b.forward) { return }
+    let .Some(ca) = ea.curve else { return }
+    let .Some(cb) = eb.curve else { return }
+    let .ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fit) } = model.curves_3d[ca.to_u64()] else { return }
+    if !(model.curves_3d[cb.to_u64()] is .BSplineCurve { .. }) { return }
+    let (a0, a1) = if a.forward { (ea.start_vertex, ea.end_vertex) } else { (ea.end_vertex, ea.start_vertex) }
+    let (b0, b1) = if b.forward { (eb.start_vertex, eb.end_vertex) } else { (eb.end_vertex, eb.start_vertex) }
+    let (u, v) = if a1 == b0 { (a0, b1) } else if a0 == b1 { (a1, b0) } else { return }
+    let tol = ea.tolerance + eb.tolerance
+    if !tol.is_finite() || model.vertices[u.to_u64()].point.dist(model.vertices[v.to_u64()].point) > tol { return }
+    let .Some(pa) = taper_samples(model.curves_3d[fit.to_u64()]) else { return }
+    let .Some(pb) = taper_samples(model.curves_3d[cb.to_u64()]) else { return }
+    if pa[0].dist(pa[4]) <= tol { return }
+    for i in 0..5u64 {
+        if !pa[i].is_finite() || !pb[4u64 - i].is_finite() || pa[i].dist(pb[4u64 - i]) > tol { return }
+    }
+    let .BSplineCurve { control_points, knots, mults, .. } = model.curves_3d[fit.to_u64()] else { return }
+    let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(control_points.len())
+    for i in 0..control_points.len() { pts.push(control_points[control_points.len() - 1u64 - i]) }
+    let ks: Vec<f64> = Vec.with_capacity(knots.len())
+    let ms: Vec<u32> = Vec.with_capacity(mults.len())
+    for i in 0..knots.len() {
+        let j = knots.len() - 1u64 - i
+        let k = 1.0f64 - knots[j]
+        if i != 0u64 && k <= ks[i - 1u64] { return }
+        ks.push(k)
+        ms.push(mults[j])
+    }
+    model.curves_3d[fit.to_u64()] = typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32, control_points: pts, weights: [], knots: ks, mults: ms, closed: false, rational: false,
+    }
+    model.edges[a.edge.to_u64()].same_sense = !ea.same_sense
+}
+
 /// Builds a per-edge trimmed, `S0 ∩ S1`-refined, chord-length `BSplineCurve` wrapped in
 /// `Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback }` for an `NT_INTERSECTION` edge.
 priv fn build_intersection_curve_for_edge(
