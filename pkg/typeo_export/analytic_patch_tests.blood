@@ -1,0 +1,106 @@
+namespace typeo_export
+
+priv fn patch_test_add(mut s: SampledEdges, mut b: FaceBoundary, p: typeo_core.Vec3) {
+    b.ids.push(s.points.len().to_u32())
+    s.points.push(p)
+}
+
+priv fn patch_octant(steps: u64) -> (SampledEdges, FaceBoundary) {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    let axes = [typeo_core.VEC3_X, typeo_core.VEC3_Y, typeo_core.VEC3_Z]
+    for i in 0..3u64 {
+        for j in 0..steps {
+            let (sn, cs) = (0.5f64 * std.f64.PI * j.to_f64() / steps.to_f64()).sin_cos()
+            patch_test_add(mut s, mut b, axes[i].scale(cs * 5.0f64).add(axes[(i + 1u64) % 3u64].scale(sn * 5.0f64)))
+        }
+    }
+    b.ends.push(b.ids.len().to_u32())
+    (move s, move b)
+}
+
+priv fn patch_test_measure(s: SampledEdges, b: FaceBoundary, fill: FaceFacets, expected: f64) {
+    let area = 0.0f64
+    let edges: Vec<u64> = []
+    let n = b.ends[0]
+    assert fill.normals.len() == b.ids.len()
+    assert fill.triangles.len() == 3u64 * (2u64 * b.ids.len() - 2u64 - n.to_u64())
+    for i in 0..n.to_u64() {
+        edges.push(facet_side((i.to_u32() + 1u32) % n, i.to_u32()))
+    }
+    for t in 0..(fill.triangles.len() / 3u64) {
+        let i = fill.triangles[3u64 * t]
+        let j = fill.triangles[3u64 * t + 1u64]
+        let k = fill.triangles[3u64 * t + 2u64]
+        edges.append_copy([facet_side(i, j), facet_side(j, k), facet_side(k, i)])
+        let a = s.points[b.ids[i.to_u64()].to_u64()]
+        let c = s.points[b.ids[j.to_u64()].to_u64()]
+        let d = s.points[b.ids[k.to_u64()].to_u64()]
+        let normal = c.sub(a).cross(d.sub(a))
+        for id in [i, j, k] { assert normal.dot(fill.normals[id.to_u64()]) > 0.0f64 }
+        area += 0.5f64 * normal.norm()
+    }
+    assert facets_closed(mut edges)
+    assert (area / expected - 1.0f64).abs() < 0.004f64
+}
+
+test "spherical corner keeps the original octant arcs, closes every interior edge and obeys deflection" {
+    let (s, b) = patch_octant(18u64)
+    let frame = typeo_core.Axis2Placement3D.standard()
+    let .Some(fill) = facet_patch(mut s, mut b, frame, .Spherical, 5.0f64, 0.0f64, 0.0f64, true) else { assert false; return }
+    assert b.ends[0] == 54u32 && b.ids.len() > 54u64
+    patch_test_measure(s, b, fill, 12.5f64 * std.f64.PI)
+    for t in 0..(fill.triangles.len() / 3u64) {
+        let center = typeo_core.VEC3_ZERO
+        for k in 0..3u64 { center = center.add(s.points[fill.triangles[3u64 * t + k].to_u64()]) }
+        assert (center.norm() / 3.0f64 - 5.0f64).abs() <= s.error
+    }
+}
+
+priv fn patch_sector(horn: bool) -> (SampledEdges, FaceBoundary) {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    for edge in 0..4u64 {
+        for i in 0..24u64 {
+            let fraction = i.to_f64() / 24.0f64
+            let a = if edge == 0u64 { fraction } else if edge == 1u64 { 1.0f64 } else if edge == 2u64 { 1.0f64 - fraction } else { 0.0f64 }
+            let v = if edge == 1u64 { fraction } else if edge == 2u64 { 1.0f64 } else if edge == 3u64 { 1.0f64 - fraction } else { 0.0f64 }
+            let (sn, cs) = (2.8f64 + a + 0.03f64 * v).sin_cos()
+            let (r, h) = if horn { (2.0f64 + 2.0f64 * v.cos(), 2.0f64 * v.sin()) }
+                else { (6.0f64 + 0.5f64 * v, v) }
+            patch_test_add(mut s, mut b, typeo_core.Vec3.new(cs * r, sn * r, h))
+        }
+    }
+    if horn { b.ids.reverse() }
+    b.ends.push(b.ids.len().to_u32())
+    (move s, move b)
+}
+
+test "irregular conical chamfer crosses the angle seam without closing off its ends" {
+    let (s, b) = patch_sector(false)
+    let frame = typeo_core.Axis2Placement3D.standard()
+    let .Some(fill) = facet_patch(mut s, mut b, frame, .Conical, 6.0f64, 0.0f64, 0.5f64, true) else { assert false; return }
+    patch_test_measure(s, b, fill, 6.25f64 * 1.25f64.sqrt())
+}
+
+test "a reversed outer horn torus sector stays on the regular branch and faces inward" {
+    let (s, b) = patch_sector(true)
+    let frame = typeo_core.Axis2Placement3D.standard()
+    let .Some(fill) = facet_patch(mut s, mut b, frame, .Toroidal, 2.0f64, 2.0f64, 0.0f64, false) else { assert false; return }
+    patch_test_measure(s, b, fill, 4.0f64 * (1.0f64 + 1.0f64.sin()))
+}
+
+test "patch fallback refuses complementary or off-surface trims, coarse shared edges and exhausted budgets" {
+    for variant in 0..7u64 {
+        let (s, b) = patch_octant(if variant == 0u64 { 3u64 } else { 18u64 })
+        let n = b.ids.len()
+        if variant == 1u64 { s.points[3] = typeo_core.VEC3_Y }
+        if variant == 2u64 { s.planar_work = 1u64 }
+        if variant == 3u64 { s.triangles_left = 1u64 }
+        if variant == 4u64 { s.uses_left = 0u64 }
+        if variant == 5u64 { b.ids[0] = std.u32.MAX }
+        let frame = typeo_core.Axis2Placement3D.standard()
+        assert facet_patch(mut s, mut b, frame, .Spherical, 5.0f64, 0.0f64, 0.0f64, variant != 6u64).is_none()
+        assert s.points.len() == n && b.ids.len() == n
+    }
+}

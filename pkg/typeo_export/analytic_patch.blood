@@ -1,0 +1,220 @@
+namespace typeo_export
+
+@derive(Copy)
+priv enum PatchKind {
+    Spherical
+    Conical
+    Toroidal
+}
+
+priv struct PatchMap {
+    kind: PatchKind
+    x: typeo_core.Vec3
+    y: typeo_core.Vec3
+    z: typeo_core.Vec3
+    radius: f64
+    slope: f64 = 0.0f64
+    minor: f64 = 0.0f64
+    extent: f64
+}
+
+priv fn patch_point(m: PatchMap, p: typeo_core.Vec2) -> Option<(typeo_core.Vec3, typeo_core.Vec3)> {
+    if m.kind is .Spherical {
+        let normal = m.z.add(m.x.scale(p.x)).add(m.y.scale(p.y)).normalize()?
+        return .Some((normal.scale(m.radius), normal))
+    }
+    let (s, c) = p.x.sin_cos()
+    let radial = m.x.scale(c).add(m.y.scale(s))
+    if m.kind is .Conical {
+        let r = m.radius + m.slope * p.y
+        if r <= 0.0f64 { return .None }
+        return .Some((radial.scale(r).add(m.z.scale(p.y)), radial.sub(m.z.scale(m.slope)).normalize()?))
+    }
+    let (sv, cv) = p.y.sin_cos()
+    let normal = radial.scale(cv).add(m.z.scale(sv))
+    .Some((radial.scale(m.radius).add(normal.scale(m.minor)), normal))
+}
+
+priv fn patch_project(
+    sampled: SampledEdges, ids: [u32], frame: typeo_core.Axis2Placement3D,
+    kind: PatchKind, radius: f64, minor: f64, slope: f64, same_sense: bool,
+) -> Option<(PatchMap, Vec<typeo_core.Vec2>)> {
+    if !radius.is_finite() || !frame.origin.is_finite() || !minor.is_finite() || !slope.is_finite()
+        || (kind is .Toroidal && !(radius > 0.0f64 && minor > 0.0f64))
+        || (kind is .Spherical && radius <= 0.0f64) { return .None }
+    let axis = frame.axis.normalize()?
+    let reference = frame.ref_direction
+    if kind is .Spherical {
+        let center = typeo_core.VEC3_ZERO
+        for id in ids {
+            center = center.add(sampled.points[id.to_u64()].sub(frame.origin))
+        }
+        axis = center.normalize()?
+        reference = if axis.x.abs() < 0.8f64 { typeo_core.VEC3_X } else { typeo_core.VEC3_Y }
+    }
+    let y = axis.cross(reference).normalize()?
+    let x = y.cross(axis)
+    let m = PatchMap { kind, radius, minor, slope, x, y, z: axis, extent: radius + minor }
+    let uv: Vec<typeo_core.Vec2> = []
+    let prev = typeo_core.VEC2_ZERO
+    let low = typeo_core.Vec2.new(std.f64.MAX, std.f64.MAX)
+    let high = low.scale(-1.0f64)
+    let shift = typeo_core.VEC2_ZERO
+    let area = 0.0f64
+    for i in 0..ids.len() {
+        let p = sampled.points[ids[i].to_u64()].sub(frame.origin)
+        let h = p.dot(axis)
+        let a = p.dot(x)
+        let b = p.dot(y)
+        let param = if kind is .Spherical {
+            if h < 0.15f64 * radius { return .None }
+            typeo_core.Vec2.new(a / h, b / h)
+        } else {
+            let u = std.f64.atan2(b, a)
+            let v = if kind is .Conical { h } else { std.f64.atan2(h, p.sub(axis.scale(h)).norm() - radius) }
+            let q = typeo_core.Vec2.new(u, v)
+            if i > 0u64 {
+                let d = q.sub(prev)
+                shift.x += developed_delta(d.x) - d.x
+                if kind is .Toroidal { shift.y += developed_delta(d.y) - d.y }
+            }
+            prev = q
+            q.add(shift)
+        }
+        let (point, _) = patch_point(m, param)?
+        if !point.is_finite() || point.dist(p) > 0.08f64 * sampled.error { return .None }
+        if kind is .Conical { m.extent = std.f64.max(m.extent, radius + slope * h) }
+        low.x = std.f64.min(low.x, param.x)
+        high.x = std.f64.max(high.x, param.x)
+        low.y = std.f64.min(low.y, param.y)
+        high.y = std.f64.max(high.y, param.y)
+        if i >= 2u64 { area += planar_cross(uv[0], uv[i - 1u64], param) }
+        uv.push(param)
+    }
+    if !area.is_finite() || area == 0.0f64 || (area > 0.0f64) != same_sense { return .None }
+    if !(kind is .Spherical) {
+        let last = uv[ids.len() - 1u64].sub(uv[0])
+        if high.x - low.x >= std.f64.TAU - 1.0e-9f64 || last.x.abs() >= std.f64.PI { return .None }
+        if kind is .Toroidal && (high.y - low.y >= std.f64.TAU - 1.0e-9f64 || last.y.abs() >= std.f64.PI) { return .None }
+        if kind is .Toroidal && radius <= minor {
+            let limit = std.f64.acos(-radius / minor)
+            if low.y <= -limit + 1.0e-8f64 || high.y >= limit - 1.0e-8f64 { return .None }
+        }
+    }
+    .Some((move m, move uv))
+}
+
+priv fn patch_short(m: PatchMap, a: typeo_core.Vec2, b: typeo_core.Vec2, error: f64) -> bool {
+    if m.kind is .Spherical {
+        let u = typeo_core.Vec3.new(a.x, a.y, 1.0f64)
+        let v = typeo_core.Vec3.new(b.x, b.y, 1.0f64)
+        let chord_sq = 2.0f64 * (1.0f64 - u.dot(v) / (u.norm() * v.norm()))
+        let d = std.f64.min(0.005f64, 0.8f64 * error / m.radius)
+        return chord_sq <= 3.0f64 * d * (2.0f64 - d)
+    }
+    let u = (b.x - a.x).abs()
+    let v = (b.y - a.y).abs()
+    let cross = if m.kind is .Conical { m.slope.abs() } else { m.minor }
+    let bound = m.extent * u * u + 2.0f64 * cross * u * v + m.minor * v * v
+    bound <= 4.8f64 * error && u <= 0.18f64 && (m.kind is .Conical || v <= 0.18f64)
+}
+
+priv fn patch_split(uv: [typeo_core.Vec2], tri: [u32], mids: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in 0..(tri.len() / 3u64) {
+        let base = t * 3u64
+        let count = 0u64
+        let split = 0u64
+        let whole = 0u64
+        for i in 0..3u64 {
+            if mids[base + i] == std.u32.MAX { whole = i }
+            else { split = i; count += 1u64 }
+        }
+        let i = base + (if count == 2u64 { (whole + 1u64) % 3u64 } else { split })
+        let k = developed_prev(i)
+        let j = developed_prev(k)
+        let a = tri[i]
+        let b = tri[j]
+        let c = tri[k]
+        let p = mids[i]
+        let q = mids[j]
+        let r = mids[k]
+        if count == 0u64 { out.append_copy([a, b, c]) }
+        else if count == 1u64 { out.append_copy([a, p, c, p, b, c]) }
+        else if count == 2u64 {
+            out.append_copy([p, b, q])
+            if uv[a.to_u64()].sub(uv[q.to_u64()]).norm_sq() < uv[p.to_u64()].sub(uv[c.to_u64()]).norm_sq() {
+                out.append_copy([a, p, q, a, q, c])
+            } else {
+                out.append_copy([a, p, c, p, q, c])
+            }
+        } else {
+            out.append_copy([a, p, r, p, b, q, r, q, c, p, q, r])
+        }
+    }
+    out
+}
+
+priv fn patch_triangulate(
+    m: PatchMap, mut uv: Vec<typeo_core.Vec2>, mut sampled: SampledEdges,
+) -> Option<Vec<u32>> {
+    let scale = match m.kind {
+        .Spherical => typeo_core.Vec2.new(1.0f64, 1.0f64),
+        .Toroidal => typeo_core.Vec2.new(m.extent, m.minor),
+        .Conical => typeo_core.Vec2.new(m.extent, (1.0f64 + m.slope * m.slope).sqrt()),
+    }
+    let chart: Vec<typeo_core.Vec2> = []
+    for p in uv { chart.push(typeo_core.Vec2.new(p.x * scale.x, p.y * scale.y)) }
+    let tri = triangulate_planar(chart.view_of(), [uv.len().to_u32()], mut sampled.planar_work)?
+    for _ in 0..24u64 {
+        let n = tri.len()
+        if n > sampled.triangles_left * 3u64 || !planar_spend(mut sampled.planar_work, n * 24u64) { return .None }
+        if !developed_refine(chart.view_of(), mut tri, std.f64.MAX, mut sampled.planar_work) { return .None }
+        let twins = developed_twins(tri.view_of())
+        let mids = Vec.filled(n, std.u32.MAX)
+        let complete = true
+        for i in 0..n {
+            let j = twins[i]
+            if j < i { continue }
+            let a = uv[tri[i].to_u64()]
+            let b = uv[tri[developed_prev(developed_prev(i))].to_u64()]
+            if patch_short(m, a, b, sampled.error) { continue }
+            if j == n || uv.len() >= 65_535u64 { return .None }
+            mids[i] = uv.len().to_u32()
+            mids[j] = mids[i]
+            let p = a.add(b).scale(0.5f64)
+            uv.push(p)
+            chart.push(typeo_core.Vec2.new(p.x * scale.x, p.y * scale.y))
+            complete = false
+        }
+        if complete { return .Some(move tri) }
+        tri = patch_split(chart.view_of(), tri.view_of(), mids.view_of())
+    }
+    .None
+}
+
+priv fn facet_patch(
+    mut sampled: SampledEdges, mut boundary: FaceBoundary, frame: typeo_core.Axis2Placement3D,
+    kind: PatchKind, radius: f64, minor: f64, slope: f64, same_sense: bool,
+) -> Option<FaceFacets> {
+    let n = boundary.ids.len()
+    if n < 3u64 || n > 8192u64 || boundary.ends.len() != 1u64 || boundary.ends[0].to_u64() != n
+        || !(sampled.error > 0.0f64) || !sampled.error.is_finite() || !planar_spend(mut sampled.planar_work, n * 8u64) {
+        return .None
+    }
+    for id in boundary.ids { if id.to_u64() >= sampled.points.len() { return .None } }
+    let (m, uv) = patch_project(sampled, boundary.ids.view_of(), frame, kind, radius, minor, slope, same_sense)?
+    let tri = patch_triangulate(m, mut uv, mut sampled)?
+    let extra = uv.len() - n
+    if extra > sampled.uses_left || extra + sampled.points.len() > MAX_FACET_POINTS { return .None }
+    let normals: Vec<typeo_core.Vec3> = []
+    for i in 0..uv.len() {
+        let (point, normal) = patch_point(m, uv[i])?
+        if i >= n { let _ = add_facet_point(mut sampled, mut boundary, frame.origin.add(point))? }
+        normals.push(if same_sense { normal } else { normal.neg() })
+    }
+    if !same_sense {
+        for t in 0..(tri.len() / 3u64) { tri.swap(3u64 * t + 1u64, 3u64 * t + 2u64) }
+    }
+    .Some(FaceFacets { normals, triangles: move tri })
+}

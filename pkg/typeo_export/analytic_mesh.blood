@@ -52,15 +52,18 @@ priv fn facet_face(
         .Cone { frame, radius, semi_angle_rad } => {
             let (s, c) = semi_angle_rad.sin_cos()
             if c > 0.0f64 && facet_strip(mut sampled, mut boundary, frame, radius, s / c, face.same_sense) is .Some(fill) { return fill }
+            if c > 0.0f64 && facet_patch(mut sampled, mut boundary, frame, .Conical, radius, 0.0f64, s / c, face.same_sense) is .Some(fill) { return fill }
         },
         .Torus { frame, major_radius, minor_radius } => {
             if major_radius > minor_radius && facet_round(mut sampled, mut boundary, frame, major_radius, minor_radius, face.same_sense) is .Some(fill) {
                 return fill
             }
+            if facet_patch(mut sampled, mut boundary, frame, .Toroidal, major_radius, minor_radius, 0.0f64, face.same_sense) is .Some(fill) { return fill }
             fail typeo_core.ExportError.UnsupportedGeometry { detail: "unsupported toroidal trim on face $fi" }
         },
         .Sphere { frame, radius } => {
             if facet_round(mut sampled, mut boundary, frame, 0.0f64, radius, face.same_sense) is .Some(fill) { return fill }
+            if facet_patch(mut sampled, mut boundary, frame, .Spherical, radius, 0.0f64, 0.0f64, face.same_sense) is .Some(fill) { return fill }
             fail typeo_core.ExportError.UnsupportedGeometry { detail: "unsupported spherical trim on face $fi" }
         },
         _ => fail typeo_core.ExportError.UnsupportedGeometry { detail: "face $fi is not a supported analytic surface" },
@@ -146,12 +149,14 @@ priv fn facet_body(
                 let a = positions[i]
                 let b = positions[j]
                 let c = positions[k]
-                let normal = mat.transform_dir(fill.normals[i].add(fill.normals[j]).add(fill.normals[k]))
-                if !facet_facing(a, b, c, normal) {
-                    fail typeo_core.ExportError.InvalidMesh { detail: "collapsed or inverted triangle on face $fi" }
-                }
-                if !facet_facing(rounded_facet_point(a), rounded_facet_point(b), rounded_facet_point(c), normal) {
-                    fail typeo_core.ExportError.InvalidMesh { detail: "face $fi cannot retain its winding at single precision" }
+                for corner in [i, j, k] {
+                    let normal = mat.transform_dir(fill.normals[corner])
+                    if !facet_facing(a, b, c, normal) {
+                        fail typeo_core.ExportError.InvalidMesh { detail: "collapsed or inverted triangle on face $fi" }
+                    }
+                    if !facet_facing(rounded_facet_point(a), rounded_facet_point(b), rounded_facet_point(c), rounded_facet_point(normal)) {
+                        fail typeo_core.ExportError.InvalidMesh { detail: "face $fi cannot retain its winding at single precision" }
+                    }
                 }
                 sides.push(facet_side(boundary.ids[i], boundary.ids[j]))
                 sides.push(facet_side(boundary.ids[j], boundary.ids[k]))
