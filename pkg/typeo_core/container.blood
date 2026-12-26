@@ -67,6 +67,7 @@ pub struct ContainerArchive {
     priv payloads: Vec<Vec<u8>>
     priv exact_index: std.SecureMap<str, u64>
     priv lower_index: std.SecureMap<str, u64>
+    priv decoded: std.SecureMap<str, (StreamEntry, Vec<u8>)>
     pub diagnostics: DiagnosticLog
 }
 
@@ -90,6 +91,7 @@ pub fn ContainerArchive.with_sip_key(kind: ContainerKind, key: std.crypto.SipKey
         payloads: [],
         exact_index: std.SecureMap.with_key(key),
         lower_index: std.SecureMap.with_key(key),
+        decoded: std.SecureMap.with_key(key),
         diagnostics: DiagnosticLog.new(),
     }
 }
@@ -130,6 +132,14 @@ pub fn ContainerArchive.add_stream(mut a: ContainerArchive, move path: str, move
         StreamEntry { path, size: sz, compressed, kind: StreamEntryKind.Stream },
         move data,
     )
+}
+
+/// Registers a logical payload for named lookup without changing the physical directory or raw dump.
+pub fn ContainerArchive.add_decoded_alias(mut a: ContainerArchive, move path: str, move data: Vec<u8>) {
+    let canonical = normalize_stream_path(path)
+    let key = ascii_lower(canonical)
+    let entry = StreamEntry { path: move canonical, kind: .Stream, size: data.len(), compressed: true }
+    a.decoded.insert(move key, (move entry, move data))
 }
 
 /// Registers a `Stream` entry's path, declared uncompressed size, and compression flag without
@@ -187,35 +197,42 @@ pub fn ContainerArchive.storage_count(a: ContainerArchive) -> u64 {
 
 /// Exact path lookup (after `\` -> `/` normalization).
 pub fn ContainerArchive.contains(a: ContainerArchive, path: str) -> bool {
-    let norm = normalize_stream_path(path)
-    a.exact_index.contains_str(norm)
+    a.get_entry(path) is .Some(_)
 }
 
 /// Case-insensitive ASCII path lookup.
 pub fn ContainerArchive.contains_ci(a: ContainerArchive, path: str) -> bool {
-    let key = ascii_lower(normalize_stream_path(path))
-    a.lower_index.contains_str(key)
+    a.get_entry_ci(path) is .Some(_)
 }
 
 /// Returns a zero-copy view of the entry metadata for an exact path match.
 pub fn ContainerArchive.get_entry(a: ContainerArchive, path: str) -> Option<view StreamEntry> {
     let norm = normalize_stream_path(path)
-    let .Some(idx) = a.exact_index.get_cloned_str(norm) else { return .None }
-    a.entries.get_view(idx)
+    if a.exact_index.get_cloned_str(norm) is .Some(idx) { return a.entries.get_view(idx) }
+    if !a.decoded.is_empty() && a.decoded.get_view_str(ascii_lower(norm)) is .Some(alias) && alias.0.path == norm {
+        return .Some(alias.0)
+    }
+    .None
 }
 
 /// Returns a zero-copy view of the entry metadata for a case-insensitive ASCII path match.
 pub fn ContainerArchive.get_entry_ci(a: ContainerArchive, path: str) -> Option<view StreamEntry> {
     let key = ascii_lower(normalize_stream_path(path))
-    let .Some(idx) = a.lower_index.get_cloned_str(key) else { return .None }
-    a.entries.get_view(idx)
+    if a.lower_index.get_cloned_str(key) is .Some(idx) { return a.entries.get_view(idx) }
+    let .Some(alias) = a.decoded.get_view_str(key) else { return .None }
+    .Some(alias.0)
 }
 
 /// Returns a zero-copy `[u8]` slice of a stream's bytes by exact path, or `.None` if absent,
 /// not a stream, or registered as metadata-only (payload skipped by filter).
 pub fn ContainerArchive.get_bytes(a: ContainerArchive, path: str) -> Option<[u8]> {
     let norm = normalize_stream_path(path)
-    let .Some(idx) = a.exact_index.get_cloned_str(norm) else { return .None }
+    let .Some(idx) = a.exact_index.get_cloned_str(norm) else {
+        if !a.decoded.is_empty() && a.decoded.get_view_str(ascii_lower(norm)) is .Some(alias) && alias.0.path == norm {
+            return .Some(alias.1.view_of())
+        }
+        return .None
+    }
     if !(a.entries[idx].kind is .Stream) { return .None }
     if a.entries[idx].size > 0u64 && a.payloads[idx].is_empty() { return .None }
     .Some(a.payloads[idx].view_of())
@@ -224,7 +241,10 @@ pub fn ContainerArchive.get_bytes(a: ContainerArchive, path: str) -> Option<[u8]
 /// Returns a zero-copy `[u8]` slice of a stream's bytes by case-insensitive ASCII path.
 pub fn ContainerArchive.get_bytes_ci(a: ContainerArchive, path: str) -> Option<[u8]> {
     let key = ascii_lower(normalize_stream_path(path))
-    let .Some(idx) = a.lower_index.get_cloned_str(key) else { return .None }
+    let .Some(idx) = a.lower_index.get_cloned_str(key) else {
+        let .Some(alias) = a.decoded.get_view_str(key) else { return .None }
+        return .Some(alias.1.view_of())
+    }
     if !(a.entries[idx].kind is .Stream) { return .None }
     if a.entries[idx].size > 0u64 && a.payloads[idx].is_empty() { return .None }
     .Some(a.payloads[idx].view_of())
