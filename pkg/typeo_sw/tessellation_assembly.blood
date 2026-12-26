@@ -102,7 +102,7 @@ priv fn tess_occurrence_path(raw: str) -> Option<str> {
     .Some(path)
 }
 
-priv fn tess_mfc_string(mut reader: std.bytes.Reader) -> Option<str> {
+priv fn read_mfc_string(mut reader: std.bytes.Reader) -> Option<str> {
     if reader.u16_le()? != 0xFEFFu16 || reader.u8()? != 0xFFu8 { return .None }
     let short_len = reader.u8()?
     let count = if short_len == 0xFFu8 { reader.u16_le()?.to_u64() } else { short_len.to_u64() }
@@ -127,12 +127,12 @@ priv struct TessDisplayComponent {
 
 priv fn read_tess_component(data: [u8]) -> Option<TessDisplayComponent> {
     let reader = std.bytes.Reader.new(data)
-    let config = tess_mfc_string(mut reader)?
+    let config = read_mfc_string(mut reader)?
     if reader.u32_le()? > 1u32 { return .None }
     let stamp = reader.u32_le()?
     reader.skip(4u64)?
-    let _ = tess_mfc_string(mut reader)?
-    let file = tess_mfc_string(mut reader)?
+    let _ = read_mfc_string(mut reader)?
+    let file = read_mfc_string(mut reader)?
     if !typeo_core.str_ends_with_ascii_ci(file, ".sldprt") && !typeo_core.str_ends_with_ascii_ci(file, ".sldasm") { return .None }
     if reader.u32_le()? > 1u32 { return .None }
     let extra = reader.u32_le()?.to_u64()
@@ -157,7 +157,7 @@ priv fn find_tess_component(data: [u8]) -> Option<TessDisplayComponent> {
 
 priv fn read_tess_display_record(data: [u8], offset: u64, first: bool) -> Option<TessDisplayRecord> {
     let reader = std.bytes.Reader.new(data)
-    let raw = tess_mfc_string(mut reader)?
+    let raw = read_mfc_string(mut reader)?
     if first && !raw.is_empty() && !raw.contains("@") && data.find(0u64, data.len(), TESS_STRIPS) == data.len() {
         return .Some(TessDisplayRecord { offset, path: "", component: .None })
     }
@@ -188,7 +188,7 @@ priv fn next_tess_display_record(data: [u8], start: u64) -> u64 {
         }
         if tag > 0x80u8 && data[pos + 3u64] != 0u8 {
             let reader = std.bytes.Reader.new(data[pos..])
-            if tess_mfc_string(mut reader) is .Some(raw) {
+            if read_mfc_string(mut reader) is .Some(raw) {
                 if tess_occurrence_path(raw) is .Some(_) { return pos }
             }
         }

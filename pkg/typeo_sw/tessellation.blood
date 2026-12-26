@@ -599,6 +599,7 @@ pub fn build_scene(
     tree_opt: Option<view AssemblyTree>,
     root_name: str,
     mut diag: typeo_core.DiagnosticLog,
+    require_occurrence_links: bool = false,
 ) -> typeo_core.SceneIR {
     let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
     for mat in materials {
@@ -609,6 +610,10 @@ pub fn build_scene(
         let (child_roots, linked) = build_assembly_cache(archive, tree, mut scene, mut diag)
         let unplaced: Vec<u32> = []
         if !linked {
+            if require_occurrence_links {
+                diag.error("sw.tess_occurrence_links_required", "no numbered occurrence links in the display cache")
+                return scene
+            }
             collect_mesh_streams(archive, mut scene, mut diag)
             unplaced = attach_named_meshes(mut scene)
             if !unplaced.is_empty() {

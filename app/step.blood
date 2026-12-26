@@ -6,6 +6,8 @@ pub struct StepPartReport {
     pub configuration: Option<str>
     pub expected_stamp: Option<u32> = .None
     pub source_stamp: Option<u32> = .None
+    pub assembly_body: Option<str> = .None
+    pub edited_occurrence: Option<str> = .None
     pub source: Option<str>
     pub embedded: bool = false
     pub owner: Option<str> = .None
@@ -54,6 +56,7 @@ priv fn plan_assembly(
     file: std.path.OsPath,
     tree: typeo_sw.AssemblyTree,
     archive: typeo_core.ContainerArchive,
+    overrides: [VerifiedAssemblyBody],
     selection: ExchangeSelection,
     name: str,
     scale: f64,
@@ -83,7 +86,11 @@ priv fn plan_assembly(
         let kind = typeo_core.SwFileKind.from_path(inst.file_path)
         let component: typeo_export.StepComponent = if !inst.children.is_empty() {
             report.subassembly_instances += 1u64
-            let index = if group_ids.get_cloned_str(inst.model_ref) is .Some(id) {
+            let group_key = "model:${inst.model_ref}"
+            for body in overrides {
+                if body.parent == .Some(i.to_u32()) { group_key = "edited:$i" }
+            }
+            let index = if group_ids.get_cloned_str(group_key) is .Some(id) {
                 id
             } else {
                 let children = collect_occurrences(slots.view_of(), inst.children.view_of())
@@ -93,13 +100,23 @@ priv fn plan_assembly(
                 let id = groups.len()
                 let group_name = typeo_sw.path_stem(inst.file_path)
                 groups.push(typeo_export.StepAssemblyGroup { name: move group_name, children: move children })
-                group_ids.insert(inst.model_ref.clone(), id)
+                group_ids.insert(move group_key, id)
                 id
             }
             .Assembly { index }
         } else if kind is .Part {
             report.part_instances += 1u64
             let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+            let stream: Option<str> = .None
+            let occurrence: Option<str> = .None
+            for body in overrides {
+                if body.instance.to_u64() != i { continue }
+                key = "edited:$i"
+                stream = .Some(body.stream.clone())
+                occurrence = if body.parent is .Some(parent) {
+                    .Some("${tree.instances[parent.to_u64()].occurrence_name()}/$label")
+                } else { .Some(label.clone()) }
+            }
             let index = if part_ids.get_cloned_str(key) is .Some(id) {
                 report.parts[id].instances += 1u64
                 id
@@ -114,6 +131,8 @@ priv fn plan_assembly(
                     reference: typeo_sw.path_basename(inst.file_path),
                     configuration,
                     expected_stamp: inst.last_modified_stamp,
+                    assembly_body: move stream,
+                    edited_occurrence: move occurrence,
                     source: .None,
                 }
                 resolve_part(mut resolver, tree, i, parents[i], archive, mut part, mut report.diagnostics)
@@ -165,7 +184,8 @@ priv fn decode_part(
     require_solids: bool,
     mut part: StepPartReport,
     mut diag: typeo_core.DiagnosticLog,
-    match_revisions: bool = false,
+    match_revisions: bool,
+    overrides: [VerifiedAssemblyBody],
 ) -> Option<typeo_core.BRepModel> {
     if diag.has_errors() { return .None }
     if doc.assembly is .Some(_) || doc.meta.file_kind is .Drawing | .Assembly {
@@ -182,6 +202,10 @@ priv fn decode_part(
         if part.configuration is .Some(name) && name == cfg.name {
             part.source_stamp = cfg.last_modified_stamp
             if cfg.needs_update == .Some(true) {
+                if part.assembly_body is .Some(_) {
+                    diag.error("assembly.stale_source", "cannot verify an assembly edit against a configuration requiring rebuild")
+                    return .None
+                }
                 diag.warn("step.saved_part_needs_update", "using saved bodies for '$name'; SOLIDWORKS marks this part configuration for rebuild")
             }
         }
@@ -212,6 +236,27 @@ priv fn decode_part(
     if model.bodies.is_empty() {
         diag.error("parasolid.empty_model", "decoded Parasolid stream(s) contained no exportable B-Rep bodies")
         return .None
+    }
+    if part.assembly_body is .Some(path) {
+        let applied = false
+        for body in overrides {
+            if body.stream != path { continue }
+            if model.bodies.len() != 1u64 || !(model.bodies[0].kind is .Solid)
+                || model.bodies[0].shells.is_empty() || !model.units_mm
+                || body.model.vertex_overlap(model) < 0.5f64 { break }
+            let closed = true
+            for shell in model.shells { if !shell.closed { closed = false } }
+            if !closed { break }
+            model = body.model.clone()
+            let label = part.edited_occurrence ?? part.reference
+            diag.push(typeo_core.Diagnostic.info("assembly.saved_edit", "using the saved assembly body for '$label'").with_stream(path.clone()))
+            applied = true
+            break
+        }
+        if !applied {
+            diag.error("assembly.attachment_source", "saved replacement '$path' cannot be verified against a single matching part solid")
+            return .None
+        }
     }
     part.bodies = model.bodies.len()
     part.faces = model.faces.len()
@@ -312,10 +357,12 @@ priv fn assembly_step(
         report.diagnostics.error("assembly.local_geometry", "cannot combine assembly-local bodies with external parts")
         return .None
     }
-    let groups = plan_assembly(file, tree, loaded.archive, selection, opts.product_name, scale, mut report)
+    let overrides = loaded.assembly_bodies.view_of()
+    let groups = plan_assembly(file, tree, loaded.archive, overrides, selection, opts.product_name, scale, mut report)
     if report.diagnostics.has_errors() { return .None }
     let remaining = typeo_container.DEFAULT_MAX_ARCHIVE_BYTES
     let xt_left = 536_870_912u64
+    for body in overrides { xt_left -= body.bytes }
     let topology_left = 5_000_000u64
     let last_owner: Option<VirtualOwner> = .None
     let parts: Vec<typeo_export.StepAssemblyPart> = Vec.with_capacity(report.parts.len())
@@ -335,7 +382,8 @@ priv fn assembly_step(
             if part.configuration is .None && child.doc.meta.configurations.len() > 1u64 {
                 diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
             }
-            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag, selection.match_revisions) is .Some(model) {
+            let strict = selection.match_revisions || part.assembly_body is .Some(_)
+            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag, strict, overrides) is .Some(model) {
                 let count = model.bodies.len() + model.shells.len() + model.faces.len() + model.loops.len()
                     + model.edges.len() + model.vertices.len() + model.surfaces.len() + model.curves_3d.len()
                 for ring in model.loops { count += ring.coedges.len() }
@@ -345,7 +393,9 @@ priv fn assembly_step(
                 }
                 topology_left -= count
                 let stem = typeo_sw.path_stem(part.reference)
-                let name = if child.doc.meta.configurations.len() > 1u64 && part.configuration is .Some(cfg) {
+                let name = if part.edited_occurrence is .Some(occurrence) {
+                    "$stem [assembly edit: $occurrence]"
+                } else if child.doc.meta.configurations.len() > 1u64 && part.configuration is .Some(cfg) {
                     "$stem [$cfg]"
                 } else {
                     stem
@@ -390,7 +440,10 @@ priv fn prepare_step(
         },
     }
     if report.configuration is .None { report.configuration = loaded.doc.meta.active_configuration.clone() }
-    for d in loaded.doc.diagnostics.entries_view() { report.diagnostics.push(exact_diagnostic(d)) }
+    for d in loaded.doc.diagnostics.entries_view() {
+        if d.code == "sw.assembly_features" && !loaded.assembly_bodies.is_empty() { continue }
+        report.diagnostics.push(exact_diagnostic(d))
+    }
     if report.diagnostics.has_errors() { return .None }
     if loaded.doc.meta.file_kind is .Assembly {
         return assembly_step(file, loaded, selection, opts, scale, mut report)
@@ -404,7 +457,7 @@ priv fn prepare_step(
         configuration: selection.configuration.clone(),
         source: .Some(report.file_path.clone()),
     }
-    let result = decode_part(loaded.doc, scale, selection.require_solids, mut part, mut report.diagnostics)
+    let result = decode_part(loaded.doc, scale, selection.require_solids, mut part, mut report.diagnostics, false, [])
     report.configuration = part.configuration.clone()
     report.part_instances = 1u64
     report.parts.push(move part)
@@ -435,6 +488,9 @@ priv fn format_step_report(report: StepReport) -> str {
         out.push_str(source)
         if p.expected_stamp is .Some(expected) { out.push_str(" [expected stamp $expected]") }
         if p.source_stamp is .Some(actual) { out.push_str(" [source stamp $actual]") }
+        if p.assembly_body is .Some(stream) && p.edited_occurrence is .Some(label) {
+            out.push_str(" [assembly edit $label: $stream]")
+        }
         if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
         out.push_byte('\n')
     }

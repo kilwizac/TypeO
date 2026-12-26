@@ -1,0 +1,219 @@
+namespace typeo
+
+priv const EDIT_A: str = "Config-0_caBodyPartition_00000000000000FE"
+priv const EDIT_B: str = "Config-0_caBodyPartition_0000000000000001"
+
+priv fn edit_mfc(mut w: std.bytes.Writer, name: str) {
+    let units = std.utf16.utf8_to_utf16(name)
+    w.push_bytes(b"\xFF\xFE\xFF")
+    w.push_u8(units.len().to_u8())
+    for c in units { w.push_u16_le(c) }
+}
+
+priv fn edit_class(mut w: std.bytes.Writer, name: [u8]) {
+    w.push_u32_le(0x0001_FFFFu32)
+    w.push_u16_le(name.len().to_u16())
+    w.push_bytes(name)
+}
+
+priv fn edit_index(fault: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    edit_class(mut w, b"moAttachment_c")
+    w.push_u32_le(0u32)
+    edit_class(mut w, b"suObArray")
+    w.push_u16_le(2u16)
+    edit_class(mut w, b"moComponentAttachment_c")
+    edit_class(mut w, b"moChainComponent_c")
+    w.push_u16_le(0u16)
+    edit_class(mut w, b"moReferenceChain_c")
+    w.push_u16_le(0u16)
+    edit_class(mut w, b"moExtFeatureList_c")
+    w.push_u32_le(1u32)
+    edit_class(mut w, b"moExtFeature_c")
+    edit_class(mut w, b"moCStringHandle_c")
+    edit_mfc(mut w, "Cell.SLDASM")
+    w.push_u16_le(0x800Fu16)
+    edit_mfc(mut w, "Cell")
+    for n in [2u32, 1u32] {
+        if n == 1u32 {
+            for tag in [0x8005u16, 0x8007u16, 0u16, 0x8009u16, 0u16, 0x800Bu16, 1u16, 0u16, 0x800Du16, 16u16, 17u16] {
+                w.push_u16_le(tag)
+            }
+        }
+        w.push_u16_le(3u16)
+        w.push_bytes([0u8; 5])
+        for _ in 0..3u64 { edit_mfc(mut w, "") }
+        w.push_u32_le(std.u32.MAX)
+        w.push_u8(1u8)
+        w.push_u32_le(if fault == "id" { 12u32 } else { 10u32 + n })
+        w.push_u16_le(0x800Fu16)
+        edit_mfc(mut w, "Pin-$n")
+        w.push_u16_le(0u16)
+        w.push_u32_le(std.u32.MAX)
+        w.push_u32_le(3u32)
+        edit_mfc(mut w, "")
+        w.push_u32_le(std.u32.MAX)
+        w.push_u32_le(n)
+        if n == 2u32 {
+            edit_class(mut w, b"suObList")
+            w.push_u16_le(1u16)
+            edit_class(mut w, b"moExtObject_c")
+            w.push_u16_le(0x800Fu16)
+            edit_mfc(mut w, "D:\\archive\\Pin.SLDPRT")
+            w.push_u16_le(0x800Fu16)
+            edit_mfc(mut w, "Pin")
+            w.push_u16_le(2u16)
+            w.push_bytes([0u8; 5])
+            edit_mfc(mut w, "")
+            edit_mfc(mut w, "")
+            w.push_bytes([0u8; 17])
+            edit_mfc(mut w, if fault == "configuration" { "Long" } else { "Short" })
+            w.push_bytes([0u8; 12])
+        } else {
+            w.push_u16_le(0x8013u16)
+            w.push_u16_le(1u16)
+            w.push_u16_le(22u16)
+        }
+        edit_mfc(mut w, "")
+        w.push_u32_le(89u32)
+        if n == 2u32 { edit_class(mut w, b"moReplaceBodyPosition_c") } else { w.push_u16_le(0x8019u16) }
+        w.push_bytes([0xFFu8; 12])
+        w.push_u16_le(0u16)
+        w.push_u32_le(n)
+        w.push_u64_le(0u64)
+        edit_mfc(mut w, if n == 2u32 || fault == "duplicate" { EDIT_B } else { EDIT_A })
+        for value in [2u32, std.u32.MAX, 2u32, 89u32, 4u32, 0u32, std.u32.MAX, 7u32, 0u32, 1u32, 4u32] {
+            w.push_u32_le(value)
+        }
+        w.push_u16_le(0x8003u16)
+        w.push_u16_le(1u16)
+        w.push_u16_le(0x8019u16)
+        w.push_bytes([0xFFu8; 12])
+        w.push_u32_le(1u32)
+        w.push_u32_le(1u32)
+        w.push_u32_le(if fault == "feature" { 73u32 } else { 72u32 })
+        w.push_u64_le(0u64)
+    }
+    let bytes = w.into_vec()
+    if fault == "truncated" { bytes.truncate(bytes.len() - 1u64) }
+    bytes
+}
+
+priv fn edit_payload(dx: f64, damaged: bool) -> Vec<u8> {
+    let bytes = e2e_wrap_xt_blob(e2e_build_xt_box_at(dx))
+    bytes.append_copy(e2e_wrap_xt_blob(b"PS\x00\x00Parasolid (deltas)"))
+    if damaged { bytes[bytes.len() - 1u64] ^= 1u8 }
+    bytes
+}
+
+priv fn edit_display() -> (Vec<u8>, Vec<u8>) {
+    let dir = std.bytes.Writer.new()
+    let mesh = std.bytes.Writer.new()
+    dir.push_u32_le(2u32)
+    dir.push_u32_le(10u32)
+    dir.push_u32_le(3u32)
+    for n in [1u32, 2u32, 3u32] {
+        dir.push_u32_le(n)
+        edit_mfc(mut dir, "Pin-$n@Cell")
+        dir.push_u32_le(37u32)
+        dir.push_u64_le(0u64)
+        dir.push_u64_le(0u64)
+        dir.push_u64_le(n.to_u64())
+        edit_mfc(mut dir, "000-000-001")
+        dir.push_u32_le(n - 1u32)
+        for field in [1u32, 5u32, 6u32, 7u32] { dir.push_u32_le(field) }
+        mesh.push_u32_le(n - 1u32)
+        mesh.push_u64_le(n.to_u64())
+        mesh.push_u32_le(1u32)
+        let dx = if n == 1u32 { 0.1f32 } else if n == 2u32 { -0.1f32 } else { 0.0f32 }
+        for field in [4u32, 8u32, 2u32, 2u32, 4u32, 4u32, 12u32, 100u32, 2u32, 8u32] { mesh.push_u32_le(field) }
+        for z in [0.0f32, 0.025f32] {
+            for y in [0.0f32, 0.05f32] {
+                for x in [dx, dx + 0.1f32] {
+                    e2e_push_f32_le(mut mesh, x)
+                    e2e_push_f32_le(mut mesh, y)
+                    e2e_push_f32_le(mut mesh, z)
+                }
+            }
+        }
+        for field in [12u32, 100u32, 2u32, 0u32, 4u32, 8u32, 2u32, 0u32, 4u32, 8u32, 2u32, 2u32, 6u32, 6u32, 1u32, 8u32, 2u32, 0u32] {
+            mesh.push_u32_le(field)
+        }
+    }
+    (dir.into_vec(), mesh.into_vec())
+}
+
+priv fn edited_cell(fault: str = "") -> Vec<u8> {
+    let stamp = if fault == "revision" { 36u32 } else { 37u32 }
+    let xml = "<swSolidWorks><swHeader><swFile id='1' swPath='Cell.SLDASM'/><swFile id='2' swPath='Pin.SLDPRT'/></swHeader>"
+    xml.push("<swModelList><swModel id='a' swName='Cell' swFileRef='1' swConfigurationId='0' swConfigurationName='Base' swMostRecentConfiguration='YES' swAssemblyFeatureEffectedComponents='2'>")
+    for n in [1u32, 2u32, 3u32] {
+        xml.push("<swReference swName='Pin' swReferenceNumber='$n' swID='${10u32 + n}' swModelRef='p' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/>")
+    }
+    xml.push("<swUserComponentList>")
+    for n in [1u32, 2u32] {
+        let pose = if fault == "placement" { TEST_PLACEMENT.replace("0.025", "0.5") } else { TEST_PLACEMENT }
+        xml.push("<swUserComponent swReference='Pin-$n@Cell' swBodyXform='$pose' swValue='[72][][( -1,-1,-1 )][]' swBodyStreamNames='[]'/>")
+    }
+    xml.push("</swUserComponentList></swModel><swModel id='p' swFileRef='2' swConfigurationId='0' swConfigurationName='Short' swLastModifiedStamp='$stamp'/></swModelList></swSolidWorks>")
+    let (dir, mesh) = edit_display()
+    exchange_document([
+        ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+        ("Contents/Config-0-Attachment", edit_index(fault)),
+        ("Attachments/$EDIT_A", edit_payload(if fault == "swapped" { -0.1f64 } else { 0.1f64 }, fault == "checksum")),
+        ("Attachments/$EDIT_B", edit_payload(-0.1f64, false)),
+        ("FaceTessellations/Directory", dir),
+        ("FaceTessellations/000-000-001", mesh),
+    ])
+}
+
+test "assembly edits bind reversed native records to two distinct occurrences and preserve the ordinary instance" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        std.sys.Fs.write("Cell.SLDASM", edited_cell())?
+        let report = StepReport { file_path: "Cell.SLDASM" }
+        let path = std.path.OsPath.from_str("Cell.SLDASM")
+        let step = prepare_step(path, ExchangeSelection {}, typeo_export.StepOptions {}, 2.0f64, mut report)
+        assert !report.diagnostics.has_errors()
+        assert step is .Some(encoded) && encoded.split("MANIFOLD_SOLID_BREP(").len() == 4u64
+        assert report.parts.len() == 3u64 && report.part_instances == 3u64
+        assert report.parts[0].assembly_body == .Some("Attachments/$EDIT_A")
+        assert report.parts[0].edited_occurrence == .Some("Pin-1")
+        assert report.parts[1].assembly_body == .Some("Attachments/$EDIT_B")
+        assert report.parts[1].edited_occurrence == .Some("Pin-2")
+        assert report.parts[2].assembly_body is .None
+        assert has_code(report, "assembly.saved_edit")
+    }
+}
+
+test "assembly edits never fall back to ordinary geometry with damaged, ambiguous or stale evidence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        let path = std.path.OsPath.from_str("Cell.SLDASM")
+        for fault in ["id", "duplicate", "feature", "truncated", "configuration", "checksum", "placement", "swapped", "revision"] {
+            std.sys.Fs.write("Cell.SLDASM", edited_cell(fault))?
+            let report = StepReport { file_path: "Cell.SLDASM" }
+            assert prepare_step(path, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+            assert report.diagnostics.has_errors()
+            if fault == "swapped" { assert has_code(report, "assembly.attachment_mismatch") }
+            else if fault == "revision" { assert has_code(report, "assembly.revision_mismatch") }
+            else if fault == "placement" { assert has_code(report, "sw.assembly_features") }
+            else { assert has_code(report, "assembly.attachment_invalid") }
+        }
+    }
+}
+
+test "unflagged saved edits on a nested owner are not silently discarded" {
+    provide { std.sys.MemFs } {
+        let xml = exchange_tree("Pin.SLDPRT").replace(
+            "swConfigurationName='Default'>",
+            "swConfigurationName='Default'><swUserComponentList><swUserComponent swBodyXform='$TEST_PLACEMENT' swReference='Pin-4@Holder' swBodyStreamNames='[]'/></swUserComponentList>",
+        )
+        std.sys.Fs.write("Pin.SLDPRT", exchange_part())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(xml))?
+        let path = std.path.OsPath.from_str("Cell.SLDASM")
+        let report = StepReport { file_path: "Cell.SLDASM" }
+        assert prepare_step(path, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+        assert has_code(report, "sw.assembly_features")
+    }
+}

@@ -40,6 +40,7 @@ pub struct AssemblyTree {
     pub top_configs: Vec<(u32, str)> = []
     pub instances: Vec<AssemblyInstance> = []
     pub root_instances: Vec<u32> = []
+    pub body_targets: Vec<AssemblyBodyTarget> = []
     pub truncated: bool = false
 }
 
@@ -350,11 +351,7 @@ pub fn parse_comp_instance_tree(
             false
         }
         let has_refs = !doc.children_named_ci(mid, "swreference").is_empty()
-        let has_assembly_features = if mnode.attr_local_ci("swassemblyfeatureeffectedcomponents") is .Some(v) {
-            !v.trim().is_empty()
-        } else {
-            false
-        }
+        let has_assembly_features = model_has_assembly_edits(doc, mid, mnode)
         if !top_file_id.is_empty() && file_ref == top_file_id && !cfg_name.is_empty() {
             tree.top_configs.push((cfg_id, cfg_name.clone()))
         }
@@ -460,6 +457,9 @@ pub fn parse_comp_instance_tree(
             mut diag,
         )
         tree.root_instances = roots
+        if models[ci].has_assembly_features && !tree.truncated {
+            tree.body_targets = assembly_body_targets(doc, models[ci].node_id, tree, models.view_of(), model_index) ?? []
+        }
     }
 
     .Some(tree)

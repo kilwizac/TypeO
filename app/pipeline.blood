@@ -34,6 +34,7 @@ pub struct StreamListReport {
 pub struct LoadedSw {
     pub archive: typeo_core.ContainerArchive
     pub doc: typeo_sw.SwDocument
+    pub assembly_bodies: Vec<VerifiedAssemblyBody> = []
 }
 
 /// Parses raw SOLIDWORKS file bytes through the container + `[MS-OLEPS]` + SW document pipeline,
@@ -52,7 +53,11 @@ pub fn load_sw_from_bytes(
     }
     let doc = typeo_sw.parse_document_with_options(archive, ole_props.view_of(), path_hint, options)
     if options.need_parasolid { recover_linked_import(bytes, archive, mut doc)? }
-    LoadedSw { archive: move archive, doc: move doc }
+    let assembly_bodies: Vec<VerifiedAssemblyBody> = if filter is .BRep && doc.assembly is .Some(tree)
+        && !tree.body_targets.is_empty() && !doc.diagnostics.has_errors() {
+        verify_assembly_bodies(bytes, tree, mut doc.diagnostics)
+    } else { [] }
+    LoadedSw { archive: move archive, doc: move doc, assembly_bodies: move assembly_bodies }
 }
 
 priv fn recover_linked_import(

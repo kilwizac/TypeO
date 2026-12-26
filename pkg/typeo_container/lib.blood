@@ -55,6 +55,7 @@ pub enum StreamFilter {
     Thumbnail
     /// Read just one linked import after the primary partition was verified empty.
     ResolvedImport { slot: u32 }
+    AssemblyBodies { slot: u32 }
     /// Read virtual parts and the native owner manifest without decoding other assembly geometry.
     VirtualParts
 }
@@ -82,6 +83,10 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
         .All => true,
         .MetadataOnly => false,
         .ResolvedImport { slot } => typeo_core.str_eq_ascii_ci(raw_path, "Contents/Config-$slot-ResolvedFeatures"),
+        .AssemblyBodies { slot } => typeo_core.str_eq_ascii_ci(raw_path, "Contents/Config-$slot-Attachment")
+            || typeo_core.str_starts_with_ascii_ci(raw_path, "Attachments/Config-${slot}_caBody")
+            || typeo_core.str_eq_ascii_ci(raw_path, "Contents/DisplayLists")
+            || typeo_core.str_starts_with_ascii_ci(raw_path, "FaceTessellations/"),
         .VirtualParts => typeo_core.str_starts_with_ascii_ci(raw_path, "VirtualComp/")
             || typeo_core.str_eq_ascii_ci(raw_path, "swXmlContents/COMPINSTANCETREE"),
         _ => {
