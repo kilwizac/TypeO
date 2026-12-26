@@ -1,0 +1,149 @@
+namespace typeo_parasolid
+
+priv fn quarter_cone_patch() -> SplineSurface {
+    let w = 0.5f64.sqrt()
+    SplineSurface {
+        u: SplineBasis {
+            degree: 2u64, count: 3u64, periodic: false,
+            knots: [0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64],
+        },
+        v: SplineBasis {
+            degree: 1u64, count: 2u64, periodic: false,
+            knots: [0.0f64, 0.0f64, 0.032f64, 0.032f64],
+        },
+        poles: [
+            typeo_core.VEC3_ZERO, typeo_core.Vec3.new(32.0f64, 32.0f64, 0.0f64),
+            typeo_core.VEC3_ZERO, typeo_core.Vec3.new(0.0f64, 32.0f64, 0.0f64),
+            typeo_core.VEC3_ZERO, typeo_core.Vec3.new(0.0f64, 32.0f64, 32.0f64),
+        ],
+        weights: [1.0f64, 1.0f64, w, w, 1.0f64, 1.0f64],
+    }
+}
+
+priv fn skew_plane_patch(skew: f64) -> SplineSurface {
+    SplineSurface {
+        u: SplineBasis {
+            degree: 1u64, count: 2u64, periodic: false,
+            knots: [0.0f64, 0.0f64, 1.0e-7f64, 1.0e-7f64],
+        },
+        v: SplineBasis {
+            degree: 1u64, count: 2u64, periodic: false,
+            knots: [0.0f64, 0.0f64, 1.0f64, 1.0f64],
+        },
+        poles: [
+            typeo_core.VEC3_ZERO, typeo_core.Vec3.new(skew, 1.0f64, 0.0f64),
+            typeo_core.VEC3_X, typeo_core.Vec3.new(1.0f64 + skew, 1.0f64, 0.0f64),
+        ],
+        weights: [],
+    }
+}
+
+test "B_SURFACE offset projection and rolling contacts near a collapsed rational pole" {
+    let surf = quarter_cone_patch()
+    let (base, du, dv) = build_bspline_grid(surf, 0.0f64)
+    for (offset, v) in [(-1.0f64, 0.0018f64), (2.0f64, 0.0009f64)] {
+        let (grid, su, sv) = build_bspline_grid(surf, offset)
+        for i in 2u64..9u64 {
+            let u = i.to_f64() / 10.0f64
+            let .Some((pt, n)) = spline_surface_point_and_normal(surf, u, v) else { assert false; return }
+            let c = pt.add(n.scale(offset))
+            let .Some(center) = project_bspline_surface(surf, grid.view_of(), su, sv, offset, 1.0f64, c, .None) else {
+                assert false; return
+            }
+            assert center.distance < 1.0e-8f64
+            assert (center.u - u).abs() < 1.0e-7f64
+            let .Some(contact) = project_bspline_surface(surf, base.view_of(), du, dv, 0.0f64, 1.0f64, c, .None) else {
+                assert false; return
+            }
+            assert contact.point.dist(pt) < 1.0e-7f64
+            assert (contact.distance - offset.abs()).abs() < 1.0e-8f64
+        }
+    }
+}
+
+test "B_SURFACE projection respects a skewed boundary with unequal knot scales" {
+    let surf = skew_plane_patch(0.6f64)
+    let (grid, du, dv) = build_bspline_grid(surf, 0.0f64)
+    let p = typeo_core.Vec3.new(0.76f64, 0.6f64, 0.0f64)
+    let .Some(a) = project_bspline_surface(surf, grid.view_of(), du, dv, 0.0f64, 1.0f64, p, .None) else {
+        assert false; return
+    }
+    assert a.distance < 1.0e-9f64
+    let q = typeo_core.Vec3.new(1.72f64, 0.52f64, 0.0f64)
+    let .Some(b) = project_bspline_surface(surf, grid.view_of(), du, dv, 0.0f64, 1.0f64, q, .None) else {
+        assert false; return
+    }
+    assert b.point.dist(typeo_core.Vec3.new(1.42f64, 0.7f64, 0.0f64)) < 1.0e-8f64
+}
+
+test "A clamped spline contact does not certify an out-of-domain blend spine extension" {
+    let b = xt_builder_new()
+    emit_plane(mut b, 1u32, '+', 0.0005f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let .Some(plane) = SurfEval.from_xt(doc, 1u32) else { assert false; return }
+    let surf = skew_plane_patch(0.0f64)
+    let (grid, du_cell, dv_cell) = build_bspline_grid(surf, 0.0f64)
+    let patch = SurfEval {
+        geom: SurfGeom.BSpline { surf, grid, du_cell, dv_cell },
+        offset_mm: 0.0f64,
+        sense_sign: 1.0f64,
+    }
+    let p = typeo_core.Vec3.new(0.5f64, 1.01f64, 0.0f64)
+    let .Some((_, err, _, _, _, _)) = project_intersection_exact_surfs(doc, patch, plane, p, .None, BLEND_NEWTON_TOL_MM) else {
+        assert false; return
+    }
+    assert (err - 0.01f64).abs() < 1.0e-9f64
+    let c = p.add(typeo_core.VEC3_Z)
+    let .Some(q) = patch.project_point(doc, c) else { assert false; return }
+    assert (q.point.y - 1.0f64).abs() < 1.0e-9f64
+    let cache = blend_cache_new()
+    cache.surfs.insert(2u32, move patch)
+    let (continued, radius_err) = blend_section_contact(cache, 2u32, c, q, 1.0f64)
+    assert continued.dist(p) < 1.0e-9f64
+    assert radius_err >= q.distance - 1.0f64
+    let (untouched, _) = blend_section_contact(cache, 2u32, c, q, 2.0f64)
+    assert untouched.dist(q.point) < 1.0e-9f64
+}
+
+test "Closed transverse cylinder intersection preserves its common tangent at the seam" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+    emit_fin(mut b, 12u32, 11u32, 12u32, 12u32, 30u32, 0u32, 14u32, 0u32, '+')
+    emit_edge(mut b, 14u32, 12u32, 60u32, 1.0e-7f64)
+    emit_vertex(mut b, 30u32, 31u32, 1.0e-7f64)
+    emit_point(mut b, 31u32, 0.01f64, 0.0f64, 0.002f64)
+    emit_cylinder(mut b, 50u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.01f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 51u32, '+', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.002f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_intersection_node(mut b, 60u32, '+', 50u32, 51u32, 61u32, 62u32, 62u32)
+    let seam = typeo_core.Vec3.new(0.01f64, 0.0f64, 0.002f64)
+    emit_limit_node(mut b, 62u32, 'H', [seam])
+    let chart: Vec<typeo_core.Vec3> = []
+    for i in 0u64..16u64 {
+        let (s, c) = (std.f64.TAU * (i.to_f64() + 0.4f64) / 16.0f64).sin_cos()
+        let y = 0.002f64 * s
+        chart.push(typeo_core.Vec3.new((0.0001f64 - y * y).sqrt(), y, 0.002f64 * c))
+    }
+    emit_chart_node(mut b, 61u32, 0.0001f64, chart.view_of())
+    let model = decode_xt_to_brep(xt_finish(move b).view_of())?
+    assert model.validate().is_empty()
+    let .Some(cid) = model.edges[0].curve else { assert false; return }
+    let .Some(.BSplineCurve { degree, closed, control_points, knots, mults, .. }) = unwrap_curve_to_bspline(model, cid) else {
+        assert false; return
+    }
+    assert closed && degree == 3u32
+    let last = control_points.len() - 1u64
+    assert control_points[0].dist(control_points[last]) < 1.0e-12f64
+    let .Some(outgoing) = control_points[1].sub(control_points[0]).normalize() else { assert false; return }
+    let .Some(incoming) = control_points[last].sub(control_points[last - 1u64]).normalize() else { assert false; return }
+    assert outgoing.dist(typeo_core.VEC3_Y) < 1.0e-10f64
+    assert incoming.dist(outgoing) < 1.0e-10f64
+    let .Some(flat) = expand_flat_knots(knots.view_of(), mults.view_of()) else { assert false; return }
+    for i in 0u64..129u64 {
+        let p = eval_cubic_bspline(flat.view_of(), control_points.view_of(), i.to_f64() / 128.0f64)
+        assert ((p.x * p.x + p.y * p.y).sqrt() - 10.0f64).abs() < 1.0e-5f64
+        assert ((p.y * p.y + p.z * p.z).sqrt() - 2.0f64).abs() < 1.0e-5f64
+    }
+}

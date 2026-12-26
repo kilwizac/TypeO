@@ -612,7 +612,7 @@ priv fn project_intersection_exact_surfs(
         let n1 = p1.normal
         let d0 = p0.signed_distance
         let d1 = p1.signed_distance
-        let err = std.f64.max(d0.abs(), d1.abs())
+        let err = std.f64.max(p0.distance, p1.distance)
         if err < best_err {
             best_err = err
             best_cur = cur
@@ -1026,6 +1026,25 @@ priv fn BlendSection.dup(s: BlendSection) -> BlendSection {
     BlendSection { c: s.c, dc: s.dc, p0: s.p0, p1: s.p1, r_err: s.r_err }
 }
 
+/// Continue a clamped spline contact in its tangent plane only when the plane is a radius away.
+/// Retain the original distance error so extending a contact cannot make a rejected blend pass.
+priv fn blend_section_contact(
+    cache: BlendCache,
+    surface: u32,
+    c: typeo_core.Vec3,
+    q: SurfProjection,
+    r_mm: f64,
+) -> (typeo_core.Vec3, f64) {
+    let err = (q.distance - r_mm).abs()
+    let normal_err = (q.signed_distance.abs() - r_mm).abs()
+    if normal_err <= BLEND_FIT_TOL_MM && cache.surfs.get_view(surface) is .Some(se) {
+        if se.geom is .BSpline { surf, .. } && bspline_at_boundary(surf, q.u, q.v) {
+            return (c.sub(q.normal.scale(q.signed_distance)), std.f64.max(err, normal_err))
+        }
+    }
+    (q.point, err)
+}
+
 priv fn eval_blend_section(
     doc: XtDocument,
     mut cache: BlendCache,
@@ -1039,13 +1058,13 @@ priv fn eval_blend_section(
     let (c, dc) = eval_spine_cached(doc, mut cache, blend_idx, t, true, 0u64, mut active)?
     let q0 = project_surface_cached(doc, mut cache, s0_idx, c, 0u64, mut active)?
     let q1 = project_surface_cached(doc, mut cache, s1_idx, c, 0u64, mut active)?
-    let e0 = (c.dist(q0.point) - r_mm).abs()
-    let e1 = (c.dist(q1.point) - r_mm).abs()
+    let (p0, e0) = blend_section_contact(cache, s0_idx, c, q0, r_mm)
+    let (p1, e1) = blend_section_contact(cache, s1_idx, c, q1, r_mm)
     let r_err = std.f64.max(e0, e1)
-    if !c.is_finite() || !dc.is_finite() || !q0.point.is_finite() || !q1.point.is_finite() {
+    if !c.is_finite() || !dc.is_finite() || !p0.is_finite() || !p1.is_finite() {
         return .None
     }
-    .Some(BlendSection { c, dc, p0: q0.point, p1: q1.point, r_err })
+    .Some(BlendSection { c, dc, p0, p1, r_err })
 }
 
 /// Evaluates the exact point on the circular arc from `p0` to `p1` around `c` of radius `r_mm`
