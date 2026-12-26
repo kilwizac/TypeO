@@ -366,6 +366,7 @@ pub fn format_inspect_human(r: InspectReport) -> str {
     }
     for cfg in r.configuration_details {
         if !cfg.active { continue }
+        if cfg.last_modified_stamp is .Some(stamp) { out.push_str("Modified stamp: $stamp\n") }
         if cfg.needs_update == .Some(true) { out.push_str("Rebuild:        required for saved configuration\n") }
         if cfg.mass_properties is .Some(m) {
             out.push_str("Saved mass:     ${m.mass_kg} kg (cached)\n")
@@ -1129,8 +1130,8 @@ pub fn run_convert(
         return 2u8
     }
     if !(target is .Step | .Ap242 | .Ap214) {
-        if selection.no_local || selection.require_solids || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
-            std.sys.Stdio.eprintln("typeo convert: part resolution and --require-solids require STEP output")
+        if selection.no_local || selection.require_solids || selection.match_revisions || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
+            std.sys.Stdio.eprintln("typeo convert: part resolution, --match-revisions and --require-solids require STEP output")
             return 2u8
         }
         if selection.configuration is .Some(_) && !(target is .Xb) {
@@ -1212,13 +1213,13 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
         .Thumb { file, out, sheet } => run_thumb(file.path, out, sheet),
         .Bom { file, format, out, configuration } => run_bom(file.path, format, out, configuration),
         .ExtractXt { file, out, all_dir, configuration } => run_extract_xt(file.path, out, all_dir, configuration),
-        .Check { file, configuration, search_dir, map_part, no_local, require_solids, json } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids }
+        .Check { file, configuration, search_dir, map_part, no_local, require_solids, match_revisions, json } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions }
             let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }
             run_step(file.path, .None, selection, opts, 1.0f64, json)
         },
-        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, strict_mesh } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, strict_mesh }
+        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, match_revisions, strict_mesh } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions, strict_mesh }
             run_convert(file.path, to, out, no_yup, scale, product_name, selection)
         },
     }

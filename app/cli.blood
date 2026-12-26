@@ -62,6 +62,8 @@ pub enum TypeoCmd {
         no_local: bool
         @cli.Command(long: "require-solids", help: "Reject STEP exports containing non-solid bodies")
         require_solids: bool
+        @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration")
+        match_revisions: bool
         @cli.Command(long: "json", help: "Print a machine-readable STEP readiness report")
         json: bool
     }
@@ -129,6 +131,8 @@ pub enum TypeoCmd {
         no_local: bool
         @cli.Command(long: "require-solids", help: "Reject STEP exports containing non-solid bodies")
         require_solids: bool
+        @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration (STEP)")
+        match_revisions: bool
         @cli.Command(long: "strict-mesh", help: "Reject mesh exports with warnings about saved geometry, placement or freshness")
         strict_mesh: bool
     }

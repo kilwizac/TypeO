@@ -27,6 +27,7 @@ pub struct ConfigInfo {
     pub source_index: Option<u32> = .None
     pub active: bool = false
     pub needs_update: Option<bool> = .None
+    pub last_modified_stamp: Option<u32> = .None
     pub mass_properties: Option<MassProperties> = .None
     pub parasolid_blob_count: u64 = 0u64
 }

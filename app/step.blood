@@ -4,6 +4,8 @@ namespace typeo
 pub struct StepPartReport {
     pub reference: str
     pub configuration: Option<str>
+    pub expected_stamp: Option<u32> = .None
+    pub source_stamp: Option<u32> = .None
     pub source: Option<str>
     pub embedded: bool = false
     pub owner: Option<str> = .None
@@ -97,7 +99,7 @@ priv fn plan_assembly(
             .Assembly { index }
         } else if kind is .Part {
             report.part_instances += 1u64
-            let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.virtual_component}"
+            let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
             let index = if part_ids.get_cloned_str(key) is .Some(id) {
                 report.parts[id].instances += 1u64
                 id
@@ -111,6 +113,7 @@ priv fn plan_assembly(
                 let part = StepPartReport {
                     reference: typeo_sw.path_basename(inst.file_path),
                     configuration,
+                    expected_stamp: inst.last_modified_stamp,
                     source: .None,
                 }
                 resolve_part(mut resolver, tree, i, parents[i], archive, mut part, mut report.diagnostics)
@@ -162,6 +165,7 @@ priv fn decode_part(
     require_solids: bool,
     mut part: StepPartReport,
     mut diag: typeo_core.DiagnosticLog,
+    match_revisions: bool = false,
 ) -> Option<typeo_core.BRepModel> {
     if diag.has_errors() { return .None }
     if doc.assembly is .Some(_) || doc.meta.file_kind is .Drawing | .Assembly {
@@ -175,9 +179,26 @@ priv fn decode_part(
     if part.configuration is .None { part.configuration = doc.meta.active_configuration.clone() }
     if part.configuration is .None { part.configuration = .Some(doc.parasolid_blobs[0].config_name.clone()) }
     for cfg in doc.configuration_details {
-        if part.configuration is .Some(name) && name == cfg.name && cfg.needs_update == .Some(true) {
-            diag.warn("step.saved_part_needs_update", "using saved bodies for '$name'; SOLIDWORKS marks this part configuration for rebuild")
+        if part.configuration is .Some(name) && name == cfg.name {
+            part.source_stamp = cfg.last_modified_stamp
+            if cfg.needs_update == .Some(true) {
+                diag.warn("step.saved_part_needs_update", "using saved bodies for '$name'; SOLIDWORKS marks this part configuration for rebuild")
+            }
         }
+    }
+    if part.expected_stamp is .Some(expected) && part.source_stamp is .Some(actual) {
+        if expected != actual {
+            let name = part.configuration ?? "unspecified"
+            let detail = "assembly records stamp $expected for '$name'; resolved part has stamp $actual"
+            if match_revisions {
+                diag.error("assembly.revision_mismatch", detail)
+                return .None
+            }
+            diag.warn("assembly.revision_mismatch", detail)
+        }
+    } else if match_revisions {
+        diag.error("assembly.revision_unknown", "cannot verify both saved modification stamps for this part configuration")
+        return .None
     }
     let model = try {
         decode_active_configuration(doc, mut diag, part.configuration)?
@@ -314,7 +335,7 @@ priv fn assembly_step(
             if part.configuration is .None && child.doc.meta.configurations.len() > 1u64 {
                 diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
             }
-            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag) is .Some(model) {
+            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag, selection.match_revisions) is .Some(model) {
                 let count = model.bodies.len() + model.shells.len() + model.faces.len() + model.loops.len()
                     + model.edges.len() + model.vertices.len() + model.surfaces.len() + model.curves_3d.len()
                 for ring in model.loops { count += ring.coedges.len() }
@@ -374,8 +395,8 @@ priv fn prepare_step(
     if loaded.doc.meta.file_kind is .Assembly {
         return assembly_step(file, loaded, selection, opts, scale, mut report)
     }
-    if selection.no_local || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
-        report.diagnostics.error("step.not_assembly", "--no-local, --search-dir and --map-part require an assembly")
+    if selection.no_local || selection.match_revisions || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
+        report.diagnostics.error("step.not_assembly", "--no-local, --search-dir, --map-part and --match-revisions require an assembly")
         return .None
     }
     let part = StepPartReport {
@@ -412,6 +433,8 @@ priv fn format_step_report(report: StepReport) -> str {
         out.push_str("  ${p.instances}x ${p.reference} [$cfg] -> ")
         if p.owner is .Some(owner) { out.push_str("$owner :: ") }
         out.push_str(source)
+        if p.expected_stamp is .Some(expected) { out.push_str(" [expected stamp $expected]") }
+        if p.source_stamp is .Some(actual) { out.push_str(" [source stamp $actual]") }
         if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
         out.push_byte('\n')
     }
