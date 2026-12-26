@@ -1,0 +1,192 @@
+namespace typeo_export
+
+priv const SPLINE_SEGMENT_LIMIT: u64 = 8192u64
+priv const SPLINE_HALF_TURN_COS_SQ: f64 = 0.9980973490458728f64
+
+@derive(Copy)
+priv struct SplinePole {
+    priv point: typeo_core.Vec3
+    priv weight: f64
+}
+
+priv fn spline_charge(mut budget: u64, work: u64) -> bool {
+    if budget < work {
+        budget = 0u64
+        return false
+    }
+    budget -= work
+    true
+}
+
+priv fn spline_display_point(p: typeo_core.Vec3) -> bool {
+    p.is_finite() && p.x.to_f32().is_finite() && p.y.to_f32().is_finite() && p.z.to_f32().is_finite()
+}
+
+priv fn spline_mix(a: SplinePole, b: SplinePole, a_share: f64, b_share: f64) -> SplinePole {
+    let left = a_share * a.weight
+    let right = b_share * b.weight
+    let weight = left + right
+    let point = if left >= right {
+        a.point.add(b.point.sub(a.point).scale(right / weight))
+    } else {
+        b.point.add(a.point.sub(b.point).scale(left / weight))
+    }
+    SplinePole { point, weight }
+}
+
+priv fn spline_bezier_chain(
+    degree: u64, points: [typeo_core.Vec3], weights: [f64], knots: [f64], mults: [u32],
+    mut budget: u64,
+) -> Option<Vec<SplinePole>> {
+    let n = points.len()
+    let k = knots.len()
+    if k < 2u64 || k > SPLINE_SEGMENT_LIMIT + 1u64 || mults.len() != k || n > (k - 1u64) * degree + 1u64 {
+        return .None
+    }
+    let order = degree + 1u64
+    if !spline_charge(mut budget, n * 2u64 + k + (k - 1u64) * degree * degree * order / 2u64) { return .None }
+    let flat: Vec<f64> = Vec.with_capacity(n + order)
+    for i in 0..k {
+        let m = mults[i].to_u64()
+        if !knots[i].is_finite() || (i > 0u64 && knots[i] <= knots[i - 1u64]) { return .None }
+        if i == 0u64 || i == k - 1u64 {
+            if m != order { return .None }
+        } else if m == 0u64 || m > degree {
+            return .None
+        }
+        for _ in 0..m { flat.push(knots[i]) }
+    }
+    if flat.len() != n + order || !(knots[k - 1u64] - knots[0]).is_finite() { return .None }
+    let max_weight = 0.0f64
+    for w in weights {
+        if w <= 0.0f64 || !w.is_finite() { return .None }
+        max_weight = std.f64.max(max_weight, w)
+    }
+    let poles: Vec<SplinePole> = Vec.with_capacity(n)
+    for i in 0..n {
+        let point = points[i]
+        let weight = if weights.is_empty() { 1.0f64 } else { weights[i] / max_weight }
+        if !spline_display_point(point) || weight < 1.0e-14f64 { return .None }
+        poles.push(SplinePole { point, weight })
+    }
+    let chain: Vec<SplinePole> = Vec.with_capacity(1u64 + degree * (k - 1u64))
+    chain.push(poles[0])
+    for span in degree..n {
+        let a = flat[span]
+        let b = flat[span + 1u64]
+        if a == b { continue }
+        let base = span - degree
+        for right_count in 1u64..order {
+            let work = [poles[base]; 4]
+            for j in 1u64..order { work[j] = poles[base + j] }
+            for level in 1u64..order {
+                let u = if level <= degree - right_count { a } else { b }
+                let j = degree
+                while j >= level {
+                    let lo = flat[base + j]
+                    let hi = flat[span + 1u64 + j - level]
+                    let width = hi - lo
+                    work[j] = spline_mix(work[j - 1u64], work[j], (hi - u) / width, (u - lo) / width)
+                    j -= 1u64
+                }
+            }
+            chain.push(work[degree])
+        }
+    }
+    .Some(chain)
+}
+
+priv fn spline_chord_fits(chain: [SplinePole], error: f64) -> bool {
+    let origin = chain[0].point
+    let chord = chain[chain.len() - 1u64].point.sub(origin)
+    let length_sq = chord.norm_sq()
+    if length_sq == 0.0f64 { return false }
+    let limit = 0.24f64 * error
+    let angular = length_sq > 0.015625f64 * error * error
+    for i in 1u64..chain.len() {
+        let offset = chain[i].point.sub(origin)
+        let t = std.f64.max(0.0f64, std.f64.min(1.0f64, offset.dot(chord) / length_sq))
+        if offset.sub(chord.scale(t)).norm_sq() > limit * limit { return false }
+        let step = chain[i].point.sub(chain[i - 1u64].point)
+        let along = step.dot(chord)
+        if along < 0.0f64 || (angular && along * along < SPLINE_HALF_TURN_COS_SQ * step.norm_sq() * length_sq) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sample_spline_chain(
+    chain: [SplinePole], degree: u64, error: f64, depth: u64,
+    mut budget: u64, mut out: Vec<typeo_core.Vec3>,
+) -> bool {
+    if out.len() > SPLINE_SEGMENT_LIMIT || depth > 48u64 || !spline_charge(mut budget, chain.len()) { return false }
+    let last = chain.len() - 1u64
+    if spline_chord_fits(chain, error) {
+        out.push(chain[last].point)
+        return true
+    }
+    if last > degree {
+        let mid = (last / degree / 2u64) * degree
+        return sample_spline_chain(chain[0..mid + 1u64], degree, error, depth + 1u64, mut budget, mut out)
+            && sample_spline_chain(chain[mid..chain.len()], degree, error, depth + 1u64, mut budget, mut out)
+    }
+    if !spline_charge(mut budget, degree * (degree + 1u64) / 2u64) { return false }
+    let work = [chain[0]; 4]
+    let halves = [chain[0]; 7]
+    for j in 1u64..chain.len() { work[j] = chain[j] }
+    for level in 0..chain.len() {
+        halves[level] = work[0]
+        halves[degree * 2u64 - level] = work[degree - level]
+        for j in 0..degree - level { work[j] = spline_mix(work[j], work[j + 1u64], 0.5f64, 0.5f64) }
+    }
+    sample_spline_chain(halves[0..degree + 1u64], degree, error, depth + 1u64, mut budget, mut out)
+        && sample_spline_chain(halves[degree..degree * 2u64 + 1u64], degree, error, depth + 1u64, mut budget, mut out)
+}
+
+priv fn sample_spline_edge(
+    model: typeo_core.BRepModel, edge: typeo_core.Edge, error: f64, mut budget: u64,
+) -> Option<Vec<typeo_core.Vec3>> {
+    if !spline_charge(mut budget, 1u64) || !error.is_finite() || error <= 0.0f64 { return .None }
+    let id = edge.curve?.to_u64()
+    if id >= model.curves_3d.len() { return .None }
+    let carrier = match model.curves_3d[id] {
+        .ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fit) } => fit.to_u64(),
+        .BSplineCurve { .. } => id,
+        _ => return .None,
+    }
+    if carrier >= model.curves_3d.len() { return .None }
+    let .BSplineCurve { degree, control_points, weights, knots, mults, closed, rational } =
+        model.curves_3d[carrier] else { return .None }
+    let n = control_points.len()
+    if degree < 1u32 || degree > 3u32 || n <= degree.to_u64() || closed != (edge.start_vertex == edge.end_vertex)
+        || (rational && weights.len() != n) || (!rational && !weights.is_empty()) { return .None }
+    let s = edge.start_vertex.to_u64()
+    let e = edge.end_vertex.to_u64()
+    if s >= model.vertices.len() || e >= model.vertices.len() { return .None }
+    let start = model.vertices[if edge.same_sense { s } else { e }].point
+    let end = model.vertices[if edge.same_sense { e } else { s }].point
+    let first = control_points[0]
+    let last = control_points[n - 1u64]
+    let bound = 0.1f64 * error
+    if bound * bound == 0.0f64 || !spline_display_point(start) || !spline_display_point(end)
+        || start.dist(first) > bound || end.dist(last) > bound {
+        return .None
+    }
+    if !closed && (start.dist(first) >= start.dist(last) || end.dist(last) >= end.dist(first)) { return .None }
+    let chain = spline_bezier_chain(degree.to_u64(), control_points.view_of(), weights.view_of(),
+        knots.view_of(), mults.view_of(), mut budget)?
+    let out: Vec<typeo_core.Vec3> = [start]
+    if !sample_spline_chain(chain.view_of(), degree.to_u64(), error, 0u64, mut budget, mut out) { return .None }
+    if (closed && out.len() < 4u64) || !spline_charge(mut budget, out.len()) { return .None }
+    out[out.len() - 1u64] = end
+    for i in 1u64..out.len() {
+        let a = out[i - 1u64]
+        let b = out[i]
+        if a.x.to_f32() == b.x.to_f32() && a.y.to_f32() == b.y.to_f32() && a.z.to_f32() == b.z.to_f32() {
+            return .None
+        }
+    }
+    if !edge.same_sense { out.reverse() }
+    .Some(out)
+}

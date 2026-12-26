@@ -121,7 +121,7 @@ pub enum TypeoCmd {
         scale: Option<f64>
         @cli.Command(long: "product-name", value_name: "NAME", help: "Override STEP product name")
         product_name: Option<str>
-        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration for STEP or x_b")
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration for STEP, x_b or --tessellate")
         configuration: Option<str>
         @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for STEP assembly parts (repeatable)")
         search_dir: Vec<str>
@@ -135,5 +135,7 @@ pub enum TypeoCmd {
         match_revisions: bool
         @cli.Command(long: "strict-mesh", help: "Reject mesh exports with warnings about saved geometry, placement or freshness")
         strict_mesh: bool
+        @cli.Command(long: "tessellate", value_name: "MM", help: "Generate a mesh from supported analytic part solids instead of the display cache (chord deflection in mm)")
+        tessellate: Option<f64>
     }
 }

@@ -1,0 +1,197 @@
+namespace typeo_export
+
+priv fn spline_fixture(
+    move curve: typeo_core.Curve3D, start: typeo_core.Vec3, end: typeo_core.Vec3,
+) -> typeo_core.BRepModel {
+    let model = typeo_core.BRepModel.new(true)
+    let a = model.add_vertex(typeo_core.Vertex { point: start })
+    let b = if start == end { a } else { model.add_vertex(typeo_core.Vertex { point: end }) }
+    let id = model.add_curve_3d(move curve)
+    let _ = model.add_edge(typeo_core.Edge { curve: .Some(id), start_vertex: a, end_vertex: b })
+    model
+}
+
+priv fn spline_s_curve() -> typeo_core.Curve3D {
+    typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32,
+        control_points: [
+            typeo_core.VEC3_ZERO, typeo_core.Vec3.new(1.0f64, 3.0f64, 0.0f64),
+            typeo_core.Vec3.new(2.0f64, -3.0f64, 0.0f64), typeo_core.VEC3_X.scale(3.0f64),
+        ],
+        weights: [], knots: [-2.0f64, 3.0f64], mults: [4u32, 4u32], closed: false, rational: false,
+    }
+}
+
+test "spline trim resolves one intersection, preserves reversed vertices and bounds both lobes" {
+    let a = typeo_core.VEC3_Y.scale(0.0005f64)
+    let b = typeo_core.Vec3.new(3.0f64, 0.0f64, 0.0005f64)
+    let model = spline_fixture(spline_s_curve(), b, a)
+    let edge = model.edges[0]
+    let budget = 40000000u64
+    assert sample_spline_edge(model, edge, 0.01f64, mut budget) is .None
+    edge.same_sense = false
+    let wrap = model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: edge.curve })
+    edge.curve = .Some(wrap)
+    let .Some(path) = sample_spline_edge(model, edge, 0.01f64, mut budget) else { assert false; return }
+    assert path[0] == b && path[path.len() - 1u64] == a
+    assert path.len() > 8u64 && path.len() < 256u64
+    let at = 1u64
+    for i in 0u64..2001u64 {
+        let t = 1.0f64 - i.to_f64() / 2000.0f64
+        let p = typeo_core.Vec3.new(3.0f64 * t, 9.0f64 * t * (1.0f64 - t) * (1.0f64 - 2.0f64 * t), 0.0f64)
+        while at + 1u64 < path.len() && path[at].x > p.x { at += 1u64 }
+        let prev = path[at - 1u64]
+        let d = path[at].sub(prev)
+        assert d.x < 0.0f64
+        let f = std.f64.max(0.0f64, std.f64.min(1.0f64, p.sub(prev).dot(d) / d.norm_sq()))
+        assert p.dist(prev.add(d.scale(f))) <= 0.0035f64
+    }
+    model.vertices[1].point = typeo_core.VEC3_X.scale(0.01f64)
+    assert sample_spline_edge(model, edge, 0.01f64, mut budget) is .None
+}
+
+test "spline trim extracts a nonuniform rational arc without control polygon overshoot" {
+    let w = 0.5f64.sqrt()
+    let u = 0.75f64 + 0.25f64 * w
+    let v = 0.75f64 * w + 0.25f64
+    let curve = typeo_core.Curve3D.BSplineCurve {
+        degree: 2u32, control_points: [
+            typeo_core.VEC3_X, typeo_core.Vec3.new(1.0f64, 0.25f64 * w / u, 0.0f64),
+            typeo_core.Vec3.new(0.75f64 * w / v, 1.0f64, 0.0f64), typeo_core.VEC3_Y,
+        ],
+        weights: [1.0f64, u, v, 1.0f64], knots: [2.0f64, 3.0f64, 6.0f64],
+        mults: [3u32, 1u32, 3u32], closed: false, rational: true,
+    }
+    let model = spline_fixture(move curve, typeo_core.VEC3_X, typeo_core.VEC3_Y)
+    let budget = 40000000u64
+    let .Some(path) = sample_spline_edge(model, model.edges[0], 0.01f64, mut budget) else { assert false; return }
+    assert path[0] == typeo_core.VEC3_X && path[path.len() - 1u64] == typeo_core.VEC3_Y
+    for i in 1u64..path.len() {
+        let p = path[i - 1u64]
+        let q = path[i]
+        assert (q.norm() - 1.0f64).abs() < 1.0e-12f64
+        assert q.x < p.x && q.y > p.y
+        assert 1.0f64 - p.add(q).norm() * 0.5f64 < 0.0035f64
+        if i >= 2u64 {
+            let d = p.sub(path[i - 2u64])
+            let e = q.sub(p)
+            assert d.dot(e) >= 0.99619469f64 * d.norm() * e.norm()
+        }
+    }
+}
+
+test "spline trim keeps one seam and direction on clamped closed cubics" {
+    let a = typeo_core.VEC3_X
+    let b = typeo_core.VEC3_Y
+    let curve = typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32, control_points: [
+            a, a.add(b), b, a.neg(), b.neg(), a.sub(b), a.add(typeo_core.VEC3_Z.scale(1.0e-8f64)),
+        ],
+        weights: [], knots: [0.0f64, 0.5f64, 1.0f64], mults: [4u32, 3u32, 4u32], closed: true, rational: false,
+    }
+    let model = spline_fixture(move curve, a, a)
+    let budget = 40000000u64
+    let edge = model.edges[0]
+    let .Some(path) = sample_spline_edge(model, edge, 0.01f64, mut budget) else { assert false; return }
+    assert path[0] == a && path[path.len() - 1u64] == a && path[1].y > 0.0f64
+    edge.same_sense = false
+    let .Some(reverse) = sample_spline_edge(model, edge, 0.01f64, mut budget) else { assert false; return }
+    assert reverse.len() == path.len()
+    for i in 1u64..path.len() {
+        assert reverse[i] == path[path.len() - 1u64 - i]
+        assert reverse[i] != reverse[i - 1u64]
+    }
+}
+
+test "spline trim rejects unknown wrappers, invalid references and malformed carriers" {
+    let a = typeo_core.VEC3_ZERO
+    let b = typeo_core.VEC3_X
+    let model = spline_fixture(spline_s_curve(), a, b.scale(3.0f64))
+    let edge = model.edges[0]
+    let budget = 40000000u64
+    let wrapper = model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: edge.curve })
+    let _ = model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "OTHER", fallback: edge.curve })
+    let _ = model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: .Some(wrapper) })
+    let _ = model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION" })
+    let _ = model.add_curve_3d(typeo_core.Curve3D.ProceduralApprox {
+        kind: "INTERSECTION", fallback: .Some(typeo_core.Curve3DId { index: 999u32 }),
+    })
+    let _ = model.add_curve_3d(typeo_core.Curve3D.Line { origin: a, direction: b })
+    for i in 2u64..model.curves_3d.len() + 1u64 {
+        edge.curve = .Some(typeo_core.Curve3DId { index: i.to_u32() })
+        assert sample_spline_edge(model, edge, 0.01f64, mut budget) is .None
+    }
+    edge = model.edges[0]
+    edge.end_vertex = typeo_core.VertexId { index: 999u32 }
+    assert sample_spline_edge(model, edge, 0.01f64, mut budget) is .None
+    edge = model.edges[0]
+    edge.curve = .None
+    assert sample_spline_edge(model, edge, 0.01f64, mut budget) is .None
+    model.vertices[0].point = typeo_core.VEC3_Y.scale(1.0e50f64)
+    assert sample_spline_edge(model, model.edges[0], 1.0e60f64, mut budget) is .None
+    for mid in [0u32, 2u32, std.u32.MAX] {
+        let curve = typeo_core.Curve3D.BSplineCurve {
+            degree: 1u32, control_points: [a, b, a, b], weights: [],
+            knots: [0.0f64, 0.5f64, 1.0f64], mults: [2u32, mid, 2u32], rational: false, closed: false,
+        }
+        let bad = spline_fixture(move curve, a, b)
+        assert sample_spline_edge(bad, bad.edges[0], 0.01f64, mut budget) is .None
+    }
+    for i in 0..10u64 {
+        let curve = typeo_core.Curve3D.BSplineCurve {
+            degree: if i == 0u64 { 0u32 } else { 2u32 },
+            control_points: [a, b.scale(if i == 1u64 { std.f64.NAN } else { 0.5f64 }), b],
+            weights: if i == 2u64 { [1.0f64, 0.0f64, 1.0f64] } else { [] },
+            knots: [0.0f64, if i == 4u64 { 0.0f64 } else if i == 5u64 { std.f64.INFINITY } else { 1.0f64 }],
+            mults: match i {
+                6u64 => [2u32, 3u32],
+                7u64 => [3u32, std.u32.MAX],
+                8u64 => [3u32],
+                _ => [3u32, 3u32],
+            },
+            closed: i == 9u64, rational: i == 2u64 || i == 3u64,
+        }
+        let bad = spline_fixture(move curve, a, b)
+        assert sample_spline_edge(bad, bad.edges[0], 0.01f64, mut budget) is .None
+    }
+}
+
+test "spline trim budgets work, compresses tiny spans and refuses collapsed float edges" {
+    let a = typeo_core.VEC3_ZERO
+    let b = typeo_core.VEC3_X.scale(3.0f64)
+    let model = spline_fixture(spline_s_curve(), a, b)
+    let edge = model.edges[0]
+    let budget = 40000000u64
+    for invalid in [std.f64.NAN, std.f64.INFINITY, 0.0f64, -0.01f64, 1.0e-250f64] {
+        assert sample_spline_edge(model, edge, invalid, mut budget) is .None
+    }
+    let initial = budget
+    assert sample_spline_edge(model, edge, 0.01f64, mut budget) is .Some(_)
+    let cost = initial - budget
+    assert cost > 1u64
+    let exact = cost
+    assert sample_spline_edge(model, edge, 0.01f64, mut exact) is .Some(_)
+    assert exact == 0u64
+    let short = cost - 1u64
+    assert sample_spline_edge(model, edge, 0.01f64, mut short) is .None
+    assert short == 0u64
+    assert sample_spline_edge(model, edge, 1.0e-10f64, mut budget) is .None
+    assert budget > 0u64
+    for origin in [0.0f64, 1.0e8f64] {
+        let start = typeo_core.VEC3_X.scale(origin)
+        let end = start.add(typeo_core.VEC3_X)
+        let curve = typeo_core.Curve3D.BSplineCurve {
+            degree: 1u32, control_points: [start, start.add(typeo_core.VEC3_X.scale(1.0e-7f64)), end],
+            weights: [], knots: [0.0f64, 1.0e-7f64, 1.0f64], mults: [2u32, 1u32, 2u32],
+            closed: false, rational: false,
+        }
+        let line = spline_fixture(move curve, start, end)
+        let got = sample_spline_edge(line, line.edges[0], 0.01f64, mut budget)
+        if origin == 0.0f64 {
+            let .Some(path) = got else { assert false; return }
+            assert path.len() == 2u64 && path[0] == start && path[1] == end
+        } else {
+            assert got is .None
+        }
+    }
+}

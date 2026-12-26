@@ -1,0 +1,207 @@
+namespace typeo_export
+
+priv struct FaceFacets {
+    normals: Vec<typeo_core.Vec3>
+    triangles: Vec<u32>
+}
+
+priv fn add_facet_point(
+    mut sampled: SampledEdges, mut boundary: FaceBoundary, point: typeo_core.Vec3,
+) -> Option<u32> {
+    if !point.is_finite() || sampled.points.len() >= MAX_FACET_POINTS
+        || sampled.uses_left == 0u64 || boundary.ids.len() >= 250_000u64 { return .None }
+    sampled.uses_left -= 1u64
+    let index = boundary.ids.len().to_u32()
+    boundary.ids.push(sampled.points.len().to_u32())
+    sampled.points.push(point)
+    .Some(index)
+}
+
+priv fn facet_plane(
+    mut sampled: SampledEdges, boundary: FaceBoundary, frame: typeo_core.Axis2Placement3D, same_sense: bool,
+) -> Option<FaceFacets> {
+    let axis = frame.axis.normalize()?
+    let normal = if same_sense { axis } else { axis.neg() }
+    let y = normal.cross(frame.ref_direction).normalize()?
+    let x = y.cross(normal)
+    let points: Vec<typeo_core.Vec2> = []
+    let normals: Vec<typeo_core.Vec3> = []
+    for id in boundary.ids {
+        let p = sampled.points[id.to_u64()].sub(frame.origin)
+        if !p.is_finite() || p.dot(normal).abs() > 0.1f64 * sampled.error { return .None }
+        points.push(typeo_core.Vec2.new(p.dot(x), p.dot(y)))
+        normals.push(normal)
+    }
+    let triangles = triangulate_planar(points.view_of(), boundary.ends.view_of(), mut sampled.planar_work)?
+    .Some(FaceFacets { normals, triangles })
+}
+
+priv fn facet_face(
+    model: typeo_core.BRepModel, mut sampled: SampledEdges, mut boundary: FaceBoundary, fi: u64,
+) -> FaceFacets fails { typeo_core.ExportError } {
+    let face = model.faces[fi]
+    match model.surfaces[face.surface.to_u64()] {
+        .Plane { frame } => {
+            if facet_plane(mut sampled, boundary, frame, face.same_sense) is .Some(fill) { return fill }
+            fail typeo_core.ExportError.UnsupportedGeometry { detail: "cannot triangulate planar trims of face $fi within the work limit" }
+        },
+        .Cylinder { frame, radius } => {
+            if facet_strip(mut sampled, mut boundary, frame, radius, 0.0f64, face.same_sense) is .Some(fill) { return fill }
+        },
+        .Cone { frame, radius, semi_angle_rad } => {
+            let (s, c) = semi_angle_rad.sin_cos()
+            if c > 0.0f64 && facet_strip(mut sampled, mut boundary, frame, radius, s / c, face.same_sense) is .Some(fill) { return fill }
+        },
+        .Torus { frame, major_radius, minor_radius } => {
+            if major_radius > minor_radius && facet_round(mut sampled, mut boundary, frame, major_radius, minor_radius, face.same_sense) is .Some(fill) {
+                return fill
+            }
+            fail typeo_core.ExportError.UnsupportedGeometry { detail: "unsupported toroidal trim on face $fi" }
+        },
+        .Sphere { frame, radius } => {
+            if facet_round(mut sampled, mut boundary, frame, 0.0f64, radius, face.same_sense) is .Some(fill) { return fill }
+            fail typeo_core.ExportError.UnsupportedGeometry { detail: "unsupported spherical trim on face $fi" }
+        },
+        _ => fail typeo_core.ExportError.UnsupportedGeometry { detail: "face $fi is not a supported analytic surface" },
+    }
+    fail typeo_core.ExportError.UnsupportedGeometry { detail: "face $fi is not a simple cylindrical or conical strip at this deflection" }
+}
+
+priv fn facet_side(a: u32, b: u32) -> u64 {
+    if a < b { (a.to_u64() << 32u32) + 2u64 * b.to_u64() }
+    else { (b.to_u64() << 32u32) + 2u64 * a.to_u64() + 1u64 }
+}
+
+priv fn facets_closed(mut sides: Vec<u64>) -> bool {
+    if sides.is_empty() || sides.len() % 2u64 != 0u64 { return false }
+    sides.sort_u64()
+    let i = 0u64
+    while i < sides.len() {
+        if sides[i] % 2u64 != 0u64 || sides[i + 1u64] != sides[i] + 1u64 { return false }
+        i += 2u64
+    }
+    true
+}
+
+priv fn rounded_facet_point(p: typeo_core.Vec3) -> typeo_core.Vec3 {
+    typeo_core.Vec3.new(p.x.to_f32().to_f64(), p.y.to_f32().to_f64(), p.z.to_f32().to_f64())
+}
+
+priv fn facet_facing(a: typeo_core.Vec3, b: typeo_core.Vec3, c: typeo_core.Vec3, n: typeo_core.Vec3) -> bool {
+    let area = b.sub(a).cross(c.sub(a))
+    area.is_finite() && area.dot(n) > 0.0f64
+}
+
+priv fn facet_body(
+    model: typeo_core.BRepModel, body: typeo_core.BRepBody, mut sampled: SampledEdges,
+) -> typeo_core.TriMesh fails { typeo_core.ExportError } {
+    if !(body.kind is .Solid) || body.shells.is_empty() {
+        fail typeo_core.ExportError.UnsupportedGeometry { detail: "analytic tessellation requires closed solid bodies" }
+    }
+    let mat = body.transform
+    let flipped = mat.determinant_3x3() < 0.0f64
+    let rotation = if flipped { mat.mul(typeo_core.Mat4.scale_xyz(-1.0f64, 1.0f64, 1.0f64)) } else { mat }
+    if !rotation.is_rigid_placement() {
+        fail typeo_core.ExportError.InvalidTopology { detail: "a body has a non-rigid transform" }
+    }
+    let scale = if model.units_mm { 0.001f64 } else { 1.0f64 }
+    let mesh = typeo_core.TriMesh.new(body.name.clone())
+    let volume = 0.0f64
+    for sid in body.shells {
+        let shell = model.shells[sid.to_u64()]
+        if !shell.closed || shell.faces.is_empty() {
+            fail typeo_core.ExportError.InvalidTopology { detail: "empty or open shell" }
+        }
+        let sides: Vec<u64> = []
+        let anchor = typeo_core.VEC3_ZERO
+        for fid in shell.faces {
+            let fi = fid.to_u64()
+            let .Some(boundary) = sample_boundary(model, model.faces[fi], mut sampled) else {
+                fail typeo_core.ExportError.InvalidTopology { detail: "broken or oversized boundary on face $fi" }
+            }
+            let fill = facet_face(model, mut sampled, mut boundary, fi)?
+            let count = fill.triangles.len() / 3u64
+            if count == 0u64 || count > sampled.triangles_left {
+                fail typeo_core.ExportError.InvalidMesh { detail: "empty face or analytic tessellation triangle limit exceeded" }
+            }
+            sampled.triangles_left -= count
+            let offset = mesh.vertex_count().to_u32()
+            let first = mesh.indices.len().to_u32()
+            let positions: Vec<typeo_core.Vec3> = []
+            for k in 0..boundary.ids.len() {
+                let p = mat.transform_point(sampled.points[boundary.ids[k].to_u64()]).scale(scale)
+                let n = mat.transform_dir(fill.normals[k])
+                if !p.is_finite() || !n.is_finite() {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "non-finite vertex on face $fi" }
+                }
+                positions.push(p)
+                let _ = mesh.push_vertex_with_normal(p, n)
+            }
+            if sides.is_empty() { anchor = positions[0] }
+            for t in 0..count {
+                let i = fill.triangles[t * 3u64].to_u64()
+                let j = fill.triangles[t * 3u64 + (if flipped { 2u64 } else { 1u64 })].to_u64()
+                let k = fill.triangles[t * 3u64 + (if flipped { 1u64 } else { 2u64 })].to_u64()
+                let a = positions[i]
+                let b = positions[j]
+                let c = positions[k]
+                let normal = mat.transform_dir(fill.normals[i].add(fill.normals[j]).add(fill.normals[k]))
+                if !facet_facing(a, b, c, normal) {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "collapsed or inverted triangle on face $fi" }
+                }
+                if !facet_facing(rounded_facet_point(a), rounded_facet_point(b), rounded_facet_point(c), normal) {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "face $fi cannot retain its winding at single precision" }
+                }
+                sides.push(facet_side(boundary.ids[i], boundary.ids[j]))
+                sides.push(facet_side(boundary.ids[j], boundary.ids[k]))
+                sides.push(facet_side(boundary.ids[k], boundary.ids[i]))
+                volume += a.sub(anchor).dot(b.sub(anchor).cross(c.sub(anchor)))
+                mesh.push_triangle(offset + i.to_u32(), offset + j.to_u32(), offset + k.to_u32())
+            }
+            mesh.face_spans.push(typeo_core.FaceSpan {
+                start_index: first, index_count: fill.triangles.len().to_u32(), face_id: .Some(fi),
+            })
+        }
+        if !facets_closed(mut sides) {
+            fail typeo_core.ExportError.InvalidMesh { detail: "triangles do not pair along every shell edge with opposite winding" }
+        }
+    }
+    if !volume.is_finite() || volume <= 0.0f64 || !mesh.validate() {
+        fail typeo_core.ExportError.InvalidMesh { detail: "invalid analytic mesh or non-positive body volume" }
+    }
+    mesh
+}
+
+/// Generates a display scene in metres from closed analytic solids. Samples each edge once;
+/// an unsupported trim, open shell or exhausted budget fails the whole model.
+pub fn tessellate_solids(
+    model: typeo_core.BRepModel, name: str, deflection_mm: f64 = 0.02f64,
+) -> typeo_core.SceneIR fails { typeo_core.ExportError } {
+    if !deflection_mm.is_finite() || deflection_mm < 1.0e-6f64 || deflection_mm > 1000.0f64 {
+        fail typeo_core.ExportError.InvalidMesh { detail: "deflection must be in [0.000001, 1000] mm" }
+    }
+    if model.bodies.is_empty() { fail typeo_core.ExportError.EmptyModel }
+    if model.diagnostics.has_errors() || model.validate().has_errors() {
+        fail typeo_core.ExportError.InvalidTopology { detail: "cannot tessellate invalid B-Rep topology" }
+    }
+    let error = if model.units_mm { deflection_mm } else { deflection_mm * 0.001f64 }
+    let sampled = sample_edges(model, error)?
+    let scene = typeo_core.SceneIR.new(.Meters)
+    let root = typeo_core.SceneNode.new(name.clone())
+    for body in model.bodies {
+        let mesh = facet_body(model, body, mut sampled)?
+        if body.color is .Some(color) {
+            mesh.material_index = .Some(scene.add_material(typeo_core.MaterialInfo { name: body.name.clone(), color_rgba: color }))
+        }
+        let id = scene.add_mesh(move mesh)
+        if model.bodies.len() == 1u64 {
+            root.mesh_indices.push(id)
+        } else {
+            let label = if body.name.is_empty() { "Solid ${id + 1u32}" } else { body.name.clone() }
+            root.children.push(scene.add_node(typeo_core.SceneNode { name: label, mesh_indices: [id] }))
+        }
+    }
+    let node = scene.add_node(move root)
+    scene.add_root(node)
+    scene
+}

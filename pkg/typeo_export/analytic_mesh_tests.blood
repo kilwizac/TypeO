@@ -1,0 +1,145 @@
+namespace typeo_export
+
+priv fn facet_vertex(mesh: typeo_core.TriMesh, i: u64) -> typeo_core.Vec3 {
+    let at = 3u64 * mesh.indices[i].to_u64()
+    typeo_core.Vec3.new(mesh.positions[at], mesh.positions[at + 1u64], mesh.positions[at + 2u64])
+}
+
+priv fn facet_volume_mm(mesh: typeo_core.TriMesh) -> f64 {
+    let v = 0.0f64
+    for t in 0..mesh.triangle_count() {
+        let a = facet_vertex(mesh, 3u64 * t)
+        let b = facet_vertex(mesh, 3u64 * t + 1u64)
+        let c = facet_vertex(mesh, 3u64 * t + 2u64)
+        v += a.dot(b.cross(c))
+    }
+    v * 1.0e9f64 / 6.0f64
+}
+
+priv fn facet_rejected(m: typeo_core.BRepModel, deflection: f64 = 0.02f64) -> bool {
+    try {
+        let _ = tessellate_solids(m, "Rejected", deflection)?
+        false
+    } catch {
+        typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.UnsupportedGeometry { .. } => true,
+        typeo_core.ExportError.EmptyModel | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+}
+
+test "analytic mesh preserves corners, units, face spans and reflected solid orientation" {
+    let m = make_box_100x50x25()
+    let scene = tessellate_solids(m, "Plate")?
+    assert scene.units is .Meters && scene.meshes.len() == 1u64
+    assert scene.nodes[0].name == "Plate" && scene.nodes[0].mesh_indices == [0u32]
+    assert scene.total_triangles() == 12u64 && scene.total_vertices() == 24u64
+    assert scene.meshes[0].face_spans.len() == 6u64
+    assert (facet_volume_mm(scene.meshes[0]) - 125000.0f64).abs() < 1.0e-8f64
+    m.bodies[0].color = .Some(typeo_core.ColorRgba.new(0.4f32, 0.7f32, 0.2f32, 1.0f32))
+    m.bodies[0].transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(250.0f64, 0.0f64, 0.0f64))
+        .mul(typeo_core.Mat4.scale_xyz(-1.0f64, 1.0f64, 1.0f64))
+    let mirror = tessellate_solids(m, "Mirror")?
+    assert mirror.meshes[0].material_index == .Some(0u32)
+    assert (facet_volume_mm(mirror.meshes[0]) - 125000.0f64).abs() < 1.0e-8f64
+    for i in 0..mirror.meshes[0].indices.len() {
+        let x = facet_vertex(mirror.meshes[0], i).x
+        assert (x - 0.15f64).abs() < 1.0e-12f64 || x == 0.25f64
+    }
+}
+
+test "analytic mesh samples shared circular trims once and converges with deflection" {
+    let m = make_cylinder_r20_h60()
+    let coarse = tessellate_solids(m, "Round", 0.1f64)?
+    let fine = tessellate_solids(m, "Round", 0.001f64)?
+    let expected = std.f64.PI * 24000.0f64
+    let v = facet_volume_mm(fine.meshes[0])
+    assert fine.total_triangles() > coarse.total_triangles()
+    assert v > facet_volume_mm(coarse.meshes[0]) && v < expected
+    assert expected - v < 3.0f64
+    let wall = fine.meshes[0].face_spans[0]
+    assert wall.index_count.to_u64() * 2u64 == fine.meshes[0].indices.len() + 12u64
+    assert export_glb(fine, GlbOptions.default())? == export_glb(tessellate_solids(m, "Round", 0.001f64)?, GlbOptions.default())?
+}
+
+test "analytic mesh covers a frustum, a conical apex and an inverted circular parameter frame" {
+    let m = make_cylinder_r20_h60()
+    let upper = typeo_core.Axis2Placement3D {
+        origin: typeo_core.Vec3.new(0.0f64, 0.0f64, 60.0f64), axis: typeo_core.VEC3_Z.neg(), ref_direction: typeo_core.VEC3_Y,
+    }
+    m.curves_3d[1] = .Circle { frame: upper, radius: 10.0f64 }
+    m.edges[1].same_sense = false
+    m.vertices[1].point = typeo_core.Vec3.new(0.0f64, 10.0f64, 60.0f64)
+    m.surfaces[0] = .Cone { frame: typeo_core.Axis2Placement3D.standard(), radius: 20.0f64, semi_angle_rad: std.f64.atan2(-10.0f64, 60.0f64) }
+    let frustum = tessellate_solids(m, "Frustum")?
+    assert (facet_volume_mm(frustum.meshes[0]) / (14000.0f64 * std.f64.PI) - 1.0f64).abs() < 0.002f64
+    m.faces[0].loops = [typeo_core.LoopId { index: 0u32 }]
+    m.shells[0].faces = [typeo_core.FaceId { index: 0u32 }, typeo_core.FaceId { index: 2u32 }]
+    m.surfaces[0] = .Cone { frame: typeo_core.Axis2Placement3D.standard(), radius: 20.0f64, semi_angle_rad: std.f64.atan2(-20.0f64, 60.0f64) }
+    let cone = tessellate_solids(m, "Cone")?
+    assert (facet_volume_mm(cone.meshes[0]) / (8000.0f64 * std.f64.PI) - 1.0f64).abs() < 0.002f64
+}
+
+test "analytic mesh follows the bounded spherical zone and hemisphere rather than the complementary cap" {
+    let m = make_cylinder_r20_h60()
+    let center = typeo_core.Vec3.new(0.0f64, 0.0f64, 30.0f64)
+    m.surfaces[0] = .Sphere { frame: typeo_core.Axis2Placement3D { origin: center }, radius: (1300.0f64).sqrt() }
+    let band = tessellate_solids(m, "Zone")?
+    assert (facet_volume_mm(band.meshes[0]) / (60000.0f64 * std.f64.PI) - 1.0f64).abs() < 0.002f64
+    m.faces[0].loops = [typeo_core.LoopId { index: 0u32 }]
+    m.shells[0].faces = [typeo_core.FaceId { index: 0u32 }, typeo_core.FaceId { index: 2u32 }]
+    m.surfaces[0] = .Sphere { frame: typeo_core.Axis2Placement3D.standard(), radius: 20.0f64 }
+    let cap = tessellate_solids(m, "North")?
+    assert (facet_volume_mm(cap.meshes[0]) / (16000.0f64 * std.f64.PI / 3.0f64) - 1.0f64).abs() < 0.002f64
+}
+
+test "analytic mesh joins both latitude rims of a toroidal round" {
+    let m = make_cylinder_r20_h60()
+    let top = typeo_core.Axis2Placement3D { origin: typeo_core.Vec3.new(0.0f64, 0.0f64, 6.0f64) }
+    m.curves_3d[1] = .Circle { frame: top.clone(), radius: 20.0f64 }
+    m.surfaces[1] = .Plane { frame: top }
+    m.vertices[1].point = typeo_core.Vec3.new(20.0f64, 0.0f64, 6.0f64)
+    let frame = typeo_core.Axis2Placement3D { origin: typeo_core.Vec3.new(0.0f64, 0.0f64, 3.0f64) }
+    m.surfaces[0] = .Torus { frame: frame.clone(), major_radius: 16.0f64, minor_radius: 5.0f64 }
+    let scene = tessellate_solids(m, "Round")?
+    let volume = std.f64.PI * (1668.0f64 + 32.0f64 * (12.0f64 + 25.0f64 * std.f64.atan2(3.0f64, 4.0f64)))
+    assert (facet_volume_mm(scene.meshes[0]) / volume - 1.0f64).abs() < 0.002f64
+    m.surfaces[0] = .Torus { frame, major_radius: 5.0f64, minor_radius: 6.0f64 }
+    assert facet_rejected(m)
+}
+
+test "analytic mesh rejects invalid indices, exposed boundaries, reversed faces and collapsed precision" {
+    let m = make_box_100x50x25()
+    for d in [0.0f64, -1.0f64, 1000.1f64, 1.0e-9f64, std.f64.from_bits(0x7FF8000000000000u64)] {
+        assert facet_rejected(m, d)
+    }
+    m.faces[0].same_sense = false
+    assert facet_rejected(m)
+    m.faces[0].same_sense = true
+    m.shells[0].closed = false
+    assert facet_rejected(m)
+    m.shells[0].closed = true
+    m.bodies[0].transform = typeo_core.Mat4.scale_uniform(1.5f64)
+    assert facet_rejected(m)
+    m.bodies[0].transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(1.0e15f64, 0.0f64, 0.0f64))
+    assert facet_rejected(m)
+    m.bodies[0].transform = typeo_core.Mat4.identity()
+    m.edges[0].curve = .None
+    assert facet_rejected(m)
+    m.edges[0].end_vertex = typeo_core.VertexId { index: 999u32 }
+    assert facet_rejected(m)
+    let giant = make_cylinder_r20_h60()
+    assert facet_rejected(giant, 1.0e-6f64)
+}
+
+test "analytic mesh retains independent touching solids and never returns a partial model" {
+    let m = make_box_100x50x25()
+    let copy = m.bodies[0].clone()
+    copy.transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(100.0f64, 0.0f64, 0.0f64))
+    m.bodies.push(move copy)
+    let scene = tessellate_solids(m, "Pair")?
+    assert scene.meshes.len() == 2u64 && scene.total_triangles() == 24u64
+    assert scene.nodes[scene.root_nodes[0].to_u64()].children.len() == 2u64
+    m.bodies[1].kind = .Sheet
+    assert facet_rejected(m)
+}

@@ -1075,10 +1075,46 @@ priv fn mesh_diagnostics_ok(log: typeo_core.DiagnosticLog, strict: bool, surface
             || d.code == "sw.tess_directory_invalid" || d.code == "sw.tess_chunk_invalid"
             || d.code == "sw.tess_chunk_missing" || d.code == "sw.tess_face_count"
             || d.code == "sw.tess_alias_invalid" || d.code == "sw.asm_cycle" { return false }
-        if strict && (d.code.starts_with("sw.tess_") || d.code == "sw.configuration_needs_update"
+        if strict && (d.code.starts_with("sw.tess_") || d.code == "sw.configuration_needs_update" || d.code == "step.saved_part_needs_update"
             || d.code.starts_with("modern.") || d.code.starts_with("cfb.")) { return false }
     }
     true
+}
+
+priv fn mesh_for_export(
+    file: std.path.OsPath, selection: ExchangeSelection, surface: bool,
+) -> Option<typeo_core.SceneIR> needs { std.sys.Fs, std.sys.Stdio } fails { typeo_core.ExportError } {
+    if selection.tessellate is .None {
+        let options = typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: false, need_scene: true }
+        let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Scene, options) else { return .None }
+        emit_diagnostics_stderr(loaded.doc.diagnostics)
+        if !mesh_diagnostics_ok(loaded.doc.diagnostics, selection.strict_mesh, surface) {
+            std.sys.Stdio.eprintln("typeo convert: saved display data failed the requested mesh checks; no file was written")
+            return .None
+        }
+        if !loaded.doc.scene.meshes.is_empty() || selection.strict_mesh || !(loaded.doc.meta.file_kind is .Part)
+            || !mesh_diagnostics_ok(loaded.doc.diagnostics, false, true) {
+            return .Some(move loaded.doc.scene)
+        }
+        std.sys.Stdio.eprintln("typeo convert: no cached part mesh; trying saved analytic solids at 0.02 mm deflection")
+    }
+    let .Some(loaded) = load_sw_filtered_or_report("convert", file, .BRep, exact_options(selection.configuration)) else { return .None }
+    let diag = typeo_core.DiagnosticLog.new()
+    for d in loaded.doc.diagnostics.entries_view() { diag.push(exact_diagnostic(d)) }
+    let part = StepPartReport {
+        reference: typeo_sw.path_basename(file.display_safe()), source: .Some(file.display_safe()),
+        configuration: selection.configuration.clone(),
+    }
+    let result = decode_part(loaded.doc, 1.0f64, true, mut part, mut diag, false, [])
+    emit_diagnostics_stderr(diag)
+    let .Some(model) = move result else { return .None }
+    if !mesh_diagnostics_ok(diag, selection.strict_mesh, surface) {
+        std.sys.Stdio.eprintln("typeo convert: saved part failed the requested mesh checks; no file was written")
+        return .None
+    }
+    let generated = typeo_export.tessellate_solids(model, path_stem_or(file, "Part"), selection.tessellate ?? 0.02f64)?
+    std.sys.Stdio.eprintln("typeo convert: generated ${generated.total_triangles()} triangles from ${part.solids} saved solid(s)")
+    .Some(move generated)
 }
 
 /// Executes `typeo convert`.
@@ -1101,13 +1137,19 @@ pub fn run_convert(
         std.sys.Stdio.eprintln("typeo convert: --strict-mesh requires glb, obj, stl or 3mf output")
         return 2u8
     }
+    if selection.tessellate is .Some(mm) {
+        if !(target is .Glb | .Obj | .Stl | .ThreeMf) || !mm.is_finite() || mm < 1.0e-6f64 || mm > 1000.0f64 {
+            std.sys.Stdio.eprintln("typeo convert: --tessellate requires a deflection in [0.000001, 1000] mm and glb, obj, stl or 3mf output")
+            return 2u8
+        }
+    }
     if !(target is .Step | .Ap242 | .Ap214) {
         if selection.no_local || selection.require_solids || selection.match_revisions || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
             std.sys.Stdio.eprintln("typeo convert: part resolution, --match-revisions and --require-solids require STEP output")
             return 2u8
         }
-        if selection.configuration is .Some(_) && !(target is .Xb) {
-            std.sys.Stdio.eprintln("typeo convert: --configuration requires STEP or x_b output")
+        if selection.configuration is .Some(_) && !(target is .Xb) && selection.tessellate is .None {
+            std.sys.Stdio.eprintln("typeo convert: --configuration requires STEP, x_b or --tessellate")
             return 2u8
         }
     }
@@ -1128,37 +1170,31 @@ pub fn run_convert(
                 write_output_bytes(out_path, "$pretty\n", file)?
             },
             .Glb | .Stl | .Obj | .ThreeMf => {
-                let options = typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: false, need_scene: true }
-                let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Scene, options) else { return 1u8 }
-                emit_diagnostics_stderr(loaded.doc.diagnostics)
-                if !mesh_diagnostics_ok(loaded.doc.diagnostics, selection.strict_mesh, target is .ThreeMf) {
-                    std.sys.Stdio.eprintln("typeo convert: saved display data failed the requested mesh checks; no file was written")
-                    return 1u8
-                }
+                let .Some(scene) = mesh_for_export(file, selection, target is .ThreeMf)? else { return 1u8 }
                 if target is .Glb {
                     let opts = typeo_export.GlbOptions {
                         convert_sw_zup_to_yup: !no_yup,
-                        unit_scale: scale_opt ?? loaded.doc.scene.units.to_meters_scale(),
+                        unit_scale: scale_opt ?? scene.units.to_meters_scale(),
                     }
-                    let glb = typeo_export.export_glb(loaded.doc.scene, opts)?
+                    let glb = typeo_export.export_glb(scene, opts)?
                     write_output_bytes(out_path, glb.view_of(), file)?
                 } else if target is .Stl {
-                    let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
-                    let stl = typeo_export.export_stl_binary(loaded.doc.scene, unit_scale)?
+                    let unit_scale = scale_opt ?? scene.units.to_mm_scale()
+                    let stl = typeo_export.export_stl_binary(scene, unit_scale)?
                     write_output_bytes(out_path, stl.view_of(), file)?
                 } else if target is .ThreeMf {
-                    std.sys.Stdio.eprintln("typeo convert: 3MF reference surfaces only, not printable solids. Saved triangles may have open edges or overlapping components.")
-                    let package = typeo_export.export_3mf_surface(loaded.doc.scene, scale_opt ?? loaded.doc.scene.units.to_mm_scale())?
+                    std.sys.Stdio.eprintln("typeo convert: 3MF reference surfaces only, not printable solids. Meshes may have open edges or overlapping components.")
+                    let package = typeo_export.export_3mf_surface(scene, scale_opt ?? scene.units.to_mm_scale())?
                     write_output_bytes(out_path, package.view_of(), file)?
                 } else {
-                    let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
+                    let unit_scale = scale_opt ?? scene.units.to_mm_scale()
                     let mtl_path = out_path.with_extension_str("mtl") ?? std.path.OsPath.from_str("${out_path.to_str_lossy()}.mtl")
                     if same_file(out_path, mtl_path) || same_file(file, mtl_path) {
                         std.sys.Stdio.eprintln("typeo convert: MTL output would overwrite the OBJ or input file")
                         return 1u8
                     }
                     let basename = typeo_sw.path_basename(mtl_path.to_str_lossy())
-                    let obj = typeo_export.export_obj(loaded.doc.scene, basename, unit_scale)?
+                    let obj = typeo_export.export_obj(scene, basename, unit_scale)?
                     write_output_bytes(out_path, obj.obj, file)?
                     write_output_bytes(mtl_path, obj.mtl, file)?
                 }
@@ -1190,8 +1226,8 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
             let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }
             run_step(file.path, .None, selection, opts, 1.0f64, json)
         },
-        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, match_revisions, strict_mesh } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions, strict_mesh }
+        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate }
             run_convert(file.path, to, out, no_yup, scale, product_name, selection)
         },
     }

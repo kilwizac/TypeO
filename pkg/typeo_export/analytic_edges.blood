@@ -1,0 +1,149 @@
+namespace typeo_export
+
+priv const MAX_FACET_POINTS: u64 = 1_000_000u64
+priv const MAX_EDGE_STEPS: u64 = 8192u64
+
+priv struct SampledEdges {
+    points: Vec<typeo_core.Vec3> = []
+    paths: Vec<Vec<u32>> = []
+    error: f64
+    uses_left: u64 = 2_000_000u64
+    triangles_left: u64 = 1_000_000u64
+    planar_work: u64 = 150_000_000u64
+    spline_work: u64 = 40_000_000u64
+}
+
+priv struct FaceBoundary {
+    ids: Vec<u32> = []
+    ends: Vec<u32> = []
+}
+
+priv fn arc_segments(radius: f64, sweep: f64, allowance: f64) -> Option<u64> {
+    if !(radius > 0.0f64 && sweep > 0.0f64) || !sweep.is_finite() || !radius.is_finite() { return .None }
+    let ratio = std.f64.min(1.0f64, allowance / radius)
+    let step = std.f64.min(std.f64.PI / 36.0f64, 2.0f64 * std.f64.acos(1.0f64 - ratio))
+    if !(step > 0.0f64) { return .None }
+    let steps = std.f64.max(1.0f64, (sweep / step - 1.0e-10f64).ceil())
+    if !steps.is_finite() || steps < 1.0f64 || steps > MAX_EDGE_STEPS.to_f64() { return .None }
+    .Some(steps.to_u64())
+}
+
+priv fn facet_arc(
+    frame: typeo_core.Axis2Placement3D, rx: f64, ry: f64, edge: typeo_core.Edge, mut sampled: SampledEdges,
+) -> Option<Vec<u32>> {
+    if !(rx > 0.0f64 && ry > 0.0f64) || !rx.is_finite() || !ry.is_finite() { return .None }
+    let axis = frame.axis.normalize()?
+    let x = frame.ref_direction.normalize()?
+    if axis.dot(x).abs() > 1.0e-9f64 { return .None }
+    let y = if edge.same_sense { axis.cross(x) } else { x.cross(axis) }
+    let p = sampled.points[edge.start_vertex.to_u64()].sub(frame.origin)
+    let q = sampled.points[edge.end_vertex.to_u64()].sub(frame.origin)
+    let begin = std.f64.atan2(p.dot(y) / ry, p.dot(x) / rx)
+    let end = std.f64.atan2(q.dot(y) / ry, q.dot(x) / rx)
+    if !begin.is_finite() || !end.is_finite() { return .None }
+    let (s0, c0) = begin.sin_cos()
+    let (s1, c1) = end.sin_cos()
+    let limit = 0.1f64 * sampled.error
+    if p.dist(x.scale(rx * c0).add(y.scale(ry * s0))) > limit
+        || q.dist(x.scale(rx * c1).add(y.scale(ry * s1))) > limit { return .None }
+    let sweep = if edge.start_vertex == edge.end_vertex {
+        std.f64.TAU
+    } else if end < begin {
+        end - begin + std.f64.TAU
+    } else { end - begin }
+    let count = arc_segments(std.f64.max(rx, ry), sweep, 0.4f64 * sampled.error)?
+    if sampled.points.len() + count > MAX_FACET_POINTS { return .None }
+    let path: Vec<u32> = [edge.start_vertex.index]
+    for i in 1u64..count {
+        let (s, c) = (begin + sweep * i.to_f64() / count.to_f64()).sin_cos()
+        let point = frame.origin.add(x.scale(rx * c)).add(y.scale(ry * s))
+        if !point.is_finite() { return .None }
+        path.push(sampled.points.len().to_u32())
+        sampled.points.push(point)
+    }
+    path.push(edge.end_vertex.index)
+    .Some(move path)
+}
+
+priv fn sample_edges(model: typeo_core.BRepModel, error: f64) -> SampledEdges fails { typeo_core.ExportError } {
+    if model.edges.len() > 500_000u64 || model.vertices.len() > MAX_FACET_POINTS
+        || model.faces.len() > 100_000u64 || model.bodies.len() > 4096u64 {
+        fail typeo_core.ExportError.InvalidTopology { detail: "analytic mesh input limit exceeded" }
+    }
+    let sampled = SampledEdges { error }
+    for v in model.vertices {
+        if !v.point.is_finite() { fail typeo_core.ExportError.InvalidTopology { detail: "non-finite vertex" } }
+        sampled.points.push(v.point)
+    }
+    for i in 0..model.edges.len() {
+        let edge = model.edges[i]
+        let a = edge.start_vertex.index
+        let b = edge.end_vertex.index
+        let path: Option<Vec<u32>> = if edge.curve is .Some(id) {
+            match model.curves_3d[id.to_u64()] {
+                .Line { origin, direction } => {
+                    let .Some(axis) = direction.normalize() else {
+                        fail typeo_core.ExportError.InvalidTopology { detail: "edge $i has an invalid direction" }
+                    }
+                    if !origin.is_finite() || sampled.points[a.to_u64()].sub(origin).cross(axis).norm() > 0.1f64 * error
+                        || sampled.points[b.to_u64()].sub(origin).cross(axis).norm() > 0.1f64 * error {
+                        fail typeo_core.ExportError.InvalidTopology { detail: "edge $i has a vertex outside its line" }
+                    }
+                    .Some([a, b])
+                },
+                .Circle { frame, radius } => facet_arc(frame, radius, radius, edge, mut sampled),
+                .Ellipse { frame, semi_major, semi_minor } => facet_arc(frame, semi_major, semi_minor, edge, mut sampled),
+                .BSplineCurve { .. } | .ProceduralApprox { .. } => {
+                    let .Some(points) = sample_spline_edge(model, edge, error, mut sampled.spline_work) else {
+                        fail typeo_core.ExportError.UnsupportedGeometry { detail: "edge $i is not a verified, bounded spline trim" }
+                    }
+                    if sampled.points.len() + points.len() - 2u64 > MAX_FACET_POINTS {
+                        fail typeo_core.ExportError.UnsupportedGeometry { detail: "analytic mesh vertex limit exceeded" }
+                    }
+                    let ids: Vec<u32> = [a]
+                    for k in 1..(points.len() - 1u64) {
+                        ids.push(sampled.points.len().to_u32())
+                        sampled.points.push(points[k])
+                    }
+                    ids.push(b)
+                    .Some(move ids)
+                },
+                .Polyline { .. } => fail typeo_core.ExportError.UnsupportedGeometry { detail: "edge $i uses a polyline" },
+            }
+        } else {
+            fail typeo_core.ExportError.UnsupportedGeometry { detail: "edge $i has no curve" }
+        }
+        let .Some(ids) = move path else {
+            fail typeo_core.ExportError.UnsupportedGeometry { detail: "edge $i is not a supported circular or elliptic arc at this deflection" }
+        }
+        if ids.len() == 2u64 && (a == b || sampled.points[a.to_u64()] == sampled.points[b.to_u64()]) {
+            fail typeo_core.ExportError.InvalidTopology { detail: "zero-length edge $i" }
+        }
+        sampled.paths.push(move ids)
+    }
+    sampled
+}
+
+priv fn sample_boundary(
+    model: typeo_core.BRepModel, face: typeo_core.Face, mut sampled: SampledEdges,
+) -> Option<FaceBoundary> {
+    if face.loops.is_empty() || face.loops.len() > 2048u64 { return .None }
+    let boundary = FaceBoundary {}
+    for lid in face.loops {
+        let first = boundary.ids.len()
+        let last: Option<u32> = .None
+        for coedge in model.loops[lid.to_u64()].coedges {
+            let path = sampled.paths[coedge.edge.to_u64()]
+            let n = path.len() - 1u64
+            if n > sampled.uses_left || boundary.ids.len() + n > 65_536u64 { return .None }
+            sampled.uses_left -= n
+            let head = if coedge.forward { path[0] } else { path[n] }
+            if last is .Some(prev) && prev != head { return .None }
+            for i in 0..n { boundary.ids.push(if coedge.forward { path[i] } else { path[n - i] }) }
+            last = .Some(if coedge.forward { path[n] } else { path[0] })
+        }
+        if boundary.ids.len() - first < 3u64 || last != .Some(boundary.ids[first]) { return .None }
+        boundary.ends.push(boundary.ids.len().to_u32())
+    }
+    .Some(move boundary)
+}
