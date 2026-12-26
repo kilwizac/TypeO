@@ -1,0 +1,111 @@
+namespace typeo_sw
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTableCell {
+    pub column: u32
+    pub runs: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTableRow {
+    pub index: u32
+    pub cells: Vec<SavedTableCell> = []
+}
+
+/// Authored annotation text, not a BOM recomputed from part occurrences.
+@derive(Eq, Show, std.Json)
+pub struct SavedTable {
+    pub index: u32
+    pub kind: str
+    pub name: str
+    pub row_count: u32
+    pub column_count: u32
+    pub reference_document: Option<str> = .None
+    pub configurations: Vec<str> = []
+    pub rectangular: bool = true
+    pub rows: Vec<SavedTableRow> = []
+}
+
+priv fn table_number(node: XmlNode, attr: str) -> Option<u32> {
+    let s = node.attr_local_ci(attr)?
+    .Some(std.num.parse_u32(s) ?? return .None)
+}
+
+priv fn read_table(xml: XmlDoc, id: u32, index: u32) -> Option<SavedTable> {
+    let node = xml.node_view(id)?
+    let kind = node.attr_local_ci("Table_Type")?
+    let name = node.attr_local_ci("Display_Name")?
+    if !drawing_label(name) || !drawing_label(kind) { return .None }
+    let table = SavedTable {
+        index, kind: kind.to_owned(), name: name.to_owned(),
+        row_count: table_number(node, "Num_Rows")?, column_count: table_number(node, "Num_Cols")?,
+    }
+    if table.row_count == 0u32 || table.column_count == 0u32 { return .None }
+    if node.attr_local_ci("ReferencedDocument") is .Some(path) && !path.is_empty() {
+        table.reference_document = .Some(path_basename(path.to_owned()))
+    }
+    for list in xml.children_named_ci(id, "ReferenceConfigurations") {
+        for child in xml.children_named_ci(list, "Configuration") {
+            let config = xml.node_view(child)?
+            table.configurations.push(config.attr_local_ci("Name")?.to_owned())
+        }
+    }
+    for rid in xml.children_named_ci(id, "Row") {
+        let row = SavedTableRow { index: table_number(xml.node_view(rid)?, "RowNum")? }
+        if row.index.to_u64() != table.rows.len() { table.rectangular = false }
+        for cid in xml.children_named_ci(rid, "Column") {
+            let cell = SavedTableCell { column: table_number(xml.node_view(cid)?, "ColNum")? }
+            if cell.column.to_u64() != row.cells.len() { table.rectangular = false }
+            let entries = xml.children_named_ci(cid, "Cell")
+            if entries.len() != 1u64 { return .None }
+            for child in xml.node_view(entries[0])?.children {
+                let item = xml.node_view(child)?
+                if typeo_core.str_eq_ascii_ci(item.local_tag, "Text_Element") {
+                    let text = item.attr_local_ci("Text")?
+                    cell.runs.push(text.to_owned())
+                } else if !typeo_core.str_eq_ascii_ci(item.local_tag, "CellProps")
+                    && !typeo_core.str_eq_ascii_ci(item.local_tag, "Charformat") {
+                    table.rectangular = false
+                }
+            }
+            row.cells.push(move cell)
+        }
+        if row.cells.len() != table.column_count.to_u64() { table.rectangular = false }
+        table.rows.push(move row)
+    }
+    if table.rows.len() != table.row_count.to_u64() { table.rectangular = false }
+    .Some(move table)
+}
+
+/// Keeps stored row and column numbers even when a split or merged layout is not a rectangular grid.
+pub fn saved_tables(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<SavedTable> {
+    let path = "swXmlContents/Tables"
+    let .Some(bytes) = archive.get_bytes_ci(path) else { return [] }
+    if bytes.is_empty() { return [] }
+    if bytes.len() > 16_777_216u64 {
+        diag.warn("sw.table_limit", "saved table XML exceeds 16 MiB")
+        return []
+    }
+    let xml = parse_xml(path, bytes) ?? {
+        diag.warn("sw.table_invalid", "malformed or oversized saved table XML")
+        return []
+    }
+    if xml.roots.len() != 1u64 || !typeo_core.str_eq_ascii_ci(xml.nodes[xml.roots[0].to_u64()].local_tag, "Tables") {
+        diag.warn("sw.table_invalid", "expected a single Tables root")
+        return []
+    }
+    let ids = xml.children_named_ci(xml.roots[0], "Table")
+    if ids.len() > 1024u64 {
+        diag.warn("sw.table_limit", "more than 1024 saved tables")
+        return []
+    }
+    let tables: Vec<SavedTable> = []
+    for i in 0..ids.len() {
+        if read_table(xml, ids[i], i.to_u32()) is .Some(table) {
+            tables.push(move table)
+        } else {
+            diag.warn("sw.table_invalid", "could not validate saved table $i")
+        }
+    }
+    tables
+}

@@ -100,6 +100,15 @@ pub enum TypeoCmd {
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write BOM to file instead of stdout")
         out: Option<std.path.OsPath>
     }
+    /// Export an authored rectangular table as CSV, preserving saved text and row order.
+    Table {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
+        file: cli.RawOperand
+        @cli.Command(long: "index", value_name: "INDEX", help: "Zero-based saved table index shown by inspect")
+        index: u32
+        @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write CSV to file instead of stdout")
+        out: Option<std.path.OsPath>
+    }
     /// Extract embedded Parasolid XT transmit blob(s) (`Config-N-Partition` / `LocalBodies`).
     ExtractXt {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")

@@ -51,6 +51,7 @@ pub enum StreamFilter {
     Scene
     /// Extract metadata, XML manifests, and external references (skips Parasolid & tessellation).
     Bom
+    Tables
     /// Extract metadata, configs, and preview thumbnail streams (skips Parasolid & tessellation).
     Thumbnail
     /// Read just one linked import after the primary partition was verified empty.
@@ -82,6 +83,7 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
     match filter {
         .All => true,
         .MetadataOnly => false,
+        .Tables => typeo_core.str_eq_ascii_ci(raw_path, "swXmlContents/Tables"),
         .ResolvedImport { slot } => typeo_core.str_eq_ascii_ci(raw_path, "Contents/Config-$slot-ResolvedFeatures"),
         .AssemblyBodies { slot } => typeo_core.str_eq_ascii_ci(raw_path, "Contents/Config-$slot-Attachment")
             || typeo_core.str_starts_with_ascii_ci(raw_path, "Attachments/Config-${slot}_caBody")

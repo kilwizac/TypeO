@@ -18,6 +18,7 @@ pub struct InspectReport {
     pub configuration_details: Vec<typeo_sw.ConfigInfo> = []
     pub drawing_sheets: Vec<typeo_sw.DrawingSheet> = []
     pub model_views: Vec<typeo_sw.ModelViewImage> = []
+    pub saved_tables: Vec<typeo_sw.SavedTable> = []
 }
 
 /// JSON report emitted by `typeo streams --json`.
@@ -228,6 +229,7 @@ pub fn build_inspect_report(file_path: str, doc: typeo_sw.SwDocument) -> Inspect
         configuration_details: doc.configuration_details.clone(),
         drawing_sheets: doc.drawing_sheets.clone(),
         model_views: doc.model_views.clone(),
+        saved_tables: doc.saved_tables.clone(),
     }
 }
 
@@ -349,6 +351,13 @@ pub fn format_inspect_human(r: InspectReport) -> str {
             out.push_str("Saved mass:     ${m.mass_kg} kg (cached)\n")
             out.push_str("Saved volume:   ${m.volume_m3} m^3, area: ${m.surface_area_m2} m^2\n")
             out.push_str("Saved centroid: (${m.cog.x}, ${m.cog.y}, ${m.cog.z}) m\n")
+        }
+    }
+    if !r.saved_tables.is_empty() {
+        out.push_str("Saved tables:   ${r.saved_tables.len()}\n")
+        for table in r.saved_tables {
+            let format = if table.rectangular { "CSV or JSON" } else { "JSON only" }
+            out.push_str("  [${table.index}] ${table.name} (${table.kind}, ${table.row_count} x ${table.column_count}, $format)\n")
         }
     }
     if !r.model_views.is_empty() {
@@ -996,12 +1005,46 @@ pub fn run_bom(
             "${std.json.encode(report)}\n"
         },
     }
+    write_report("bom", file, out_opt, text)
+}
+
+pub fn run_table(file: std.path.OsPath, index: u32, out: Option<std.path.OsPath>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(archive) = load_archive_filtered_or_report("table", file, .Tables) else { return 1u8 }
+    let diag = archive.diagnostics.clone()
+    let tables = typeo_sw.saved_tables(archive, mut diag)
+    emit_diagnostics_stderr(diag)
+    if diag.has_errors() { return 1u8 }
+    for table in tables {
+        if table.index != index { continue }
+        if !table.rectangular {
+            std.sys.Stdio.eprintln("typeo table: table $index has an irregular layout; use inspect --json for its original cell records")
+            return 1u8
+        }
+        let csv = std.bytes.Bytes.new()
+        for row in table.rows {
+            let cells: Vec<str> = []
+            for cell in row.cells { cells.push(std.text.join(cell.runs, "\n")) }
+            typeo_export.append_csv_row(mut csv, cells.view_of())
+        }
+        let text = csv.to_str() ?? {
+            std.sys.Stdio.eprintln("typeo table: could not encode saved table text as UTF-8")
+            return 1u8
+        }
+        return write_report("table", file, out, text)
+    }
+    std.sys.Stdio.eprintln("typeo table: no saved table at index $index; use inspect to list tables")
+    1u8
+}
+
+priv fn write_report(
+    command: str, file: std.path.OsPath, out_opt: Option<std.path.OsPath>, text: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if out_opt is .Some(out_path) {
         try {
             write_output_bytes(out_path, text, file)?
         } catch {
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("typeo bom: write failed (${path}): ${kind.message()}")
+                std.sys.Stdio.eprintln("typeo $command: write failed (${path}): ${kind.message()}")
                 return 1u8
             },
         }
@@ -1010,7 +1053,7 @@ pub fn run_bom(
             std.sys.Stdio.write_out(text)?
         } catch {
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("typeo bom: stdout write failed: ${kind.message()}")
+                std.sys.Stdio.eprintln("typeo $command: stdout write failed: ${kind.message()}")
                 return 1u8
             },
         }
@@ -1290,6 +1333,7 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
         .Streams { file, json, dump } => run_streams(file.path, json, dump),
         .Thumb { file, out, sheet, model_view } => run_thumb(file.path, out, sheet, model_view),
         .Bom { file, format, out, configuration } => run_bom(file.path, format, out, configuration),
+        .Table { file, index, out } => run_table(file.path, index, out),
         .ExtractXt { file, out, all_dir, configuration } => run_extract_xt(file.path, out, all_dir, configuration),
         .Check { file, configuration, search_dir, map_part, no_local, require_solids, match_revisions, json } => {
             let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions }
