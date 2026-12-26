@@ -25,6 +25,8 @@ pub enum ExportTarget {
     Stl
     @cli.Value(case_insensitive: true)
     Obj
+    @cli.Value(name: "3mf", case_insensitive: true)
+    ThreeMf
     @cli.Value(name: "x_b", alias: "xb", case_insensitive: true)
     Xb
     @cli.Value(case_insensitive: true)
@@ -103,11 +105,11 @@ pub enum TypeoCmd {
         @cli.Command(long: "configuration", value_name: "NAME", help: "Limit extraction to one exact saved part configuration")
         configuration: Option<str>
     }
-    /// Convert a native SOLIDWORKS file to STEP (AP214/AP242), GLB, Binary STL, OBJ+MTL, raw x_b, or JSON.
+    /// Convert to STEP (AP214/AP242), GLB, binary STL, OBJ+MTL, 3MF surfaces, raw x_b, or JSON.
     Convert {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand
-        @cli.Command(long: "to", value_name: "FORMAT", help: "Target format: step, ap214, ap242, glb, stl, obj, x_b, json")
+        @cli.Command(long: "to", value_name: "FORMAT", help: "Target: step, ap214, ap242, glb, stl, obj, 3mf (reference surfaces only), x_b, json")
         to: ExportTarget
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Output file path")
         out: std.path.OsPath
@@ -127,5 +129,7 @@ pub enum TypeoCmd {
         no_local: bool
         @cli.Command(long: "require-solids", help: "Reject STEP exports containing non-solid bodies")
         require_solids: bool
+        @cli.Command(long: "strict-mesh", help: "Reject mesh exports with warnings about saved geometry, placement or freshness")
+        strict_mesh: bool
     }
 }

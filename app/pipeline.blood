@@ -1091,6 +1091,23 @@ pub fn run_extract_xt(
     0u8
 }
 
+priv fn mesh_diagnostics_ok(log: typeo_core.DiagnosticLog, strict: bool, surface: bool) -> bool {
+    if log.has_errors() { return false }
+    if !strict && !surface { return true }
+    for d in log.entries_view() {
+        if !(d.severity is .Warning) { continue }
+        if d.code == "sw.bad_transform" || d.code == "sw.comp_tree_xml_invalid" || d.code == "sw.tess_missing_placement"
+            || d.code == "sw.tess_unplaced" || d.code == "sw.tess_missing_component"
+            || d.code == "sw.tess_occurrence_tree_invalid" || d.code == "sw.tess_configuration_mismatch"
+            || d.code == "sw.tess_directory_invalid" || d.code == "sw.tess_chunk_invalid"
+            || d.code == "sw.tess_chunk_missing" || d.code == "sw.tess_face_count"
+            || d.code == "sw.tess_alias_invalid" || d.code == "sw.asm_cycle" { return false }
+        if strict && (d.code.starts_with("sw.tess_") || d.code == "sw.configuration_needs_update"
+            || d.code.starts_with("modern.") || d.code.starts_with("cfb.")) { return false }
+    }
+    true
+}
+
 /// Executes `typeo convert`.
 pub fn run_convert(
     file: std.path.OsPath,
@@ -1106,6 +1123,10 @@ pub fn run_convert(
             std.sys.Stdio.eprintln("typeo convert: --scale must be a positive finite number")
             return 2u8
         }
+    }
+    if selection.strict_mesh && !(target is .Glb | .Obj | .Stl | .ThreeMf) {
+        std.sys.Stdio.eprintln("typeo convert: --strict-mesh requires glb, obj, stl or 3mf output")
+        return 2u8
     }
     if !(target is .Step | .Ap242 | .Ap214) {
         if selection.no_local || selection.require_solids || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
@@ -1133,11 +1154,14 @@ pub fn run_convert(
                 let pretty = std.json.format_pretty(raw) ?? raw
                 write_output_bytes(out_path, "$pretty\n", file)?
             },
-            .Glb | .Stl | .Obj => {
+            .Glb | .Stl | .Obj | .ThreeMf => {
                 let options = typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: false, need_scene: true }
                 let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Scene, options) else { return 1u8 }
                 emit_diagnostics_stderr(loaded.doc.diagnostics)
-                if loaded.doc.diagnostics.has_errors() { return 1u8 }
+                if !mesh_diagnostics_ok(loaded.doc.diagnostics, selection.strict_mesh, target is .ThreeMf) {
+                    std.sys.Stdio.eprintln("typeo convert: saved display data failed the requested mesh checks; no file was written")
+                    return 1u8
+                }
                 if target is .Glb {
                     let opts = typeo_export.GlbOptions {
                         convert_sw_zup_to_yup: !no_yup,
@@ -1149,6 +1173,10 @@ pub fn run_convert(
                     let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
                     let stl = typeo_export.export_stl_binary(loaded.doc.scene, unit_scale)?
                     write_output_bytes(out_path, stl.view_of(), file)?
+                } else if target is .ThreeMf {
+                    std.sys.Stdio.eprintln("typeo convert: 3MF reference surfaces only, not printable solids. Saved triangles may have open edges or overlapping components.")
+                    let package = typeo_export.export_3mf_surface(loaded.doc.scene, scale_opt ?? loaded.doc.scene.units.to_mm_scale())?
+                    write_output_bytes(out_path, package.view_of(), file)?
                 } else {
                     let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
                     let mtl_path = out_path.with_extension_str("mtl") ?? std.path.OsPath.from_str("${out_path.to_str_lossy()}.mtl")
@@ -1189,8 +1217,8 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
             let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }
             run_step(file.path, .None, selection, opts, 1.0f64, json)
         },
-        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids }
+        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, strict_mesh } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, strict_mesh }
             run_convert(file.path, to, out, no_yup, scale, product_name, selection)
         },
     }

@@ -178,6 +178,15 @@ pub fn parse_document_with_options(
 
     // 7. Decode cached tessellations & assemble SceneIR
     let scene: typeo_core.SceneIR = if options.need_scene && !(file_kind is .Drawing) {
+        if tree_view is .Some(tree) {
+            let missing = 0u64
+            for inst in tree.instances {
+                if !inst.suppressed && !inst.hidden && !inst.has_transform { missing += 1u64 }
+            }
+            if missing > 0u64 {
+                diag.warn("sw.tess_missing_placement", "$missing unsuppressed component(s) lack a valid saved placement; using identity")
+            }
+        }
         if meta.active_material_index is .Some(i) {
             build_scene(archive, meta.materials.view_of()[i..i + 1u64], tree_view, doc_name, mut diag)
         } else {

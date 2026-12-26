@@ -7,6 +7,7 @@ pub struct ExchangeSelection {
     pub map_parts: Vec<str> = []
     pub no_local: bool = false
     pub require_solids: bool = false
+    pub strict_mesh: bool = false
 }
 
 priv fn reference_map<V>() -> std.SecureMap<str, V> {
