@@ -444,17 +444,27 @@ priv fn same_file(a: std.path.OsPath, b: std.path.OsPath) -> bool needs { std.sy
     a.is_valid_utf8() && b.is_valid_utf8() && std.path.normalize(a.to_str_lossy()) == std.path.normalize(b.to_str_lossy())
 }
 
-priv fn write_output_bytes(
+priv fn stage_output(
     out_path: std.path.OsPath,
     bytes: [u8],
     input: std.path.OsPath,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
     if same_file(out_path, input) {
         fail std.sys.IoError { kind: .Invalid, path: "refusing to overwrite input ${out_path.display_safe()}" }
     }
+    try {
+        let existing = std.sys.Fs.stat_os(out_path)?
+        if !(existing.kind is .File) {
+            fail std.sys.IoError { kind: .Invalid, path: "not a regular output file: ${out_path.display_safe()}" }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .NotFound) { fail std.sys.IoError { kind, path } }
+        },
+    }
     if out_path.parent() is .Some(parent_bytes) {
         if parent_bytes.len() > 0u64 {
-            let parent_str = std.text.from_utf8_lossy(parent_bytes)
+            let parent_str = std.text.from_utf8_slice(parent_bytes) ?? ""
             if !parent_str.is_empty() && parent_str != "." {
                 std.sys.Fs.make_dir_all(parent_str)?
             }
@@ -469,7 +479,30 @@ priv fn write_output_bytes(
             fail e
         },
     }
+    move staged
+}
+
+priv fn write_output_bytes(
+    out_path: std.path.OsPath, bytes: [u8], input: std.path.OsPath,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = stage_output(out_path, bytes, input)?
     std.sys.AtomicFile.commit(move staged)?
+}
+
+priv fn write_obj_pair(
+    input: std.path.OsPath, obj_path: std.path.OsPath, mtl_path: std.path.OsPath, obj: typeo_export.ObjOutput,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let model = stage_output(obj_path, obj.obj, input)?
+    try {
+        let library = stage_output(mtl_path, obj.mtl, input)?
+        std.sys.AtomicFile.commit(move library)?
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move model)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit(move model)?
 }
 
 /// Scales all coordinates, origins, radii, control points, and tolerances in `model` by `factor`.
@@ -1224,6 +1257,18 @@ pub fn run_convert(
     product_name_opt: Option<str>,
     selection: ExchangeSelection = ExchangeSelection {},
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if no_yup && !(target is .Glb) {
+        std.sys.Stdio.eprintln("typeo convert: --no-yup requires GLB output")
+        return 2u8
+    }
+    if product_name_opt.is_some() && !(target is .Step | .Ap242 | .Ap214) {
+        std.sys.Stdio.eprintln("typeo convert: --product-name requires STEP output")
+        return 2u8
+    }
+    if scale_opt.is_some() && target is .Xb | .Json {
+        std.sys.Stdio.eprintln("typeo convert: --scale cannot change raw XT or metadata output")
+        return 2u8
+    }
     if scale_opt is .Some(s) {
         if !s.is_finite() || s <= 0.0f64 {
             std.sys.Stdio.eprintln("typeo convert: --scale must be a positive finite number")
@@ -1302,14 +1347,18 @@ pub fn run_convert(
                     write_output_bytes(out_path, package.view_of(), file)?
                 } else {
                     let unit_scale = scale_opt ?? scene.units.to_mm_scale()
-                    if same_file(out_path, mtl_path) || same_file(file, mtl_path) {
+                    if same_file(out_path, mtl_path) || same_file(file, mtl_path)
+                        || typeo_core.str_eq_ascii_ci(out_path.to_str_lossy(), mtl_path.to_str_lossy()) {
                         std.sys.Stdio.eprintln("typeo convert: MTL output would overwrite the OBJ or input file")
                         return 1u8
                     }
-                    let basename = typeo_sw.path_basename(mtl_path.to_str_lossy())
+                    let .Some(name) = mtl_path.file_name() else { return 1u8 }
+                    let basename = std.text.from_utf8_slice(name) ?? {
+                        std.sys.Stdio.eprintln("typeo convert: OBJ material library name must be UTF-8")
+                        return 1u8
+                    }
                     let obj = typeo_export.export_obj(scene, basename, unit_scale)?
-                    write_output_bytes(out_path, obj.obj, file)?
-                    write_output_bytes(mtl_path, obj.mtl, file)?
+                    write_obj_pair(file, out_path, mtl_path, obj)?
                 }
             },
         }

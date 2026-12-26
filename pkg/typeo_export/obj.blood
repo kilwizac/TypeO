@@ -46,7 +46,7 @@ priv fn push_sanitized_obj_token(mut out: str, raw: str, fallback_prefix: str, f
     let i: u64 = 0u64
     while i < n {
         let b = raw.byte(i)
-        if b <= 32u8 || b == 127u8 {
+        if b <= 32u8 || b == 127u8 || b == '#' || b == '\\' {
             if i > chunk_start {
                 let seg: view str = raw[chunk_start..i]
                 std.text.push(mut out, seg)
@@ -159,6 +159,12 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
     }
     if !unit_scale.is_finite() || unit_scale <= 0.0f64 {
         fail typeo_core.ExportError.EncodeFailed { detail: "unit_scale must be positive finite" }
+    }
+    for i in 0..mtl_filename.len() {
+        let b = mtl_filename.byte(i)
+        if b < 32u8 || b == 127u8 || b == '#' || b == '\\' || b == '/' || b == ':' {
+            fail typeo_core.ExportError.EncodeFailed { detail: "expected a local MTL filename without path separators, comments or control characters" }
+        }
     }
 
     let instances: Vec<ObjInstance> = []
