@@ -66,7 +66,13 @@ priv fn facet_face(
             if facet_patch(mut sampled, mut boundary, frame, .Spherical, radius, 0.0f64, 0.0f64, face.same_sense) is .Some(fill) { return fill }
             fail typeo_core.ExportError.UnsupportedGeometry { detail: "unsupported spherical trim on face $fi" }
         },
-        _ => fail typeo_core.ExportError.UnsupportedGeometry { detail: "face $fi is not a supported analytic surface" },
+        .BSplineSurface { .. } => {
+            if facet_net(mut sampled, mut boundary, model.surfaces[face.surface.to_u64()], face.same_sense) is .Some(fill) {
+                return fill
+            }
+            fail typeo_core.ExportError.UnsupportedGeometry { detail: "cannot verify spline patch or trims of face $fi at this deflection" }
+        },
+        _ => fail typeo_core.ExportError.UnsupportedGeometry { detail: "face $fi is not a supported surface" },
     }
     fail typeo_core.ExportError.UnsupportedGeometry { detail: "cannot triangulate cylindrical or conical trims of face $fi at this deflection" }
 }
@@ -178,7 +184,7 @@ priv fn facet_body(
     mesh
 }
 
-/// Generates a display scene in metres from closed analytic solids. Samples each edge once;
+/// Generates a display scene in metres from supported closed solids. Samples each edge once;
 /// an unsupported trim, open shell or exhausted budget fails the whole model.
 pub fn tessellate_solids(
     model: typeo_core.BRepModel, name: str, deflection_mm: f64 = 0.02f64,

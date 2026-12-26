@@ -1226,7 +1226,7 @@ priv fn mesh_for_export(
             || !mesh_diagnostics_ok(loaded.doc.diagnostics, false, true) {
             return .Some(move loaded.doc.scene)
         }
-        std.sys.Stdio.eprintln("typeo convert: no cached part mesh; trying saved analytic solids at 0.02 mm deflection")
+        std.sys.Stdio.eprintln("typeo convert: no cached part mesh; trying saved solids at 0.02 mm deflection")
     }
     let .Some(model) = read_solid_part(file, selection, selection.strict_mesh, surface) else { return .None }
     let generated = typeo_export.tessellate_solids(model, path_stem_or(file, "Part"), selection.tessellate ?? 0.02f64)?

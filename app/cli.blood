@@ -150,7 +150,7 @@ pub enum TypeoCmd {
         match_revisions: bool
         @cli.Command(long: "strict-mesh", help: "Reject mesh exports with warnings about saved geometry, placement or freshness")
         strict_mesh: bool
-        @cli.Command(long: "tessellate", value_name: "MM", help: "Generate a mesh from supported analytic part solids instead of the display cache (chord deflection in mm)")
+        @cli.Command(long: "tessellate", value_name: "MM", help: "Generate a mesh from supported part solids instead of the display cache (chord deflection in mm)")
         tessellate: Option<f64>
         @cli.Command(long: "fill-missing", help: "Resolve missing visible assembly meshes from matching local part configurations and revision stamps")
         fill_missing: bool

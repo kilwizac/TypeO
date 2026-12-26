@@ -1,0 +1,341 @@
+namespace typeo_export
+
+priv const NET_BISECTIONS: u64 = 28u64
+
+priv struct NetAxis {
+    degree: u64
+    count: u64
+    knots: Vec<f64>
+}
+
+@derive(Copy)
+priv struct NetCoeff {
+    p: typeo_core.Vec3 = typeo_core.VEC3_ZERO
+    w: f64 = 0.0f64
+}
+
+priv struct NetChart {
+    u: NetAxis
+    v: NetAxis
+    poles: Vec<NetCoeff>
+    origin: typeo_core.Vec3
+    x: typeo_core.Vec3
+    y: typeo_core.Vec3
+    z: typeo_core.Vec3
+    scale: typeo_core.Vec2
+    radius: f64
+    uu: f64
+    uv: f64
+    vv: f64
+    cost: u64
+}
+
+priv fn net_axis(degree: u64, count: u64, values: [f64], mults: [u32]) -> Option<NetAxis> {
+    let n = values.len()
+    if degree == 0u64 || degree > 3u64 || count <= degree || n < 2u64 || n > count || n != mults.len() { return .None }
+    let span = values[n - 1u64] - values[0]
+    if !span.is_finite() || span <= 0.0f64 { return .None }
+    let knots: Vec<f64> = []
+    for i in 0..n {
+        let t = (values[i] - values[0]) / span
+        let m = mults[i].to_u64()
+        if !t.is_finite() || (i > 0u64 && t - knots[knots.len() - 1u64] < 1.0e-9f64) { return .None }
+        if i == 0u64 || i == n - 1u64 {
+            if m != degree + 1u64 { return .None }
+        } else if m == 0u64 || m >= degree { return .None }
+        for _ in 0..m { knots.push(t) }
+    }
+    if knots.len() != count + degree + 1u64 { return .None }
+    .Some(NetAxis { degree, count, knots })
+}
+
+priv fn net_partial(c: [NetCoeff], axis: NetAxis, stride: u64, order: u64) -> Vec<NetCoeff> {
+    let out: Vec<NetCoeff> = []
+    if order > axis.degree { return out }
+    let n = axis.count + 1u64 - order
+    for i in 0..c.len() {
+        let j = (i / stride) % n
+        if j + 1u64 == n { continue }
+        let scale = (axis.degree + 1u64 - order).to_f64() / (axis.knots[j + axis.degree + 1u64] - axis.knots[j + order])
+        let a = c[i]
+        let b = c[i + stride]
+        out.push(NetCoeff { p: b.p.sub(a.p).scale(scale), w: (b.w - a.w) * scale })
+    }
+    out
+}
+
+priv fn net_limit(c: [NetCoeff], radius: f64, low: f64) -> (f64, f64) {
+    let d = 0.0f64
+    let w = 0.0f64
+    for a in c {
+        d = std.f64.max(d, a.p.norm() + a.w.abs() * radius)
+        w = std.f64.max(w, a.w.abs())
+    }
+    (d / low, w / low)
+}
+
+priv fn net_chart(surface: typeo_core.Surface, mut work: u64) -> Option<NetChart> {
+    let .BSplineSurface { u_degree, v_degree, u_count, v_count, control_points, weights, u_knots, v_knots,
+        u_mults, v_mults, u_closed: false, v_closed: false, rational } = surface else { return .None }
+    let a = u_count.to_u64()
+    let b = v_count.to_u64()
+    let n = control_points.len()
+    if a > 256u64 || b > 256u64 || n > 4096u64 || n != a * b || !spline_charge(mut work, n * 12u64)
+        || (rational && weights.len() != n) || (!rational && !weights.is_empty()) { return .None }
+    let u = net_axis(u_degree.to_u64(), a, u_knots.view_of(), u_mults.view_of())?
+    let v = net_axis(v_degree.to_u64(), b, v_knots.view_of(), v_mults.view_of())?
+    let origin = typeo_core.VEC3_ZERO
+    for p in control_points {
+        if !spline_display_point(p) { return .None }
+        origin = origin.add(p)
+    }
+    origin = origin.scale(1.0f64 / n.to_f64())
+    let high = 0.0f64
+    for w in weights {
+        if w <= 0.0f64 || !w.is_finite() { return .None }
+        high = std.f64.max(high, w)
+    }
+    let poles: Vec<NetCoeff> = []
+    let radius = 0.0f64
+    let low = 1.0f64
+    for i in 0..n {
+        let w = if rational { weights[i] / high } else { 1.0f64 }
+        if w < 1.0e-6f64 { return .None }
+        low = std.f64.min(low, w)
+        let d = control_points[i].sub(origin)
+        radius = std.f64.max(radius, d.norm())
+        poles.push(NetCoeff { p: d.scale(w), w })
+    }
+    let x0 = control_points[n - b].sub(control_points[0])
+    let y0 = control_points[b - 1u64].sub(control_points[0])
+    let dx = x0.add(control_points[n - 1u64].sub(control_points[b - 1u64]))
+    let dy = y0.add(control_points[n - 1u64].sub(control_points[n - b]))
+    let scale = if u.degree == 1u64 || v.degree == 1u64 {
+        typeo_core.Vec2.new(dx.norm(), dy.norm())
+    } else { typeo_core.Vec2.new(1.0f64, 1.0f64) }
+    let x = dx.normalize()?
+    let y = dy.normalize()?
+    let z = x.cross(y).normalize()?
+    let du = net_partial(poles.view_of(), u, b, 1u64)
+    let dv = net_partial(poles.view_of(), v, 1u64, 1u64)
+    let (su, wu) = net_limit(du.view_of(), radius, low)
+    let (sv, wv) = net_limit(dv.view_of(), radius, low)
+    let (m, _) = net_limit(net_partial(du.view_of(), u, b, 2u64).view_of(), radius, low)
+    let (k, _) = net_limit(net_partial(du.view_of(), v, 1u64, 1u64).view_of(), radius, low)
+    let (l, _) = net_limit(net_partial(dv.view_of(), v, 1u64, 2u64).view_of(), radius, low)
+    let uu = m + 2.0f64 * su * wu
+    let uv = k + su * wv + sv * wu
+    let vv = l + 2.0f64 * sv * wv
+    if !(uu + uv + vv).is_finite() { return .None }
+    let cost = (u.degree + 1u64) * (v.degree + 1u64)
+    .Some(NetChart { u, v, poles, origin, x, y, z, scale, radius, uu, uv, vv, cost })
+}
+
+priv fn net_basis(axis: NetAxis, t: f64) -> (u64, [f64; 4], [f64; 4]) {
+    let i = axis.degree
+    let end = axis.count
+    while end - i > 1u64 {
+        let m = (end + i) / 2u64
+        if t < axis.knots[m] { end = m } else { i = m }
+    }
+    let values = [0.0f64; 4]
+    let slopes = [0.0f64; 4]
+    values[0] = 1.0f64
+    for p in 1u64..axis.degree + 1u64 {
+        let saved = 0.0f64
+        for j in 0..p {
+            let a = axis.knots[i + 1u64 + j - p]
+            let b = axis.knots[i + 1u64 + j]
+            let f = values[j] / (b - a)
+            values[j] = saved + (b - t) * f
+            saved = (t - a) * f
+            if p == axis.degree {
+                slopes[j] -= p.to_f64() * f
+                slopes[j + 1u64] += p.to_f64() * f
+            }
+        }
+        values[p] = saved
+    }
+    (i - axis.degree, values, slopes)
+}
+
+priv fn net_eval(m: NetChart, uv: typeo_core.Vec2) -> (typeo_core.Vec3, typeo_core.Vec3, typeo_core.Vec3) {
+    let (a, u, du) = net_basis(m.u, uv.x)
+    let (b, v, dv) = net_basis(m.v, uv.y)
+    let h = [NetCoeff {}; 3]
+    for i in 0..m.u.degree + 1u64 {
+        for j in 0..m.v.degree + 1u64 {
+            let c = m.poles[(a + i) * m.v.count + b + j]
+            let f = [u[i] * v[j], du[i] * v[j], u[i] * dv[j]]
+            for k in 0..3u64 {
+                h[k].p = h[k].p.add(c.p.scale(f[k]))
+                h[k].w += c.w * f[k]
+            }
+        }
+    }
+    let inv = 1.0f64 / h[0].w
+    let p = h[0].p.scale(inv)
+    (p.add(m.origin), h[1].p.sub(p.scale(h[1].w)).scale(inv), h[2].p.sub(p.scale(h[2].w)).scale(inv))
+}
+
+priv fn net_injective(m: NetChart, mid: typeo_core.Vec2, half: f64, mut work: u64) -> bool {
+    if !spline_charge(mut work, m.cost) { return false }
+    let (_, a, b) = net_eval(m, mid)
+    let ru = half * (m.uu + m.uv) + 1.0e-10f64 * a.norm()
+    let rv = half * (m.uv + m.vv) + 1.0e-10f64 * b.norm()
+    let det = a.cross(b).dot(m.z)
+    if !(a.dot(m.x) > 0.0f64 && b.dot(m.y) > 0.0f64 && det > 0.0f64) { return false }
+    if a.dot(m.x) > ru && b.dot(m.y) > rv && det > ru * b.norm() + rv * a.norm() + ru * rv { return true }
+    if half <= 1.0f64 / 1024.0f64 { return false }
+    let h = half * 0.5f64
+    for dx in [-h, h] {
+        for dy in [-h, h] {
+            if !net_injective(m, mid.add(typeo_core.Vec2.new(dx, dy)), h, mut work) { return false }
+        }
+    }
+    true
+}
+
+priv fn net_inverse(m: NetChart, p: typeo_core.Vec3) -> typeo_core.Vec2 {
+    let a = 0.0f64
+    let b = 1.0f64
+    let uv = typeo_core.VEC2_ZERO
+    for _ in 0..NET_BISECTIONS {
+        uv.y = 0.5f64 * (a + b)
+        let lo = 0.0f64
+        let hi = 1.0f64
+        let d = typeo_core.VEC3_ZERO
+        for _ in 0..NET_BISECTIONS {
+            uv.x = 0.5f64 * (lo + hi)
+            let (q, _, _) = net_eval(m, uv)
+            d = q.sub(p)
+            if d.dot(m.x) < 0.0f64 { lo = uv.x } else { hi = uv.x }
+        }
+        if d.dot(m.y) < 0.0f64 { a = uv.y } else { b = uv.y }
+    }
+    uv
+}
+
+priv fn net_curvature(m: NetChart, d: typeo_core.Vec2) -> f64 {
+    m.uu * d.x * d.x + 2.0f64 * m.uv * (d.x * d.y).abs() + m.vv * d.y * d.y
+}
+
+priv fn net_fits(
+    m: NetChart, uv: [typeo_core.Vec2], xyz: [typeo_core.Vec3], ids: [u32], bound: f64, error: f64, mut work: u64,
+) -> Option<bool> {
+    if bound <= 6.4f64 * error { return .Some(true) }
+    let n = 2u64
+    while bound > 1.6f64 * error * (n * n).to_f64() {
+        if n == 32u64 { return .Some(false) }
+        n *= 2u64
+    }
+    if !spline_charge(mut work, (n + 1u64) * (n + 2u64) / 2u64 * m.cost) { return .None }
+    let gap = 0.98f64 * error - bound / (8.0f64 * (n * n).to_f64())
+    let a = ids[0].to_u64()
+    let b = ids[1].to_u64()
+    let c = ids[2].to_u64()
+    for i in 0..n + 1u64 {
+        let f = i.to_f64() / n.to_f64()
+        for j in 0..n + 1u64 - i {
+            let g = j.to_f64() / n.to_f64()
+            let at = uv[a].add(uv[b].sub(uv[a]).scale(f)).add(uv[c].sub(uv[a]).scale(g))
+            let target = xyz[a].add(xyz[b].sub(xyz[a]).scale(f)).add(xyz[c].sub(xyz[a]).scale(g))
+            let (p, _, _) = net_eval(m, at)
+            if !(p.dist(target) <= gap) { return .Some(false) }
+        }
+    }
+    .Some(true)
+}
+
+priv fn facet_net(
+    mut sampled: SampledEdges, mut boundary: FaceBoundary, surface: typeo_core.Surface, same_sense: bool,
+) -> Option<FaceFacets> {
+    let n = boundary.ids.len()
+    if n < 3u64 || n > 8192u64 || boundary.ends.len() != 1u64 || boundary.ends[0].to_u64() != n
+        || sampled.error <= 0.0f64 || !sampled.error.is_finite() || n - 2u64 > sampled.triangles_left { return .None }
+    let m = net_chart(surface, mut sampled.spline_work)?
+    let limit = std.f64.min(0.08f64 * sampled.error, 0.001f64 * m.radius)
+    if limit <= 1.0e-12f64 * (m.radius + m.origin.norm()) || sampled.points.len() > MAX_FACET_POINTS
+        || !net_injective(m, typeo_core.Vec2.new(0.5f64, 0.5f64), 0.5f64, mut sampled.spline_work)
+        || !spline_charge(mut sampled.spline_work, n * (NET_BISECTIONS * NET_BISECTIONS + 1u64) * m.cost) { return .None }
+    let uv: Vec<typeo_core.Vec2> = []
+    let metric: Vec<typeo_core.Vec2> = []
+    let xyz: Vec<typeo_core.Vec3> = []
+    let normals: Vec<typeo_core.Vec3> = []
+    let area = 0.0f64
+    for id in boundary.ids {
+        if id.to_u64() >= sampled.points.len() { return .None }
+        let point = sampled.points[id.to_u64()]
+        let at = net_inverse(m, point)
+        let (p, a, b) = net_eval(m, at)
+        if !(p.dist(point) <= limit) { return .None }
+        if uv.len() >= 2u64 { area += planar_cross(uv[0], uv[uv.len() - 1u64], at) }
+        uv.push(at)
+        metric.push(typeo_core.Vec2.new(at.x * m.scale.x, at.y * m.scale.y))
+        xyz.push(point)
+        normals.push(a.cross(b).normalize()?)
+    }
+    if area == 0.0f64 || (area > 0.0f64) != same_sense { return .None }
+    let tri = triangulate_planar(metric.view_of(), boundary.ends.view_of(), mut sampled.planar_work)?
+    for pass in 0..24u64 {
+        let count = tri.len()
+        if count / 3u64 > sampled.triangles_left || !planar_spend(mut sampled.planar_work, count * 24u64) { return .None }
+        let sweeps = if pass == 0u64 { 5u64 } else { 1u64 }
+        for _ in 0..sweeps {
+            if !developed_refine(metric.view_of(), mut tri, 1.0e150f64, mut sampled.planar_work) { return .None }
+        }
+        let twins = developed_twins(tri.view_of())
+        let mids = Vec.filled(count, std.u32.MAX)
+        let done = true
+        for t in 0..count / 3u64 {
+            let base = t * 3u64
+            let span = typeo_core.VEC2_ZERO
+            let split = count
+            let score = -1.0f64
+            for j in base..base + 3u64 {
+                let a = uv[tri[j].to_u64()]
+                let b = uv[tri[developed_prev(developed_prev(j))].to_u64()]
+                let d = b.sub(a)
+                let h = net_curvature(m, d)
+                span.x = std.f64.max(span.x, d.x.abs())
+                span.y = std.f64.max(span.y, d.y.abs())
+                if twins[j] != count && h > score { split = j; score = h }
+            }
+            let ids = tri.view_of()[base..base + 3u64]
+            if net_fits(m, uv.view_of(), xyz.view_of(), ids, net_curvature(m, span), sampled.error,
+                mut sampled.spline_work)? {
+                let p = xyz[ids[0].to_u64()]
+                let normal = xyz[ids[1].to_u64()].sub(p).cross(xyz[ids[2].to_u64()].sub(p))
+                let floor = 0.25f64 * normal.norm()
+                if normal.dot(normals[ids[0].to_u64()]) > floor && normal.dot(normals[ids[1].to_u64()]) > floor
+                    && normal.dot(normals[ids[2].to_u64()]) > floor { continue }
+            }
+            if split == count { return .None }
+            done = false
+            if mids[split] != std.u32.MAX { continue }
+            if uv.len() >= 65_535u64 || 2u64 * uv.len() - n > sampled.triangles_left || uv.len() - n >= sampled.uses_left
+                || sampled.points.len() + uv.len() - n >= MAX_FACET_POINTS
+                || !spline_charge(mut sampled.spline_work, m.cost) { return .None }
+            let a = uv[tri[split].to_u64()]
+            let b = uv[tri[twins[split]].to_u64()]
+            let at = a.add(b).scale(0.5f64)
+            let (point, x, y) = net_eval(m, at)
+            mids[split] = uv.len().to_u32()
+            mids[twins[split]] = mids[split]
+            uv.push(at)
+            metric.push(typeo_core.Vec2.new(at.x * m.scale.x, at.y * m.scale.y))
+            xyz.push(point)
+            normals.push(x.cross(y).normalize()?)
+        }
+        if done {
+            if !same_sense {
+                for normal in mut normals { normal = normal.neg() }
+                for t in 0..count / 3u64 { tri.swap(3u64 * t + 1u64, 3u64 * t + 2u64) }
+            }
+            for i in n..xyz.len() { let _ = add_facet_point(mut sampled, mut boundary, xyz[i])? }
+            return .Some(FaceFacets { normals, triangles: move tri })
+        }
+        tri = patch_split(metric.view_of(), tri.view_of(), mids.view_of())
+    }
+    .None
+}
