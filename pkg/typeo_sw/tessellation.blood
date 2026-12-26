@@ -650,6 +650,8 @@ pub fn build_scene(
 
     if scene.meshes.is_empty() {
         diag.info("sw.no_tessellation", "no cached tessellation meshes decoded; use B-Rep extraction if available")
+    } else {
+        trim_display_strips(mut scene, mut diag)
     }
     scene
 }
