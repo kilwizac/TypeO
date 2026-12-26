@@ -184,7 +184,7 @@ priv fn link_indexed_tessellation(
         if by_display.get_cloned_str(entry.path) is .Some(i) && i.to_u64() < records.len()
             && records[i.to_u64()].component is .Some(component) {
             let inst = tree.instances[index.occurrences[node].instance.to_u64()]
-            if !tess_check_revision(inst, component, mut stale, mut wrong) { continue }
+            if !tess_check_revision(inst, component, node, mut stale, mut wrong, mut diag) { continue }
         }
         if renamed_key {
             pending.push((node, mesh))

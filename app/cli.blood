@@ -122,7 +122,7 @@ pub enum TypeoCmd {
         @cli.Command(long: "configuration", value_name: "NAME", help: "Limit extraction to one exact saved part configuration")
         configuration: Option<str>
     }
-    /// Convert to STEP (AP214/AP242), GLB, binary STL, OBJ+MTL, 3MF surfaces, raw x_b, or JSON.
+    /// Convert to STEP (AP214/AP242), GLB, binary STL, OBJ+MTL, 3MF surfaces or models, raw x_b, or JSON.
     Convert {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand

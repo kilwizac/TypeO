@@ -273,10 +273,15 @@ priv fn tess_component_key(path: str, id: u32) -> str {
 }
 
 priv fn tess_check_revision(
-    inst: AssemblyInstance, component: TessDisplayComponent, mut stale: u64, mut wrong: u64,
+    inst: AssemblyInstance, component: TessDisplayComponent, node: u64, mut stale: u64, mut wrong: u64,
+    mut diag: typeo_core.DiagnosticLog,
 ) -> bool {
     if !inst.config_name.is_empty() && !component.config.is_empty() && inst.config_name != component.config {
         wrong += 1u64
+        if wrong <= 64u64 {
+            diag.push(typeo_core.Diagnostic.warn("sw.tess_configuration_mismatch",
+                "omitted a display record saved for a different configuration at scene node $node").with_entity(node))
+        }
         return false
     }
     if inst.last_modified_stamp is .Some(stamp) && stamp != component.stamp { stale += 1u64 }
@@ -287,8 +292,8 @@ priv fn tess_report_revision(stale: u64, wrong: u64, renamed: u64, mut diag: typ
     if stale > 0u64 {
         diag.warn("sw.tess_revision_mismatch", "$stale display record(s) have a different revision stamp than the assembly tree; geometry may be out of date")
     }
-    if wrong > 0u64 {
-        diag.warn("sw.tess_configuration_mismatch", "omitted $wrong display record(s) saved for a different configuration")
+    if wrong > 64u64 {
+        diag.warn("sw.tess_configuration_mismatch", "omitted ${wrong - 64u64} additional display record(s) saved for a different configuration")
     }
     if renamed > 0u64 {
         diag.warn("sw.tess_renamed_occurrence", "matched $renamed differently named occurrence(s) by component ID within the same parent; cached geometry may be out of date")
@@ -351,7 +356,7 @@ priv fn link_inline_tessellation(
             }
             renamed += 1u64
         }
-        if !tess_check_revision(inst, component, mut stale, mut wrong) { continue }
+        if !tess_check_revision(inst, component, ni, mut stale, mut wrong, mut diag) { continue }
         let model = "${inst.model_ref.len()}:${inst.model_ref}${component.stamp}:${inst.config_name}"
         let reusable = !inst.model_ref.is_empty() && inst.config_name == component.config
         if tess_component_mesh(bytes, rec.path, .None, material) is .Some(mesh) {

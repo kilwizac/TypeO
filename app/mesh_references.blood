@@ -155,6 +155,8 @@ priv fn fill_assembly_gaps(
     let resolver = new_part_resolver(file, selection, mut diag)
     let indexed: std.SecureMap<str, u32> = reference_map()
     let budget = MeshFillBudget {}
+    let original_count = diag.len()
+    let replaced: Vec<bool> = Vec.filled(scene.nodes.len(), false)
     if diag.has_errors() { return .None }
     for gap in gaps {
         let inst = tree.instances[gap.instance]
@@ -205,6 +207,14 @@ priv fn fill_assembly_gaps(
         }
         budget.placed -= triangles
         scene.nodes[gap.node].mesh_indices.push(index)
+        replaced[gap.node] = true
+    }
+    for i in 0..original_count {
+        if diag.entries[i].code == "sw.tess_configuration_mismatch" && diag.entries[i].entity_id is .Some(node)
+            && node < replaced.len() && replaced[node] {
+            diag.entries[i].code = "sw.tess_replaced_configuration"
+            diag.entries[i].message = "replaced a wrong-configuration display at scene node $node with a revision-matched part"
+        }
     }
     .Some(gaps.len())
 }
