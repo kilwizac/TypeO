@@ -1,0 +1,47 @@
+namespace typeo
+
+priv fn compressed_box(mut archive: typeo_core.ContainerArchive, path: str, dx: f64, suffix: str = "__ZLB") {
+    let xt = e2e_build_xt_box_at(dx)
+    let payload = e2e_wrap_xt_blob(xt.view_of())
+    let raw = e2e_wrap_xt_blob(payload.view_of())
+    let stream = std.bytes.Writer.new()
+    stream.push_bytes(raw.view_of()[4u64..])
+    stream.push_u64_le(0u64)
+    archive.add_stream("$path$suffix", stream.into_vec(), false)
+    archive.add_decoded_alias(path.clone(), move payload)
+}
+
+test "compressed LocalBodies beside a populated compressed partition retain independent solids only" {
+    let primary = "Contents/Config-0-Partition"
+    let local = "Contents/Config-0-FeatureBodies/LocalBodies"
+    for (dx, count) in [(1.0f64, 2u64), (0.0f64, 1u64)] {
+        let archive = typeo_core.ContainerArchive.new(.Ole2V3)
+        compressed_box(mut archive, primary, 0.0f64)
+        compressed_box(mut archive, local, dx)
+        let doc = typeo_sw.parse_document(archive, [], "mixed.SLDPRT")
+        assert doc.parasolid_blobs.len() == 2u64
+        assert doc.parasolid_blobs[0].source_stream == primary
+        assert doc.parasolid_blobs[1].source_stream == local
+        assert doc.parasolid_blobs[1].bytes == e2e_build_xt_box_at(dx)
+        let diag = typeo_core.DiagnosticLog.new()
+        assert decode_active_configuration(doc, mut diag)?.bodies.len() == count
+    }
+}
+
+test "compressed body sweep counts each logical stream once and shares the document limit" {
+    let archive = typeo_core.ContainerArchive.new(.Ole2V4)
+    compressed_box(mut archive, "Config-3-FeatureBodies/LocalBodies", 0.0f64)
+    compressed_box(mut archive, "Vendor/Config-3-Partition", 1.0f64, "__zLb")
+    compressed_box(mut archive, "Config-4-Partition", 2.0f64)
+    archive.add_stream("Vendor/Config-3-FeatureBodies/LocalBodies__ZLB", e2e_build_xt_box_at(3.0f64), false)
+    let configs = [typeo_sw.ConfigInfo { index: 0u32, source_index: .Some(3u32), name: "Finished" }]
+    let limit = e2e_build_xt_box_at(0.0f64).len() + e2e_build_xt_box_at(1.0f64).len()
+    let diag = typeo_core.DiagnosticLog.new()
+    let blobs = typeo_sw.extract_parasolid_blobs_with_limit(archive, configs, limit, mut diag)
+    assert blobs.len() == 2u64
+    assert blobs[0].source_stream == "Config-3-FeatureBodies/LocalBodies"
+    assert blobs[1].source_stream == "Vendor/Config-3-Partition" && blobs[1].config_name == "Finished"
+    let capped = typeo_core.DiagnosticLog.new()
+    assert typeo_sw.extract_parasolid_blobs_with_limit(archive, configs, limit - 1u64, mut capped).is_empty()
+    assert capped.entries[capped.entries.len() - 1u64].code == "sw.parasolid_max_out"
+}

@@ -305,31 +305,36 @@ pub fn extract_parasolid_blobs_with_limit(
     // Final sweep: any remaining non-ghost Partition or LocalBodies stream not covered above
     for entry in archive.entries_view() {
         if typeo_core.str_contains_ascii_ci(entry.path, "ghostpartition") { continue }
-        if !typeo_core.str_ends_with_ascii_ci(entry.path, "-partition")
-            && !typeo_core.str_ends_with_ascii_ci(entry.path, "/localbodies")
-            && !typeo_core.str_eq_ascii_ci(entry.path, "localbodies") {
+        let end = if !(archive.kind is .ModernSw) && typeo_core.str_ends_with_ascii_ci(entry.path, "__zlb") {
+            entry.path.len() - 5u64
+        } else { entry.path.len() }
+        let logical: view str = entry.path[0u64..end]
+        if !typeo_core.str_ends_with_ascii_ci(logical, "-partition")
+            && !typeo_core.str_ends_with_ascii_ci(logical, "/localbodies")
+            && !typeo_core.str_eq_ascii_ci(logical, "localbodies") {
             continue
         }
-        let low = typeo_core.ascii_lower(entry.path)
+        let path = logical.to_owned()
+        let low = typeo_core.ascii_lower(path)
         if visited_streams.contains_str(low) { continue }
-        if archive.get_bytes(entry.path) is .Some(bs) {
+        if archive.get_bytes(path) is .Some(bs) {
             visited_streams.insert(low, 1u8)
-            let slot = parse_config_index_from_path(entry.path)
+            let slot = parse_config_index_from_path(path)
             let blobs = if configs.is_empty() {
                 let name = if slot is .Some(idx) { "Config-$idx" } else { "Default" }
-                extract_with_budget(entry.path, name, bs, mut budget, mut diag)
+                extract_with_budget(path, name, bs, mut budget, mut diag)
             } else if slot is .Some(idx) {
                 let .Some(i) = slots.get_cloned(idx) else {
                     diag.push(typeo_core.Diagnostic.info("sw.unlisted_configuration", "ignored geometry for unlisted slot $idx")
-                        .with_stream(entry.path.clone()))
+                        .with_stream(move path))
                     continue
                 }
-                extract_with_budget(entry.path, configs[i].name, bs, mut budget, mut diag)
+                extract_with_budget(path, configs[i].name, bs, mut budget, mut diag)
             } else if configs.len() == 1u64 {
-                extract_with_budget(entry.path, configs[0].name, bs, mut budget, mut diag)
+                extract_with_budget(path, configs[0].name, bs, mut budget, mut diag)
             } else {
                 diag.push(typeo_core.Diagnostic.warn("sw.parasolid_unassigned", "cannot associate unindexed body with a configuration")
-                    .with_stream(entry.path.clone()))
+                    .with_stream(move path))
                 continue
             }
             if budget.failed { return [] }
