@@ -9,6 +9,7 @@ pub struct ExchangeSelection {
     pub require_solids: bool = false
     pub prefer_solids: bool = false
     pub match_revisions: bool = false
+    pub max_source_tolerance: Option<f64> = .None
     pub strict_mesh: bool = false
     pub tessellate: Option<f64> = .None
     pub fill_missing: bool = false

@@ -18,6 +18,7 @@ pub struct StepPartReport {
     pub omitted_sheets: u64 = 0u64
     pub faces: u64 = 0u64
     pub edges: u64 = 0u64
+    pub max_source_tolerance_mm: Option<f64> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -26,6 +27,8 @@ pub struct StepReport {
     pub configuration: Option<str> = .None
     pub ready: bool = false
     pub step_bytes: u64 = 0u64
+    pub max_source_tolerance_mm: Option<f64> = .None
+    pub step_uncertainty_mm: Option<f64> = .None
     pub part_instances: u64 = 0u64
     pub subassembly_instances: u64 = 0u64
     pub solid_bodies: u64 = 0u64
@@ -180,15 +183,27 @@ priv fn exact_diagnostic(d: typeo_core.Diagnostic) -> typeo_core.Diagnostic {
     copy
 }
 
+priv fn max_topology_tolerance_mm(model: typeo_core.BRepModel) -> Option<f64> {
+    let peak = 0.0f64
+    for v in model.vertices {
+        if !v.tolerance.is_finite() || v.tolerance < 0.0f64 { return .None }
+        peak = std.f64.max(peak, v.tolerance)
+    }
+    for e in model.edges {
+        if !e.tolerance.is_finite() || e.tolerance < 0.0f64 { return .None }
+        peak = std.f64.max(peak, e.tolerance)
+    }
+    if !model.units_mm { peak *= 1000.0f64 }
+    if peak.is_finite() { .Some(peak) } else { .None }
+}
+
 priv fn decode_part(
     doc: typeo_sw.SwDocument,
     scale: f64,
-    require_solids: bool,
+    selection: ExchangeSelection,
     mut part: StepPartReport,
     mut diag: typeo_core.DiagnosticLog,
-    match_revisions: bool,
     overrides: [VerifiedAssemblyBody],
-    prefer_solids: bool = false,
 ) -> Option<typeo_core.BRepModel> {
     if diag.has_errors() { return .None }
     if doc.assembly is .Some(_) || doc.meta.file_kind is .Drawing | .Assembly {
@@ -213,6 +228,7 @@ priv fn decode_part(
             }
         }
     }
+    let match_revisions = selection.match_revisions || part.assembly_body.is_some()
     if part.expected_stamp is .Some(expected) && part.source_stamp is .Some(actual) {
         if expected != actual {
             let name = part.configuration ?? "unspecified"
@@ -275,7 +291,16 @@ priv fn decode_part(
         }
         if solid { part.solids += 1u64 }
     }
-    if prefer_solids && part.solids > 0u64 && part.solids < part.bodies {
+    let .Some(peak) = max_topology_tolerance_mm(model) else {
+        diag.error("step.invalid_source_tolerance", "decoded an invalid vertex or edge tolerance")
+        return .None
+    }
+    part.max_source_tolerance_mm = .Some(peak)
+    if selection.max_source_tolerance is .Some(limit) && peak > limit {
+        diag.error("step.source_tolerance_exceeded", "decoded topology tolerance $peak mm exceeds the source limit of $limit mm")
+        return .None
+    }
+    if selection.prefer_solids && part.solids > 0u64 && part.solids < part.bodies {
         let retained: Vec<typeo_core.BRepBody> = []
         for body in move model.bodies {
             if body.kind is .Sheet {
@@ -291,7 +316,7 @@ priv fn decode_part(
     }
     if part.solids < model.bodies.len() {
         let detail = "${model.bodies.len() - part.solids} of ${model.bodies.len()} bodies are not closed solids"
-        if require_solids {
+        if selection.require_solids {
             diag.error("step.non_solid_bodies", detail)
         } else {
             diag.warn("step.non_solid_bodies", detail)
@@ -403,8 +428,7 @@ priv fn assembly_step(
             if part.configuration is .None && child.doc.meta.configurations.len() > 1u64 {
                 diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
             }
-            let strict = selection.match_revisions || part.assembly_body is .Some(_)
-            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag, strict, overrides, selection.prefer_solids) is .Some(model) {
+            if decode_part(child.doc, scale, selection, mut part, mut diag, overrides) is .Some(model) {
                 let count = model.bodies.len() + model.shells.len() + model.faces.len() + model.loops.len()
                     + model.edges.len() + model.vertices.len() + model.surfaces.len() + model.curves_3d.len()
                 for ring in model.loops { count += ring.coedges.len() }
@@ -431,7 +455,9 @@ priv fn assembly_step(
     }
     if report.diagnostics.has_errors() || parts.len() != report.parts.len() { return .None }
     try {
-        .Some(typeo_export.export_step_hierarchy(parts.view_of(), groups.view_of(), opts)?)
+        let (text, uncertainty) = typeo_export.export_step_hierarchy_with_uncertainty(parts.view_of(), groups.view_of(), opts)?
+        report.step_uncertainty_mm = .Some(uncertainty)
+        .Some(move text)
     } catch {
         e => {
             report.diagnostics.error("step.export_failed", std.text.show(e))
@@ -478,14 +504,16 @@ priv fn prepare_step(
         configuration: selection.configuration.clone(),
         source: .Some(report.file_path.clone()),
     }
-    let result = decode_part(loaded.doc, scale, selection.require_solids, mut part, mut report.diagnostics, false, [], selection.prefer_solids)
+    let result = decode_part(loaded.doc, scale, selection, mut part, mut report.diagnostics, [])
     report.configuration = part.configuration.clone()
     report.part_instances = 1u64
     report.parts.push(move part)
     let .Some(model) = move result else { return .None }
     if report.diagnostics.has_errors() { return .None }
     try {
-        .Some(typeo_export.export_step(model, opts)?)
+        let (text, uncertainty) = typeo_export.export_step_with_uncertainty(model, opts)?
+        report.step_uncertainty_mm = .Some(uncertainty)
+        .Some(move text)
     } catch {
         e => {
             report.diagnostics.error("step.export_failed", std.text.show(e))
@@ -501,6 +529,8 @@ priv fn format_step_report(report: StepReport) -> str {
     if report.configuration is .Some(cfg) { out.push_str("Configuration: $cfg\n") }
     out.push_str("${report.parts.len()} part definition(s), ${report.part_instances} part instance(s), ${report.subassembly_instances} subassembly instance(s), ${report.suppressed} suppressed\n")
     out.push_str("Decoded bodies including repeats: ${report.solid_bodies} solid, ${report.non_solid_bodies} non-solid\n")
+    if report.max_source_tolerance_mm is .Some(peak) { out.push_str("Largest decoded edge or vertex tolerance: $peak mm\n") }
+    if report.step_uncertainty_mm is .Some(u) { out.push_str("STEP context uncertainty: $u mm\n") }
     if report.omitted_sheets > 0u64 { out.push_str("Sheets omitted by request including repeats: ${report.omitted_sheets}\n") }
     for p in report.parts {
         let source = p.source ?? "unresolved"
@@ -514,6 +544,7 @@ priv fn format_step_report(report: StepReport) -> str {
             out.push_str(" [assembly edit $label: $stream]")
         }
         if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
+        if p.max_source_tolerance_mm is .Some(peak) { out.push_str(" [tolerance $peak mm]") }
         out.push_byte('\n')
     }
     if report.ready { out.push_str("STEP encoded in memory: ${report.step_bytes} bytes. No kernel shape check performed.\n") }
@@ -528,12 +559,22 @@ priv fn run_step(
     scale: f64,
     json: bool,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if selection.max_source_tolerance is .Some(limit) && (!limit.is_finite() || limit <= 0.0f64) {
+        std.sys.Stdio.eprintln("typeo: --max-source-tolerance requires a positive finite number in millimeters")
+        return 2u8
+    }
     let report = StepReport { file_path: file.display_safe() }
     let result = prepare_step(file, selection, opts, scale, mut report)
     for part in report.parts {
         report.solid_bodies += part.instances * part.solids
         report.non_solid_bodies += part.instances * (part.bodies - part.solids)
         report.omitted_sheets += part.instances * part.omitted_sheets
+        if part.max_source_tolerance_mm is .Some(peak) {
+            report.max_source_tolerance_mm = .Some(std.f64.max(peak, report.max_source_tolerance_mm ?? 0.0f64))
+            if report.step_uncertainty_mm is .Some(u) && peak * scale > u {
+                report.diagnostics.warn("step.loose_topology", "${part.reference}: decoded tolerance $peak mm exceeds STEP uncertainty $u mm after scaling; check the receiving kernel")
+            }
+        }
     }
     if result is .Some(step) {
         report.ready = true

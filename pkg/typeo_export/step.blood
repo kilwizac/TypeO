@@ -1965,6 +1965,13 @@ priv fn finish_step(move w: StepWriter, ctx: StepContextIds) -> str {
 
 /// Exports a single [[typeo_core.BRepModel]] to ISO 10303-21 STEP (AP214 or AP242).
 pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fails { typeo_core.ExportError } {
+    let (text, _) = export_step_with_uncertainty(model, options)?
+    text
+}
+
+pub fn export_step_with_uncertainty(
+    model: typeo_core.BRepModel, options: StepOptions,
+) -> (str, f64) fails { typeo_core.ExportError } {
     validate_brep_for_step(model)?
     let w = StepWriter.new(estimate_step_cap(model))
     emit_step_header(mut w.buf, options)
@@ -1975,7 +1982,7 @@ pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fai
     let _cat = w.emit("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$prod))")
     let bodies = emit_model_bodies(mut w, model)?
     let _ = emit_product_shape(mut w, options.product_name, pds, ctx.geom_ctx, bodies)?
-    finish_step(move w, ctx)
+    (finish_step(move w, ctx), uncertainty)
 }
 
 @derive(Copy)
@@ -2074,6 +2081,15 @@ pub fn export_step_hierarchy(
     groups: [StepAssemblyGroup],
     options: StepOptions,
 ) -> str fails { typeo_core.ExportError } {
+    let (text, _) = export_step_hierarchy_with_uncertainty(parts, groups, options)?
+    text
+}
+
+pub fn export_step_hierarchy_with_uncertainty(
+    parts: [StepAssemblyPart],
+    groups: [StepAssemblyGroup],
+    options: StepOptions,
+) -> (str, f64) fails { typeo_core.ExportError } {
     validate_hierarchy(parts.len(), groups)?
     let max_unc = MIN_UNCERTAINTY_MM
     let est_cap: u64 = 8192u64
@@ -2149,5 +2165,5 @@ pub fn export_step_hierarchy(
     w.buf.push_byte(')')
     w.end_entity()
 
-    finish_step(move w, ctx)
+    (finish_step(move w, ctx), max_unc)
 }

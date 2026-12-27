@@ -70,6 +70,8 @@ pub enum TypeoCmd {
         require_solids: bool
         @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration")
         match_revisions: bool
+        @cli.Command(long: "max-source-tolerance", value_name: "MM", help: "Reject decoded edge or vertex tolerances above this limit in source millimeters")
+        max_source_tolerance: Option<f64>
         @cli.Command(long: "json", help: "Print a machine-readable STEP readiness report")
         json: bool
     }
@@ -152,6 +154,8 @@ pub enum TypeoCmd {
         require_solids: bool
         @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration (STEP)")
         match_revisions: bool
+        @cli.Command(long: "max-source-tolerance", value_name: "MM", help: "Reject decoded edge or vertex tolerances above this limit in source millimeters (STEP)")
+        max_source_tolerance: Option<f64>
         @cli.Command(long: "strict-mesh", help: "Reject mesh exports with warnings about saved geometry, placement or freshness")
         strict_mesh: bool
         @cli.Command(long: "tessellate", value_name: "MM", help: "Generate a mesh from supported part solids instead of the display cache (chord deflection in mm)")

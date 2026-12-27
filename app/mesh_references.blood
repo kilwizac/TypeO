@@ -77,7 +77,8 @@ priv fn matching_part_mesh(
         diag.info("mesh.matched_display", "using the saved display of the only configuration '$cfg'")
         return .Some(move doc.scene)
     }
-    let model = decode_part(doc, 1.0f64, true, mut part, mut diag, true, [])?
+    let strict = ExchangeSelection { require_solids: true, match_revisions: true }
+    let model = decode_part(doc, 1.0f64, strict, mut part, mut diag, [])?
     try {
         let generated = typeo_export.tessellate_solids(model, part.reference)?
         diag.info("mesh.matched_solid", "generated display from the matching saved solids of '$cfg'")
