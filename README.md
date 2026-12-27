@@ -113,6 +113,15 @@ Reference envelopes are not purchased parts. The grouped BOM skips them and thei
 
 `sw.saved_revision_disagreement` means the active part's display and document stamps differ. TypeO uses saved bodies, not a rebuild. Even if `--match-revisions` passes, reopen a copy in SOLIDWORKS and check critical dimensions before relying on that geometry.
 
+`sw.bend_equation_pending` means a supported return-bend equation disagrees with the saved tube. The default export keeps the saved length. To review the proposed change and then opt in:
+
+```sh
+typeo check tube.SLDPRT --resolve-bends --json
+typeo convert tube.SLDPRT --resolve-bends --to step -o tube-adjusted.step
+```
+
+This only adjusts a [verified hollow U-bend](docs/FORMAT_SPEC.md#37-equation-driven-return-bends) with two fixed ports. It is not a general equation solver. Verify the ports and the new length in the receiving CAD tool. On assemblies the option also requires matching part revisions. It never updates the source, extracted Parasolid, saved previews or mesh exports.
+
 For a tolerance-sensitive job, compare `max_source_tolerance_mm` with `step_uncertainty_mm`. The first is the largest decoded edge or vertex tolerance before scaling. The second is the value actually written to the STEP context, **not** a bound on conversion error. On `check` and STEP `convert`, `--max-source-tolerance 0.005` rejects sources above 0.005 mm rather than tightening or healing them.
 
 <details>
@@ -180,7 +189,7 @@ GLB, STL, OBJ and reference 3MF normally use the saved display. If a part has no
 
 ## Limitations
 
-- TypeO reads **saved state**. It does not solve mates, rebuild features or sketches, recalculate mass, translate semantic PMI, or produce vector drawings. A configuration name alone does not imply cached geometry.
+- TypeO reads **saved state**. Apart from the narrow `--resolve-bends` STEP option, it does not evaluate feature equations. It does not solve mates, rebuild the model, recalculate mass, translate semantic PMI, or produce vector drawings. A configuration name alone does not imply cached geometry.
 - STEP preserves supported analytic and spline surfaces. Some procedural curves and constant-radius blends are fitted. Unsupported variable-radius, conic and foreign surfaces can stop export ([issue 4](https://github.com/kilwizac/TypeO/issues/4)). A reported gap in `spitzer_basiert.SLDPRT` remains unverified here ([issue 5](https://github.com/kilwizac/TypeO/issues/5)).
 - Saved previews can be incomplete or stale even when a viewer opens them. A matching stamp is evidence, not proof of identity. Inspect warnings, check the [compatibility matrix](docs/COMPATIBILITY.md), and validate critical transfers in the receiving CAD tool.
 

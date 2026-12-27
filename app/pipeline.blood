@@ -32,11 +32,18 @@ pub struct StreamListReport {
     pub diagnostics: Vec<typeo_core.Diagnostic>
 }
 
+pub enum BendEvidence {
+    Absent
+    Unverified
+    Candidate { bend: typeo_sw.SavedBend }
+}
+
 /// Pure-Blood bundle of parsed container + document produced from a raw file slice.
 pub struct LoadedSw {
     pub archive: typeo_core.ContainerArchive
     pub doc: typeo_sw.SwDocument
     pub assembly_bodies: Vec<VerifiedAssemblyBody> = []
+    pub bend: BendEvidence = .Absent
 }
 
 /// Parses raw SOLIDWORKS file bytes through the container + `[MS-OLEPS]` + SW document pipeline,
@@ -59,7 +66,37 @@ pub fn load_sw_from_bytes(
         && !tree.body_targets.is_empty() && !doc.diagnostics.has_errors() {
         verify_assembly_bodies(bytes, tree, mut doc.diagnostics)
     } else { [] }
-    LoadedSw { archive: move archive, doc: move doc, assembly_bodies: move assembly_bodies }
+    let bend: BendEvidence = if filter is .BRep { read_saved_bend(bytes, archive, doc) } else { .Absent }
+    LoadedSw { archive: move archive, doc: move doc, assembly_bodies: move assembly_bodies, bend: move bend }
+}
+
+priv fn read_saved_bend(
+    bytes: [u8], archive: typeo_core.ContainerArchive, doc: typeo_sw.SwDocument,
+) -> BendEvidence {
+    if !(doc.meta.file_kind is .Part) || doc.configuration_details.len() != 1u64
+        || doc.diagnostics.has_errors() { return .Absent }
+    let cfg = doc.configuration_details[0]
+    let stem = "Contents/Config-${cfg.index}"
+    let .Some(data) = archive.get_bytes_ci(stem) else { return .Absent }
+    if !typeo_sw.has_bend_records(data) { return .Absent }
+    let .Some(candidate) = verify_saved_bend(bytes, archive, doc, cfg, stem, data) else { return .Unverified }
+    .Candidate { bend: move candidate }
+}
+
+priv fn verify_saved_bend(
+    bytes: [u8], archive: typeo_core.ContainerArchive, doc: typeo_sw.SwDocument,
+    cfg: typeo_sw.ConfigInfo, stem: str, data: [u8],
+) -> Option<typeo_sw.SavedBend> {
+    if doc.parasolid_blobs.len() != 1u64 || doc.parasolid_blobs[0].source_stream != "$stem-Partition"
+        || doc.parasolid_blobs[0].config_name != cfg.name { return .None }
+    let path = "$stem-ResolvedFeatures"
+    let entry = archive.get_entry_ci(path)?
+    if entry.size > 2097152u64 { return .None }
+    let keywords = archive.get_bytes_ci("swXmlContents/KeyWords")?
+    let info = archive.get_bytes_ci("docProps/ISolidWorksInformation.xml")?
+    let extra = typeo_container.open_container_filtered(bytes, .ResolvedImport { slot: cfg.index }) ?? return .None
+    if !extra.diagnostics.is_empty() { return .None }
+    typeo_sw.saved_bend(cfg, data, extra.get_bytes_ci(path)?, keywords, info)
 }
 
 priv fn recover_linked_import(
@@ -1333,8 +1370,8 @@ pub fn run_convert(
         return 2u8
     }
     if !(target is .Step | .Ap242 | .Ap214) {
-        if selection.require_solids || selection.prefer_solids || selection.match_revisions || selection.max_source_tolerance.is_some() {
-            std.sys.Stdio.eprintln("typeo convert: --match-revisions, --prefer-solids, --require-solids and --max-source-tolerance require STEP output")
+        if selection.require_solids || selection.prefer_solids || selection.match_revisions || selection.resolve_bends || selection.max_source_tolerance.is_some() {
+            std.sys.Stdio.eprintln("typeo convert: --match-revisions, --resolve-bends, --prefer-solids, --require-solids and --max-source-tolerance require STEP output")
             return 2u8
         }
         if !selection.fill_missing && (selection.no_local || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty()) {
@@ -1435,13 +1472,13 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
         .Bom { file, format, out, configuration } => run_bom(file.path, format, out, configuration),
         .Table { file, index, out } => run_table(file.path, index, out),
         .ExtractXt { file, out, all_dir, configuration } => run_extract_xt(file.path, out, all_dir, configuration),
-        .Check { file, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, max_source_tolerance, json } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, max_source_tolerance }
+        .Check { file, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance, json } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance }
             let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }
             run_step(file.path, .None, selection, opts, 1.0f64, json)
         },
-        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, max_source_tolerance, strict_mesh, tessellate, fill_missing } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, max_source_tolerance, strict_mesh, tessellate, fill_missing }
+        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance, strict_mesh, tessellate, fill_missing } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance, strict_mesh, tessellate, fill_missing }
             run_convert(file.path, to, out, no_yup, scale, product_name, selection)
         },
     }

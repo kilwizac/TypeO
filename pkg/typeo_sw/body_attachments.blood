@@ -8,26 +8,26 @@ pub struct AssemblyBody {
     pub transmit: Vec<u8>
 }
 
-priv fn attachment_class(mut r: std.bytes.Reader, name: [u8]) -> Option<()> {
+priv fn read_mfc_class(mut r: std.bytes.Reader, name: [u8]) -> Option<()> {
     if r.u32_le()? != 0x0001_FFFFu32 || r.u16_le()?.to_u64() != name.len()
         || r.take(name.len())? != name { return .None }
     .Some(())
 }
 
 priv fn attachment_header(mut r: std.bytes.Reader, count: u64, depth: u32) -> Option<()> {
-    attachment_class(mut r, b"moAttachment_c")?
+    read_mfc_class(mut r, b"moAttachment_c")?
     if r.u32_le()? != 0u32 { return .None }
-    attachment_class(mut r, b"suObArray")?
+    read_mfc_class(mut r, b"suObArray")?
     if r.u16_le()?.to_u64() != count { return .None }
-    attachment_class(mut r, b"moComponentAttachment_c")?
-    attachment_class(mut r, b"moChainComponent_c")?
+    read_mfc_class(mut r, b"moComponentAttachment_c")?
+    read_mfc_class(mut r, b"moChainComponent_c")?
     if r.u16_le()? != 0u16 { return .None }
-    attachment_class(mut r, b"moReferenceChain_c")?
+    read_mfc_class(mut r, b"moReferenceChain_c")?
     if r.u16_le()? != 0u16 { return .None }
-    attachment_class(mut r, b"moExtFeatureList_c")?
+    read_mfc_class(mut r, b"moExtFeatureList_c")?
     if r.u32_le()? != depth { return .None }
-    attachment_class(mut r, b"moExtFeature_c")?
-    attachment_class(mut r, b"moCStringHandle_c")?
+    read_mfc_class(mut r, b"moExtFeature_c")?
+    read_mfc_class(mut r, b"moCStringHandle_c")?
     .Some(())
 }
 
@@ -100,9 +100,9 @@ priv fn attachment_source(
     mut r: std.bytes.Reader, part: AssemblyInstance, modern: bool, repeated: bool, nested: bool,
 ) -> Option<u32> {
     if !repeated {
-        attachment_class(mut r, b"suObList")?
+        read_mfc_class(mut r, b"suObList")?
         if r.u16_le()? != 1u16 { return .None }
-        attachment_class(mut r, b"moExtObject_c")?
+        read_mfc_class(mut r, b"moExtObject_c")?
         if r.u16_le()? != 0x800Fu16 || path_basename(read_mfc_string(mut r)?) != path_basename(part.file_path) { return .None }
         if modern {
             if r.u16_le()? != 0x800Fu16 || read_mfc_string(mut r)? != path_stem(part.file_path) { return .None }
@@ -126,7 +126,7 @@ priv fn attachment_source(
     if repeated {
         if r.u16_le()? != (if nested { 0x801Du16 } else { 0x8019u16 }) { return .None }
     } else {
-        attachment_class(mut r, b"moReplaceBodyPosition_c")?
+        read_mfc_class(mut r, b"moReplaceBodyPosition_c")?
     }
     .Some(key)
 }
@@ -193,7 +193,7 @@ priv fn attachment_names(bytes: [u8], tree: AssemblyTree) -> Option<Vec<str>> {
         } else {
             if name != target.explicit_name { return .None }
             r.skip(4u64)?
-            attachment_class(mut r, b"moReplaceBodyPosition_c")?
+            read_mfc_class(mut r, b"moReplaceBodyPosition_c")?
             default_body_position(mut r)?
             if r.u16_le()? != 0x8003u16 || r.u16_le()? != 0u16 || r.u32_le()? != token || r.u32_le()? != 0u32 { return .None }
         }

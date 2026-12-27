@@ -19,6 +19,7 @@ pub struct StepPartReport {
     pub faces: u64 = 0u64
     pub edges: u64 = 0u64
     pub max_source_tolerance_mm: Option<f64> = .None
+    pub bend: Option<typeo_sw.BendLengths> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -34,6 +35,8 @@ pub struct StepReport {
     pub solid_bodies: u64 = 0u64
     pub non_solid_bodies: u64 = 0u64
     pub omitted_sheets: u64 = 0u64
+    pub verified_bend_instances: u64 = 0u64
+    pub adjusted_bend_instances: u64 = 0u64
     pub suppressed: u64 = 0u64
     pub parts: Vec<StepPartReport> = []
     pub diagnostics: typeo_core.DiagnosticLog = typeo_core.DiagnosticLog.new()
@@ -219,6 +222,38 @@ priv fn max_topology_tolerance_mm(model: typeo_core.BRepModel) -> Option<f64> {
     if peak.is_finite() { .Some(peak) } else { .None }
 }
 
+priv fn bend_mm(value: f64) -> f64 {
+    (value * 1.0e7f64).round() / 1.0e7f64
+}
+
+priv fn check_bend(
+    mut model: typeo_core.BRepModel, evidence: BendEvidence, apply: bool,
+    mut part: StepPartReport, mut diag: typeo_core.DiagnosticLog,
+) -> Option<()> {
+    if evidence is .Absent { return .Some(()) }
+    if evidence is .Candidate(candidate) && part.assembly_body.is_none() {
+        part.bend = typeo_sw.reconcile_bend(mut model, candidate, apply)
+    }
+    let .Some(b) = part.bend else {
+        let detail = "cannot verify the sketch constraints, length evidence and unedited hollow return-bend geometry"
+        if apply {
+            diag.error("step.bend_unverified", detail)
+            return .None
+        }
+        diag.warn("sw.bend_unverified", "$detail; kept the saved geometry")
+        return .Some(())
+    }
+    let detail = "${b.target}: saved ${bend_mm(b.saved_mm)} mm, evaluated ${bend_mm(b.evaluated_mm)} mm using ${b.input}"
+    if b.applied_delta_mm != 0.0f64 {
+        diag.warn("step.bend_adjusted", "$detail; moved the bend by ${bend_mm(b.applied_delta_mm)} mm by request. External references and mates were not rebuilt")
+    } else if (b.evaluated_mm - b.saved_mm).abs() > 1.0e-7f64 {
+        let advice = if b.corroborated { "Verify in SOLIDWORKS or inspect --resolve-bends" }
+            else { "Conflicting saved values block --resolve-bends; verify in SOLIDWORKS" }
+        diag.warn("sw.bend_equation_pending", "$detail; kept the saved geometry. $advice")
+    }
+    .Some(())
+}
+
 priv fn decode_part(
     doc: typeo_sw.SwDocument,
     scale: f64,
@@ -226,6 +261,7 @@ priv fn decode_part(
     mut part: StepPartReport,
     mut diag: typeo_core.DiagnosticLog,
     overrides: [VerifiedAssemblyBody],
+    bend: BendEvidence = .Absent,
 ) -> Option<typeo_core.BRepModel> {
     if diag.has_errors() { return .None }
     if doc.assembly is .Some(_) || doc.meta.file_kind is .Drawing | .Assembly {
@@ -305,6 +341,9 @@ priv fn decode_part(
             diag.error("assembly.attachment_source", "saved replacement '$path' cannot be verified against a single matching part solid")
             return .None
         }
+    }
+    if part.configuration == doc.meta.active_configuration {
+        check_bend(mut model, bend, selection.resolve_bends, mut part, mut diag)?
     }
     part.bodies = model.bodies.len()
     part.faces = model.faces.len()
@@ -459,7 +498,7 @@ priv fn assembly_step(
             if part.configuration is .None && child.doc.meta.configurations.len() > 1u64 {
                 diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
             }
-            if decode_part(child.doc, scale, selection, mut part, mut diag, overrides) is .Some(model) {
+            if decode_part(child.doc, scale, selection, mut part, mut diag, overrides, child.bend) is .Some(model) {
                 let count = model.bodies.len() + model.shells.len() + model.faces.len() + model.loops.len()
                     + model.edges.len() + model.vertices.len() + model.surfaces.len() + model.curves_3d.len()
                 for ring in model.loops { count += ring.coedges.len() }
@@ -524,6 +563,11 @@ priv fn prepare_step(
     }
     if report.diagnostics.has_errors() { return .None }
     if loaded.doc.meta.file_kind is .Assembly {
+        if selection.resolve_bends && !selection.match_revisions {
+            let strict = selection.clone()
+            strict.match_revisions = true
+            return assembly_step(file, loaded, strict, opts, scale, mut report)
+        }
         return assembly_step(file, loaded, selection, opts, scale, mut report)
     }
     if selection.no_local || selection.match_revisions || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
@@ -535,7 +579,7 @@ priv fn prepare_step(
         configuration: selection.configuration.clone(),
         source: .Some(report.file_path.clone()),
     }
-    let result = decode_part(loaded.doc, scale, selection, mut part, mut report.diagnostics, [])
+    let result = decode_part(loaded.doc, scale, selection, mut part, mut report.diagnostics, [], loaded.bend)
     report.configuration = part.configuration.clone()
     report.part_instances = 1u64
     report.parts.push(move part)
@@ -563,6 +607,9 @@ priv fn format_step_report(report: StepReport) -> str {
     if report.max_source_tolerance_mm is .Some(peak) { out.push_str("Largest decoded edge or vertex tolerance: $peak mm\n") }
     if report.step_uncertainty_mm is .Some(u) { out.push_str("STEP context uncertainty: $u mm\n") }
     if report.omitted_sheets > 0u64 { out.push_str("Sheets omitted by request including repeats: ${report.omitted_sheets}\n") }
+    if report.verified_bend_instances > 0u64 {
+        out.push_str("Return bends including repeats: ${report.verified_bend_instances} verified, ${report.adjusted_bend_instances} adjusted\n")
+    }
     for p in report.parts {
         let source = p.source ?? "unresolved"
         let cfg = p.configuration ?? "unspecified"
@@ -576,6 +623,9 @@ priv fn format_step_report(report: StepReport) -> str {
         }
         if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
         if p.max_source_tolerance_mm is .Some(peak) { out.push_str(" [tolerance $peak mm]") }
+        if p.bend is .Some(b) {
+            out.push_str(" [${b.target}: saved ${bend_mm(b.saved_mm)}, evaluated ${bend_mm(b.evaluated_mm)}, applied delta ${bend_mm(b.applied_delta_mm)} mm]")
+        }
         out.push_byte('\n')
     }
     if report.ready { out.push_str("STEP encoded in memory: ${report.step_bytes} bytes. No kernel shape check performed.\n") }
@@ -597,6 +647,10 @@ priv fn run_step(
     let report = StepReport { file_path: file.display_safe() }
     let result = prepare_step(file, selection, opts, scale, mut report)
     for part in report.parts {
+        if part.bend is .Some(b) {
+            if b.corroborated { report.verified_bend_instances += part.instances }
+            if b.applied_delta_mm != 0.0f64 { report.adjusted_bend_instances += part.instances }
+        }
         report.solid_bodies += part.instances * part.solids
         report.non_solid_bodies += part.instances * (part.bodies - part.solids)
         report.omitted_sheets += part.instances * part.omitted_sheets
@@ -606,6 +660,10 @@ priv fn run_step(
                 report.diagnostics.warn("step.loose_topology", "${part.reference}: decoded tolerance $peak mm exceeds STEP uncertainty $u mm after scaling; check the receiving kernel")
             }
         }
+    }
+    if result.is_some() && selection.resolve_bends && report.verified_bend_instances == 0u64 {
+        report.diagnostics.error("step.no_verified_bend", "--resolve-bends requires at least one verified hollow return-bend equation")
+        result = .None
     }
     if result is .Some(step) {
         report.ready = true

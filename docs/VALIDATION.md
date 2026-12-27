@@ -98,12 +98,18 @@ The default AP242 comparison covered 675 public part paths and 38 assemblies (70
 
 For the 639 solid-only parts, the 95th percentile absolute volume difference was 7.19 ppm or less. **Two were off by 9.46%.** The other 637 were within 66.38 ppm. Neither the percentile nor a clean body check is a dimensional guarantee.
 
-- **ARIG 2021 tubes 1 and 4:** both native documents opened and rebuilt with a maximum Y of 255.841 mm. Their saved partition geometry and TypeO STEP put it at 241.891 mm. SOLIDWORKS' own STEP returned 255.841 mm. The saved model and display stamps differed. Matching the assembly's part stamp did not detect this. TypeO warns; it cannot reconstruct the rebuilt shape from the display.
+- **ARIG 2021 tubes 1 and 4:** both native documents opened and rebuilt with a maximum Y of 255.841 mm. Their saved partition geometry and default TypeO STEP put it at 241.891 mm. SOLIDWORKS' own STEP returned 255.841 mm. The saved model and display stamps differed. Matching the assembly's part stamp did not detect this.
 - **NIST MTC Rev D:** 36 solid occurrences and 1,831 faces on each side, no reported body faults, 0.412 ppm volume difference. This does not test materials or semantic PMI.
 - **Panthera v3.1 Link6:** all 85 active part placements were retained. Eight nested screws were envelopes even though their separate BOM exclusion flag was off. Grouped quantity for the same screw configuration is two, not ten. The native selection of eight contributed zero volume; the same STEP selection contributed 885.69 mm³. The other 77 occurrences agreed within 0.14 ppm.
 - **ARIG 2022 full robot:** all 329 active part placements matched the opened assembly. The native rebuild failed. Both STEP policies reimported with zero solid faults but 91 sheet faults. The board alone went from 314 sheets to 123 solids and 61 sheets, even on a SOLIDWORKS-to-STEP-to-SOLIDWORKS control. This implicates receiver behavior; it does not establish equivalent surface geometry.
 
 Separately, eight named part configurations and ten selectable assembly configurations retained their solid counts without new faults. Four requested flexible poses were not selectable and are not counted. Six imported-body controls retained the intended current bodies. Sixteen generated native controls passed both AP242 and AP214 body and face counts without reported faults.
+
+### Opt-in bend check
+
+Run `check` and `convert` with and without `--resolve-bends`. Compare both AP242 and AP214 in the independent kernel. Test the paired parts with the same sketch pattern, not just the stale ones: a cached wrapper alone would incorrectly lengthen tube 2. Verify that both port planes, their circular boundaries and the assembly placements are unchanged.
+
+On the four ARIG 2021 tubes the saved equation evaluated to 139.675, 85.725, 105.725 and 139.675 mm. Only tubes 1 and 4 changed, by +13.95 mm. For each of those two, just 12 STEP point records moved. Tubes 2 and 3 stayed byte-identical to their corresponding default exports. In OCCT 7.9.3.1, all eight adjusted-policy outputs were valid before and after meshing. Their volumes differed from the earlier SOLIDWORKS rebuilt-source measurements by less than 0.000003 mm³; bounds agreed within 0.000001 mm. This compares OCCT readback to native reference measurements, **not** a SOLIDWORKS import of the new files. The original 713-pair study above measures saved geometry, not this policy.
 
 ## External corpus and attribution
 

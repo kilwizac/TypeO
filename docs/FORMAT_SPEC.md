@@ -426,6 +426,17 @@ A saved assembly edit can replace one occurrence but not another occurrence of t
 
 Require a fresh, matching original part revision and one closed replacement solid. Check overlap with the original and the replacement vertices against the occurrence’s own saved display. Split the product definition and affected ancestors only on that path. Missing, inconsistent, nested-owner or ambiguous evidence blocks STEP rather than substituting an unedited part.
 
+### 3.7 Equation-driven return bends
+
+The following is an observed subset of saved records, not a general SOLIDWORKS feature interpreter. Check a single active, up-to-date, non-derived part configuration with one matching partition. Limit the configuration and resolved-feature streams to 2 MiB each and each XML input to 256 KiB. Only load the resolved features on demand when the configuration contains a relation, a two-entity reference dimension, an arc handle and a point-to-plane distance.
+
+1. Require one `moRelMgr_c` relation with a `moLengthParameter_c` target, two consistent copies of the left side, and a single input from the same named sketch. Cross-check the serialized operator, decimal and reference tokens, UTF-16 positions, reference context, expression text and redundant right side. Parse at most 48 tokens with nesting bounded at 12. Allow only arithmetic yielding a finite affine length with nonzero slope and constant divisors. Never execute expressions. Substituting the cached input must reproduce the saved target.
+2. Bind the 3D sketch and sweep by name and ID to `KeyWords`. Require millimeter document units. Check each active dimension against the displayed decimal precision; do not take rounded XML as the working dimension. Walk the counted sketch distances, including inactive entries and the target's parameter back-reference. Verify the three perpendicular distances anchoring one port, the other port's measured distance to a base plane, the target's two point handles, both line axes, both arc tangencies, and coincidence and concentricity with the saved external references. Do not resolve external files. Reject extra active constraints or mismatches.
+3. Check the saved body against the sketch before changing any coordinates. Require a single untransformed hollow solid, two annular ends, four straight cylinders, two concentric toroidal patches and eight circular edges with consistent incidence and orientation. Check both radii, diameter, wall, endpoints, joins, center, axis and positive leg lengths. The evaluated length must already match the saved length or be independently corroborated by the target wrapper. The wrapper alone is not a current length.
+4. By default, report the discrepancy without changing geometry. With `--resolve-bends`, translate only the bend and its two tangent stations by the evaluated minus saved length along the leg direction. Keep both ports fixed. Apply requested export scaling afterwards. Never apply the adjustment to a saved assembly replacement, a raw transmit or a mesh. A recognized but unverified candidate blocks the opt-in export, as does a selection without any verified match.
+
+`parts[].bend` records the dimension names, cached and current inputs, saved and evaluated target, corroboration and applied delta in source millimeters. `verified_bend_instances` and `adjusted_bend_instances` count placed occurrences, not unique definitions. The method does not solve in-context references, general sketches or mates.
+
 ---
 
 ## 4. Tessellation & DisplayList Binary Specification

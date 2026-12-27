@@ -1,0 +1,219 @@
+namespace typeo_sw
+
+priv const BEND_EPS_MM: f64 = 1.0e-7f64
+
+priv fn mfc_class_body(data: [u8], name: [u8]) -> Option<u64> {
+    let at = data.find(0u64, data.len(), name)
+    if at < 6u64 || at >= data.len() || data.find(at + name.len(), data.len(), name) < data.len() {
+        return .None
+    }
+    let reader = std.bytes.Reader.new(data[at - 6u64..])
+    read_mfc_class(mut reader, name)?
+    .Some(at + name.len())
+}
+
+priv fn positive_length_mm(mut r: std.bytes.Reader) -> Option<f64> {
+    let length = typeo_core.read_f64_le(mut r)? * 1000.0f64
+    if length > BEND_EPS_MM && length <= 1.0e6f64 { .Some(length) } else { .None }
+}
+
+priv fn length_parameter(mut r: std.bytes.Reader) -> Option<(str, f64)> {
+    if r.u16_le()? < 0x8001u16 { return .None }
+    let name = read_mfc_string(mut r)?
+    if name.is_empty() || name.len() > 128u64 || typeo_core.read_f64_le(mut r)? != 2.0f64
+        || r.u32_le()? != std.u32.MAX || r.u32_le()? != 0u32 || !read_mfc_string(mut r)?.is_empty()
+        || r.u16_le()? != 0u16 { return .None }
+    let value = typeo_core.read_f64_le(mut r)? * 1000.0f64
+    if !value.is_finite() || value.abs() > 1.0e6f64 { return .None }
+    .Some((move name, value))
+}
+
+priv struct LengthRelation {
+    sketch: str
+    target: str
+    input: str
+    saved: f64
+    wrapper: f64
+    cached: f64
+    offset: f64
+    factor: f64
+    handles_end: u64
+}
+
+@derive(Copy)
+priv enum LengthToken {
+    Literal { value: f64 }
+    Input
+    Operator { op: u8 }
+}
+
+priv fn unsigned_decimal(s: str) -> Option<f64> {
+    if s.is_empty() || s.len() > 20u64 { return .None }
+    let dot = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { continue }
+        if b != '.' || dot || i == 0u64 || i + 1u64 == s.len() { return .None }
+        dot = true
+    }
+    let value = std.num.parse_f64(s) ?? return .None
+    if value.is_finite() && value <= 1.0e6f64 { .Some(value) } else { .None }
+}
+
+priv fn affine_length(tokens: [LengthToken], mut at: u64, min_prec: u32, depth: u32) -> Option<(f64, f64)> {
+    if at >= tokens.len() || depth > 12u32 { return .None }
+    let first = at
+    at += 1u64
+    let (base, factor) = match tokens[first] {
+        .Literal(value) => (value, 0.0f64),
+        .Input => (0.0f64, 1.0f64),
+        .Operator(op) => {
+            if op != '(' { return .None }
+            let inner = affine_length(tokens, mut at, 1u32, depth + 1u32)?
+            if at >= tokens.len() || !(tokens[at] is .Operator(close) && close == ')') { return .None }
+            at += 1u64
+            inner
+        },
+    }
+    while at < tokens.len() {
+        let .Operator(op) = tokens[at] else { return .None }
+        if op == ')' { break }
+        let prec = if op == '+' || op == '-' { 1u32 } else { 2u32 }
+        if prec < min_prec { break }
+        at += 1u64
+        let (rhs, slope) = affine_length(tokens, mut at, prec + 1u32, depth + 1u32)?
+        if op == '+' {
+            base += rhs
+            factor += slope
+        } else if op == '-' {
+            base -= rhs
+            factor -= slope
+        } else if op == '*' && (factor == 0.0f64 || slope == 0.0f64) {
+            factor = factor * rhs + base * slope
+            base *= rhs
+        } else if op == '/' && slope == 0.0f64 && rhs.abs() > 1.0e-12f64 {
+            base /= rhs
+            factor /= rhs
+        } else { return .None }
+        if !base.is_finite() || !factor.is_finite() || base.abs() > 1.0e9f64 || factor.abs() > 1.0e6f64 {
+            return .None
+        }
+    }
+    .Some((base, factor))
+}
+
+priv fn length_tokens(
+    data: [u8], count: u64, rhs: str, input: str, handle: [u8], context: [u8],
+) -> Option<(f64, f64, f64)> {
+    if count < 2u64 || count > 48u64 { return .None }
+    let r = std.bytes.Reader.new(data)
+    let tokens: Vec<LengthToken> = []
+    let cached: Option<f64> = .None
+    let literal = false
+    let joined = std.bytes.Bytes.new()
+    let start = 0u64
+    for i in 0..count {
+        let dimension = false
+        if i > 0u64 {
+            let tag = r.u16_le()?
+            if tag == 0xFFFFu16 {
+                if literal || r.u16_le()? != 1u16 || r.u16_le()? != 12u16 || r.take(12u64)? != b"moRelValue_c" { return .None }
+                literal = true
+            } else if tag < 0x8001u16 {
+                return .None
+            } else if r.remaining() >= 4u64 && std.bytes.load_u32_le(data, r.pos()) == 0u32 {
+                if cached.is_some() { return .None }
+                r.skip(4u64)?
+                if r.u16_le()? < 0x8001u16 { return .None }
+                cached = .Some(positive_length_mm(mut r)?)
+                if r.u16_le()? < 0x8001u16 || r.take(handle.len())? != handle { return .None }
+                r.skip(10u64)?
+                if r.take(context.len())? != context { return .None }
+                dimension = true
+            }
+        }
+        let text = read_mfc_string(mut r)?
+        let end = start + std.utf16.utf8_to_utf16(text).len()
+        let kind = r.u32_le()?
+        if r.u32_le()?.to_u64() != start || r.u32_le()?.to_u64() != end { return .None }
+        let token = r.u32_le()?
+        start = end + 1u64
+        if i == 0u64 {
+            if text != "=" || kind != 8u32 || token != 3u32 { return .None }
+            continue
+        }
+        if dimension {
+            if kind != 1u32 || token != 0u32 || text != "\"$input\"" { return .None }
+            tokens.push(.Input)
+        } else if kind == 8u32 && token == 2u32 && literal {
+            tokens.push(.Literal { value: unsigned_decimal(text)? })
+        } else if kind == 8u32 && token == 3u32 && text.len() == 1u64 && "+-*/()".contains(text) {
+            tokens.push(.Operator { op: text.byte(0u64) })
+        } else { return .None }
+        joined.push_str(text)
+    }
+    if joined.into_str_lossy() != rhs || read_mfc_string(mut r)? != " = $rhs"
+        || r.u32_le()? != 0u32 || r.u32_le()? != 0u32 { return .None }
+    let at = 0u64
+    let (offset, factor) = affine_length(tokens.view_of(), mut at, 1u32, 0u32)?
+    let .Some(old) = cached else { return .None }
+    if at != tokens.len() || factor == 0.0f64 { return .None }
+    .Some((offset, factor, old))
+}
+
+priv fn length_relation(data: [u8]) -> Option<LengthRelation> {
+    let begin = mfc_class_body(data, b"moRelMgr_c")?
+    let r = std.bytes.Reader.new(data[begin..])
+    if r.u16_le()? != 1u16 { return .None }
+    read_mfc_class(mut r, b"moRelation_c")?
+    let formula = read_mfc_string(mut r)?
+    if formula.len() > 512u64 || r.u16_le()? != 0x0200u16 || r.u32_le()? != 0u32 { return .None }
+    let parts = formula.split("\"")
+    if parts.len() != 5u64 || !parts[0].is_empty() || !parts[2].starts_with("=") { return .None }
+    let target = parts[1].split("@")
+    let input = parts[3].split("@")
+    if target.len() != 2u64 || input.len() != 2u64 || target[0] == input[0] || target[1] != input[1]
+        || target[1].is_empty() || input[0].is_empty() || parts[1].len() > 128u64 || parts[3].len() > 128u64 {
+        return .None
+    }
+    for i in 0..formula.len() { if formula.byte(i) < 32u8 { return .None } }
+    read_mfc_class(mut r, b"moRelEquationSide_c")?
+    if r.u16_le()? != 1u16 { return .None }
+    read_mfc_class(mut r, b"moRelDimension_c")?
+    if r.u32_le()? != 0u32 { return .None }
+    read_mfc_class(mut r, b"moDimRefWrapper_c")?
+    let wrapper = positive_length_mm(mut r)?
+    read_mfc_class(mut r, b"moRefDimHandle_c")?
+    let handle_at = begin + r.pos()
+    r.skip(94u64)?
+    let handle = data[handle_at..handle_at + 94u64]
+    if std.bytes.load_u16_le(handle, 0u64) < 0x8001u16 || std.bytes.load_u16_le(handle, 2u64) != 2u16 {
+        return .None
+    }
+    read_mfc_class(mut r, b"moRefDim2E_c")?
+    if r.u32_le()? != 3u32 { return .None }
+    read_mfc_class(mut r, b"moLengthParameter_c")?
+    let (name, saved) = length_parameter(mut r)?
+    if name != target[0] || saved <= BEND_EPS_MM { return .None }
+    let op = mfc_class_body(data, b"moRelOperator_c")?
+    let lhs = "\"${parts[1]}\""
+    let chars = std.utf16.utf8_to_utf16(lhs).len()
+    let tail = 2u64 * (4u64 + 2u64 * chars) + 16u64 + 14u64 + 6u64 + b"moRelOperator_c".len()
+    if chars >= 255u64 || op < tail || op - tail < begin + r.pos() + 40u64 { return .None }
+    let handles_end = op - tail
+    let side = std.bytes.Reader.new(data[handles_end..op])
+    if read_mfc_string(mut side)? != lhs || side.u32_le()? != 1u32 || side.u32_le()? != 0u32
+        || side.u32_le()?.to_u64() != chars || side.u32_le()? != 0u32 || read_mfc_string(mut side)? != lhs
+        || side.u32_le()? != 0u32 || side.u32_le()? != 1u32 { return .None }
+    let owner = side.u16_le()?
+    if owner == 0u16 || owner >= 0x7FFEu16 || side.u16_le()? != 0x8001u16 + owner { return .None }
+    let count = side.u16_le()?.to_u64()
+    let rhs: view str = formula[lhs.len() + 1u64..]
+    let context = data[handles_end - 40u64..handles_end]
+    let (offset, factor, cached) = length_tokens(data[op..], count, rhs, parts[3], handle, context)?
+    if (offset + factor * cached - saved).abs() > BEND_EPS_MM { return .None }
+    .Some(LengthRelation {
+        sketch: target[1].clone(), target: move name, input: input[0].clone(),
+        saved, wrapper, cached, offset, factor, handles_end,
+    })
+}

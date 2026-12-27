@@ -1,0 +1,185 @@
+namespace typeo_sw
+
+priv struct BendSection {
+    direction: typeo_core.Vec3
+    normal: typeo_core.Vec3
+    radius: f64
+    inner: f64
+    outer: f64
+}
+
+priv fn bend_section(bend: SavedBend, model: typeo_core.BRepModel) -> Option<BendSection> {
+    let leg = bend.measured_join.sub(bend.measured_port)
+    let direction = leg.normalize()?
+    let other = bend.fixed_join.sub(bend.fixed_port)
+    let radial = bend.fixed_join.sub(bend.center)
+    let radius = radial.norm()
+    let normal = radial.cross(direction).normalize()?
+    let delta = bend.lengths.evaluated_mm - bend.lengths.saved_mm
+    if (leg.norm() - bend.lengths.saved_mm).abs() > BEND_EPS_MM
+        || (bend.measured_port.dot(direction).abs() - bend.lengths.input_mm).abs() > BEND_EPS_MM
+        || other.dot(direction) <= BEND_EPS_MM || other.cross(direction).norm() > BEND_EPS_MM
+        || other.dot(direction) + delta <= BEND_EPS_MM || radial.dot(direction).abs() > BEND_EPS_MM
+        || !bend.center.sub(radial).approx_eq(bend.measured_join, BEND_EPS_MM) { return .None }
+    let inner = 0.0f64
+    let outer = 0.0f64
+    for face in model.faces {
+        let .Torus { minor_radius, .. } = model.surfaces[face.surface.to_u64()] else { continue }
+        if !minor_radius.is_finite() || minor_radius <= BEND_EPS_MM { return .None }
+        if face.same_sense {
+            if outer != 0.0f64 { return .None }
+            outer = minor_radius
+        } else {
+            if inner != 0.0f64 { return .None }
+            inner = minor_radius
+        }
+    }
+    if inner <= BEND_EPS_MM || outer - inner <= BEND_EPS_MM || radius - outer <= BEND_EPS_MM
+        || (2.0f64 * outer - bend.diameter_mm).abs() > bend.rounding_mm
+        || (outer - inner - bend.wall_mm).abs() > bend.rounding_mm { return .None }
+    .Some(BendSection { direction, normal, radius, inner, outer })
+}
+
+priv fn bend_frame(frame: typeo_core.Axis2Placement3D, axis: typeo_core.Vec3) -> bool {
+    frame.origin.is_finite() && (frame.axis.dot(axis).abs() - 1.0f64).abs() < 1.0e-10f64
+        && frame.axis.cross(axis).norm() < 1.0e-10f64 && (frame.ref_direction.norm() - 1.0f64).abs() < 1.0e-10f64
+        && frame.axis.dot(frame.ref_direction).abs() < 1.0e-10f64
+}
+
+@derive(Copy)
+priv struct BendRing {
+    measured: bool
+    joint: bool
+    inside: bool
+    along: bool
+}
+
+priv fn bend_rings(model: typeo_core.BRepModel, bend: SavedBend, section: BendSection) -> Option<Vec<BendRing>> {
+    let rings: Vec<BendRing> = []
+    let seen = Vec.filled(8u64, false)
+    let vertices = Vec.filled(8u64, false)
+    let points = [bend.fixed_port, bend.measured_port, bend.fixed_join, bend.measured_join]
+    for edge in model.edges {
+        let .Some(cid) = edge.curve else { return .None }
+        let .Circle { frame, radius } = model.curves_3d[cid.to_u64()] else { return .None }
+        let vi = edge.start_vertex.to_u64()
+        if edge.start_vertex != edge.end_vertex || vertices[vi] || !bend_frame(frame, section.direction) { return .None }
+        vertices[vi] = true
+        let arm = model.vertices[vi].point.sub(frame.origin)
+        if !arm.is_finite() || arm.dot(frame.axis).abs() > BEND_EPS_MM
+            || (arm.norm() - radius).abs() > BEND_EPS_MM { return .None }
+        let inside = (radius - section.inner).abs() <= BEND_EPS_MM
+        if inside == ((radius - section.outer).abs() <= BEND_EPS_MM) { return .None }
+        let station: Option<u64> = .None
+        for k in 0..points.len() {
+            if !frame.origin.approx_eq(points[k], BEND_EPS_MM) { continue }
+            if station.is_some() { return .None }
+            station = .Some(k)
+        }
+        let .Some(k) = station else { return .None }
+        let key = if inside { k + 4u64 } else { k }
+        if seen[key] { return .None }
+        seen[key] = true
+        let along = (frame.axis.dot(section.direction) > 0.0f64) == edge.same_sense
+        rings.push(BendRing { measured: k == 1u64 || k == 3u64, joint: k >= 2u64, inside, along })
+    }
+    .Some(move rings)
+}
+
+priv fn verify_bend_shell(model: typeo_core.BRepModel, bend: SavedBend, section: BendSection, rings: [BendRing]) -> Option<()> {
+    let surfaces = Vec.filled(8u64, false)
+    let uses = Vec.filled(16u64, false)
+    for fid in model.shells[0].faces {
+        let face = model.faces[fid.to_u64()]
+        let si = face.surface.to_u64()
+        if surfaces[si] || face.loops.len() != 2u64 { return .None }
+        surfaces[si] = true
+        let first = model.loops[face.loops[0].to_u64()]
+        let last = model.loops[face.loops[1].to_u64()]
+        if first.outer == last.outer { return .None }
+        for lid in face.loops {
+            let ring = model.loops[lid.to_u64()]
+            if ring.coedges.len() != 1u64 { return .None }
+            let co = ring.coedges[0]
+            let e = co.edge.to_u64()
+            let bound = rings[e]
+            let along = bound.along == co.forward
+            let key = if along { e + 8u64 } else { e }
+            if uses[key] { return .None }
+            uses[key] = true
+            let port = if bound.measured { bend.measured_port } else { bend.fixed_port }
+            let join = if bound.measured { bend.measured_join } else { bend.fixed_join }
+            let r = if bound.inside { section.inner } else { section.outer }
+            match model.surfaces[si] {
+                .Plane { frame } => {
+                    if bound.joint || bound.inside == ring.outer || along != bound.inside
+                        || !bend_frame(frame, section.direction) || !frame.origin.approx_eq(port, BEND_EPS_MM)
+                        || (frame.axis.dot(section.direction) < 0.0f64) != face.same_sense { return .None }
+                },
+                .Cylinder { frame, radius } => {
+                    if face.same_sense == bound.inside || along != (bound.joint == bound.inside)
+                        || !bend_frame(frame, section.direction) || !(radius > 0.0f64) || (radius - r).abs() > BEND_EPS_MM
+                        || (!frame.origin.approx_eq(port, BEND_EPS_MM) && !frame.origin.approx_eq(join, BEND_EPS_MM)) {
+                        return .None
+                    }
+                },
+                .Torus { frame, major_radius, minor_radius } => {
+                    if !bound.joint || face.same_sense == bound.inside || along == bound.inside
+                        || !bend_frame(frame, section.normal) || !frame.origin.approx_eq(bend.center, BEND_EPS_MM)
+                        || !(major_radius > 0.0f64) || (major_radius - section.radius).abs() > BEND_EPS_MM
+                        || (minor_radius - r).abs() > BEND_EPS_MM { return .None }
+                },
+                _ => return .None,
+            }
+        }
+    }
+    .Some(())
+}
+
+pub fn reconcile_bend(mut model: typeo_core.BRepModel, bend: SavedBend, apply: bool) -> Option<BendLengths> {
+    if (apply && !bend.lengths.corroborated) || !model.units_mm || model.bodies.len() != 1u64 || !(model.bodies[0].kind is .Solid)
+        || model.bodies[0].transform != typeo_core.Mat4.identity() || model.bodies[0].shells.len() != 1u64
+        || model.shells.len() != 1u64 || !model.shells[0].closed || model.shells[0].faces.len() != 8u64
+        || model.faces.len() != 8u64 || model.surfaces.len() != 8u64 || model.loops.len() != 16u64
+        || model.edges.len() != 8u64 || model.curves_3d.len() != 8u64 || model.vertices.len() != 8u64
+        || !model.curves_2d.is_empty() || model.validate().has_errors() { return .None }
+    let section = bend_section(bend, model)?
+    let rings = bend_rings(model, bend, section)?
+    verify_bend_shell(model, bend, section, rings.view_of())?
+    let result = bend.lengths.clone()
+    let delta = result.evaluated_mm - result.saved_mm
+    if !apply || delta.abs() <= BEND_EPS_MM { return .Some(move result) }
+    let shift = section.direction.scale(delta)
+    for surface in mut model.surfaces {
+        let moved = match surface {
+            .Torus { frame, major_radius, minor_radius } => {
+                let placement = frame.clone()
+                placement.origin = frame.origin.add(shift)
+                typeo_core.Surface.Torus { frame: move placement, major_radius, minor_radius }
+            },
+            .Cylinder { frame, radius } => {
+                if !frame.origin.approx_eq(bend.fixed_join, BEND_EPS_MM)
+                    && !frame.origin.approx_eq(bend.measured_join, BEND_EPS_MM) { continue }
+                let placement = frame.clone()
+                placement.origin = frame.origin.add(shift)
+                typeo_core.Surface.Cylinder { frame: move placement, radius }
+            },
+            _ => continue,
+        }
+        let _ = std.mem.replace(mut surface, move moved)
+    }
+    for i in 0..rings.len() {
+        if !rings[i].joint { continue }
+        let edge = model.edges[i]
+        let vi = edge.start_vertex.to_u64()
+        model.vertices[vi].point = model.vertices[vi].point.add(shift)
+        if edge.curve is .Some(cid) && model.curves_3d[cid.to_u64()] is .Circle { frame, radius } {
+            let placement = frame.clone()
+            placement.origin = frame.origin.add(shift)
+            let circle = typeo_core.Curve3D.Circle { frame: move placement, radius }
+            let _ = std.mem.replace(mut model.curves_3d[cid.to_u64()], move circle)
+        }
+    }
+    result.applied_delta_mm = delta
+    .Some(move result)
+}
