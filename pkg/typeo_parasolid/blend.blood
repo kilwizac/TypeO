@@ -1588,16 +1588,23 @@ priv fn valid_blend_section_at(
     if sec.r_err < 1.0e-4f64 { .Some(sec) } else { .None }
 }
 
-priv fn unique_tangency_vertex(sec: BlendSection, vertices: [BlendTrimVertex]) -> Option<f64> {
-    let index = 0u32
-    let tolerance = 0.0f64
+@derive(Copy)
+priv enum BlendContactMatch {
+    Missing
+    Unique { vertex: BlendTrimVertex }
+    Ambiguous
+}
+
+priv fn match_tangency_vertex(sec: BlendSection, vertices: [BlendTrimVertex]) -> BlendContactMatch {
+    let found = BlendContactMatch.Missing
     for vertex in vertices {
         if sec.p0.dist(vertex.point) > vertex.tolerance_mm || sec.p1.dist(vertex.point) > vertex.tolerance_mm { continue }
-        if index != 0u32 && index != vertex.index { return .None }
-        index = vertex.index
-        tolerance = vertex.tolerance_mm
+        if found is .Unique { vertex: other } {
+            if other.index != vertex.index { return .Ambiguous }
+        }
+        found = .Unique { vertex }
     }
-    if index == 0u32 { .None } else { .Some(tolerance) }
+    found
 }
 
 priv fn periodic_near(t: f64, reference: f64, period: f64) -> f64 {
@@ -1751,6 +1758,8 @@ priv fn fit_blended_edge_surface(
             let t_start = angs[(gap_idx + 1u64) % na]
             let t_end = if angs[gap_idx] < t_start { angs[gap_idx] + period } else { angs[gap_idx] }
             let base_pad = std.f64.min(0.05f64 * std.f64.max(t_end - t_start, 0.05f64), 0.15f64 * max_gap)
+            let left_pad = base_pad
+            let right_pad = base_pad
             t_min = t_start
             t_max = t_end
             if !marked.is_empty() {
@@ -1759,11 +1768,25 @@ priv fn fit_blended_edge_surface(
                 for (t, sec) in marked {
                     let bound = periodic_near(t, 0.5f64 * (t_start + t_end), period)
                     if bound < t_start - base_pad || bound > t_end + base_pad { continue }
-                    let tol = unique_tangency_vertex(sec, trim_vertices.view_of())?
+                    let contact = match_tangency_vertex(sec, trim_vertices.view_of())
+                    if contact is .Ambiguous { return .None }
+                    let .Unique { vertex } = contact else {
+                        if bound < t_start && first is .Some(a) && a.p0.dist(a.p1) > BLEND_NEWTON_TOL_MM
+                            && section_ends_on_trim(a, sample_pts.view_of()) {
+                            left_pad = std.f64.min(left_pad, 0.5f64 * (t_start - bound))
+                        } else if bound > t_end && last is .Some(b) && b.p0.dist(b.p1) > BLEND_NEWTON_TOL_MM
+                            && section_ends_on_trim(b, sample_pts.view_of()) {
+                            right_pad = std.f64.min(right_pad, 0.5f64 * (bound - t_end))
+                        } else {
+                            return .None
+                        }
+                        continue
+                    }
+                    let (_, projected, _) = project_onto_spine_cached(doc, mut cache, blend_idx, vertex.point, false, 0u64, mut active)?
                     let at_start = first is .Some(a) && (bound - t_start).abs() <= base_pad
-                        && a.c.dist(sec.c) <= tol + BLEND_NEWTON_TOL_MM
+                        && (a.c.dist(projected) <= BLEND_NEWTON_TOL_MM || a.c.dist(sec.c) <= vertex.tolerance_mm + BLEND_NEWTON_TOL_MM)
                     let at_end = last is .Some(b) && (bound - t_end).abs() <= base_pad
-                        && b.c.dist(sec.c) <= tol + BLEND_NEWTON_TOL_MM
+                        && (b.c.dist(projected) <= BLEND_NEWTON_TOL_MM || b.c.dist(sec.c) <= vertex.tolerance_mm + BLEND_NEWTON_TOL_MM)
                     if at_start == at_end { return .None }
                     if at_start && t_min_sec.is_none() {
                         if first is .Some(a) && coincident_blend_contacts(a, sec.c) {
@@ -1791,7 +1814,7 @@ priv fn fit_blended_edge_surface(
             }
             for fp in pad_factors {
                 if t_min_sec.is_some() { break }
-                let cand = t_start - base_pad * fp
+                let cand = t_start - left_pad * fp
                 if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) is .Some(sec) {
                     t_min = cand
                     t_min_sec = .Some(sec)
@@ -1800,7 +1823,7 @@ priv fn fit_blended_edge_surface(
             }
             for fp in pad_factors {
                 if t_max_sec.is_some() { break }
-                let cand = t_end + base_pad * fp
+                let cand = t_end + right_pad * fp
                 if valid_blend_section_at(doc, mut cache, blend_idx, s0_idx, s1_idx, r_mm, cand, mut active) is .Some(sec) {
                     t_max = cand
                     t_max_sec = .Some(sec)

@@ -1,0 +1,73 @@
+namespace typeo_parasolid
+
+priv fn offset_contact_fixture(a: f64, r: f64, side: f64, a0: f64, delta: f64, tol_m: f64, mark: bool) -> Vec<u8> {
+    let b = xt_builder_new()
+    let k = 0.001f64
+    let h = a + side * r
+    let four = a0 > 0.0f64
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+    emit_fin(mut b, 12u32, 11u32, 13u32, if four { 15u32 } else { 14u32 }, 21u32, 0u32, 30u32, 0u32, '+')
+    emit_fin(mut b, 13u32, 11u32, 14u32, 12u32, 22u32, 0u32, 31u32, 0u32, '+')
+    emit_fin(mut b, 14u32, 11u32, if four { 15u32 } else { 12u32 }, 13u32, if four { 23u32 } else { 20u32 }, 0u32, 32u32, 0u32, '+')
+    let (s, c) = a0.sin_cos()
+    let ds = delta * 0.5f64.sqrt()
+    emit_point(mut b, 40u32, -a * c * k, (-a * s + ds) * k, (-h * s + ds) * k)
+    emit_point(mut b, 41u32, 0.0f64, -a * k, -h * k)
+    emit_point(mut b, 42u32, 0.0f64, -h * k, -a * k)
+    for i in 0u32..3u32 {
+        emit_vertex(mut b, 20u32 + i, 40u32 + i, if i == 0u32 { tol_m } else { 1.0e-8f64 })
+        emit_edge(mut b, 30u32 + i, 12u32 + i, 60u32 + i, 1.0e-8f64)
+    }
+    if four {
+        emit_fin(mut b, 15u32, 11u32, 12u32, 14u32, 20u32, 0u32, 33u32, 0u32, '+')
+        emit_point(mut b, 43u32, -a * c * k, -h * s * k, -a * s * k)
+        emit_vertex(mut b, 23u32, 43u32, 1.0e-8f64)
+        emit_edge(mut b, 33u32, 15u32, 0u32, 1.0e-8f64)
+    }
+    let q = (a * a + h * h).sqrt()
+    emit_contact_ellipse(mut b, 60u32, '+', a / q, h / q, q * k, a * k, false)
+    emit_circle(mut b, 61u32, '+', 0.0f64, -h * k, -h * k, 1.0f64, 0.0f64, 0.0f64, 0.0f64, side, 0.0f64, r * k)
+    emit_contact_ellipse(mut b, 62u32, '-', h / q, a / q, q * k, a * k, false)
+    emit_cylinder(mut b, 51u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, a * k, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 52u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, a * k, 1.0f64, 0.0f64, 0.0f64)
+    let d = 0.5f64.sqrt()
+    emit_contact_ellipse(mut b, 53u32, '+', d, d, h * k / d, h * k, false)
+    xt_begin_node(mut b, NT_BLENDED_EDGE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    b.w.push_u8('R')
+    for ptr in [51u32, 52u32, 53u32] { xt_ptr(mut b, ptr) }
+    for value in [side * r * k, side * r * k, 1.0f64, 1.0f64] { xt_f64(mut b, value) }
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, if mark { 54u32 } else { 0u32 })
+    xt_ptr(mut b, 0u32)
+    if mark { emit_limit_node(mut b, 54u32, 'T', [typeo_core.Vec3.new(-h * k, 0.0f64, 0.0f64)]) }
+    xt_finish(move b)
+}
+
+test "marked rolling-ball blends export when trimmed short of the limit or marked within vertex tolerance" {
+    for side in [-1.0f64, 1.0f64] {
+        for a0 in [0.005f64, 0.02f64, 0.05f64, 0.07f64] {
+            let m = decode_xt_to_brep(offset_contact_fixture(4.0f64, 1.0f64, side, a0, 0.0f64, 1.0e-8f64, true).view_of())?
+            let surface = m.surfaces[m.faces[0].surface.to_u64()]
+            let .Some(start) = signed_section_width(surface, 0.0f64) else { assert false; return }
+            let .Some(middle) = signed_section_width(surface, 0.5f64) else { assert false; return }
+            assert start * middle > 0.0f64
+        }
+    }
+    for r in [1.0f64, 4.0f64, 12.0f64] {
+        for delta in [-0.0029f64, 0.0029f64] {
+            let m = decode_xt_to_brep(offset_contact_fixture(4.0f64, r, 1.0f64, 0.0f64, delta, 3.0e-6f64, true).view_of())?
+            let surface = m.surfaces[m.faces[0].surface.to_u64()]
+            let .Some(start) = signed_section_width(surface, 0.0f64) else { assert false; return }
+            assert start.abs() < 1.0e-10f64
+        }
+        for delta in [-0.0035f64, 0.0035f64] {
+            let m = decode_xt_to_brep(offset_contact_fixture(4.0f64, r, 1.0f64, 0.0f64, delta, 3.0e-6f64, true).view_of())?
+            assert m.surfaces[m.faces[0].surface.to_u64()] is .ProceduralApprox { fallback: .None, .. }
+        }
+    }
+}
