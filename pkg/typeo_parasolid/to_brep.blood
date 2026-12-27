@@ -946,11 +946,20 @@ priv fn convert_vertex(
         typeo_core.VEC3_ZERO
     }
     let pt_mm = pt_m.scale(M_TO_MM)
-    let tol_m = vnode.double("tolerance") ?? DEFAULT_TOL_M
-    let tol_mm = std.f64.max(tol_m, DEFAULT_TOL_M) * M_TO_MM
+    let tol_mm = vertex_tolerance_mm(vnode)
     let id = ctx.model.add_vertex(typeo_core.Vertex { point: pt_mm, tolerance: tol_mm })
     ctx.set_vertex(doc, vtx_idx, id)
     (id, pt_mm, tol_mm)
+}
+
+priv fn vertex_tolerance_mm(vertex: XtNode) -> f64 {
+    std.f64.max(vertex.double("tolerance") ?? DEFAULT_TOL_M, DEFAULT_TOL_M) * M_TO_MM
+}
+
+priv fn vertex_membership_tolerance_mm(vertex: XtNode) -> f64 {
+    let declared = vertex.double("tolerance") ?? DEFAULT_TOL_M
+    let tolerance_mm = (if declared >= 0.0f64 { declared } else { DEFAULT_TOL_M }) * M_TO_MM
+    std.f64.max(1.0e-8f64, tolerance_mm)
 }
 
 /// True for an `SP_CURVE` or a `TRIMMED_CURVE` over one.
@@ -1385,26 +1394,55 @@ priv fn assign_planar_outer_loop(
     }
 }
 
+priv fn vertex_only_loop(doc: XtDocument, loop_idx: u32) -> Option<u32> {
+    let lnode = doc.node_view(loop_idx)?
+    let fin = doc.node_view(lnode.ptr("halfedge"))?
+    if lnode.node_type != NT_LOOP || fin.node_type != NT_HALFEDGE
+        || fin.ptr("edge") != 0u32 || fin.ptr("forward") != fin.index || fin.ptr("backward") != fin.index { return .None }
+    let vid = fin.ptr("vertex")
+    let vertex = doc.node_view(vid)?
+    if vertex.node_type == NT_VERTEX { .Some(vid) } else { .None }
+}
+
 /// A vertex-only loop marks a pole of the outer sheet of a spindle torus. A bare torus and the
 /// other boundary alone also admit the self-intersecting continuation through that pole. Bound the
 /// meridian by both physical poles, using four exact quadratic circular arcs of at most 90 degrees.
 priv fn bounded_spindle_surface(
     doc: XtDocument,
-    loop_idx: u32,
+    pole_vertices: [u32],
     surf_id: typeo_core.SurfaceId,
+    face_idx: u32,
     mut model: typeo_core.BRepModel,
-) -> Option<typeo_core.SurfaceId> {
-    let .Torus { frame, major_radius, minor_radius } = model.surfaces[surf_id.to_u64()] else { return .None }
-    if !(major_radius > 0.0f64 && major_radius < minor_radius && minor_radius.is_finite()) { return .None }
-    let lnode = doc.node_view(loop_idx)?
-    let fin = doc.node_view(lnode.ptr("halfedge"))?
-    if fin.ptr("edge") != 0u32 || fin.ptr("forward") != fin.index || fin.ptr("backward") != fin.index { return .None }
-    let p = vertex_point_mm(doc, fin.ptr("vertex"))?
+) -> typeo_core.SurfaceId {
+    let .Torus { frame, major_radius, minor_radius } = model.surfaces[surf_id.to_u64()] else { return surf_id }
+    if !(major_radius > 0.0f64 && major_radius < minor_radius && minor_radius.is_finite()) { return surf_id }
     let half_height = ((minor_radius - major_radius) * (minor_radius + major_radius)).sqrt()
     let up = frame.axis.scale(half_height)
     let lower = frame.origin.sub(up)
     let upper = frame.origin.add(up)
-    if !half_height.is_finite() || std.f64.min(p.dist(lower), p.dist(upper)) > DEFAULT_TOL_M * M_TO_MM { return .None }
+    let have_lower = false
+    let have_upper = false
+    let unambiguous = half_height.is_finite() && lower.is_finite() && upper.is_finite()
+    for vid in pole_vertices {
+        let .Some(vnode) = doc.node_view(vid) else { unambiguous = false; break }
+        let .Some(p) = vertex_point_mm(doc, vid) else { unambiguous = false; break }
+        let tol = vertex_membership_tolerance_mm(vnode)
+        let lo = p.dist(lower) <= tol
+        let hi = p.dist(upper) <= tol
+        if !tol.is_finite() || lo == hi || (lo && have_lower) || (hi && have_upper) {
+            unambiguous = false
+            break
+        }
+        have_lower = have_lower || lo
+        have_upper = have_upper || hi
+    }
+    if !unambiguous {
+        model.diagnostics.push(
+            typeo_core.Diagnostic.warn("PARASOLID_SPINDLE_POLE_UNRESOLVED", "spindle torus vertex loop does not identify a unique pole within vertex tolerance")
+                .with_entity(face_idx.to_u64()),
+        )
+        return model.add_surface(typeo_core.Surface.ProceduralApprox { kind: "TORUS_POLE", fallback: .None })
+    }
     let half_arc = std.f64.acos(-major_radius / minor_radius)
     let weight = (0.25f64 * half_arc).cos()
     let poles: Vec<typeo_core.Vec3> = [lower]
@@ -1424,7 +1462,7 @@ priv fn bounded_spindle_surface(
         closed: false,
         rational: true,
     })
-    .Some(model.add_surface(typeo_core.Surface.Revolution { profile, origin: frame.origin, axis: frame.axis }))
+    model.add_surface(typeo_core.Surface.Revolution { profile, origin: frame.origin, axis: frame.axis })
 }
 
 /// Converts a `14 FACE` node into `BRepModel.faces`.
@@ -1449,6 +1487,7 @@ priv fn convert_face(
     let same_sense = face_sense == surf_sense
 
     let loops: Vec<typeo_core.LoopId> = []
+    let vertex_loops: Vec<u32> = []
     let visited = make_visited_set()
     let cur_loop = fnode.ptr("loop")
     let steps: u64 = 0u64
@@ -1468,11 +1507,18 @@ priv fn convert_face(
             align_loop_intersections(mut ctx.model, surf_id, lid)
             loops.push(lid)
             first_loop = false
-        } else if bounded_spindle_surface(doc, cur_loop, surf_id, mut ctx.model) is .Some(bounded) {
-            surf_id = bounded
+        } else {
+            let vid = vertex_only_loop(doc, cur_loop) ?? 0u32
+            vertex_loops.push(vid)
+            if doc.node_view(vid) is .Some(vnode) {
+                ctx.model.vertex_loop_tolerance = std.f64.max(ctx.model.vertex_loop_tolerance, vertex_tolerance_mm(vnode))
+            }
         }
         let .Some(lnode) = doc.node_view(cur_loop) else { break }
         cur_loop = lnode.ptr("next")
+    }
+    if !vertex_loops.is_empty() {
+        surf_id = bounded_spindle_surface(doc, vertex_loops.view_of(), surf_id, face_idx, mut ctx.model)
     }
 
     if loops.len() > 1u64 {

@@ -1,0 +1,133 @@
+namespace typeo_parasolid
+
+pub fn spindle_cap_fixture(variant: u64) -> Vec<u8> {
+    let major = if variant == 5u64 { 0.0049999999f64 } else if variant == 8u64 { 0.0034f64 } else { 0.003f64 }
+    let minor = if variant == 8u64 { 0.0051f64 } else { 0.005f64 }
+    let pole_z = ((minor - major) * (minor + major)).sqrt()
+    let lower = variant == 6u64
+    let sign = if lower { -1.0f64 } else { 1.0f64 }
+    let trim_z = sign * 0.001f64
+    let radius = major + (minor * minor - trim_z * trim_z).sqrt()
+    let pole_tol = if variant == 7u64 { 1.0e-7f64 } else if variant == 8u64 { 0.0f64 } else { 3.0e-6f64 }
+    let z = match variant {
+        1u64 | 2u64 | 6u64 => sign * (pole_z + 2.0e-6f64),
+        3u64 => pole_z + 4.0e-6f64,
+        5u64 => 0.0f64,
+        7u64 => pole_z + 0.5e-6f64,
+        _ => pole_z,
+    }
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, if variant == 4u64 { 12u32 } else { 11u32 }, 2u32,
+        50u32, if variant == 2u64 { '-' } else { '+' })
+    if variant != 4u64 {
+        emit_loop(mut b, 11u32, 13u32, 10u32, 12u32)
+        emit_fin(mut b, 13u32, 11u32, 13u32, 13u32, if variant == 9u64 { 0u32 } else { 20u32 }, 0u32, 0u32, 0u32, '?')
+        emit_vertex(mut b, 20u32, 21u32, pole_tol)
+        emit_point(mut b, 21u32, 0.0f64, 0.0f64, z)
+    }
+    emit_loop(mut b, 12u32, 14u32, 10u32, 0u32)
+    emit_fin(mut b, 14u32, 12u32, 14u32, 14u32, 0u32, 0u32, 22u32, 0u32, if variant == 2u64 || lower { '-' } else { '+' })
+    emit_edge(mut b, 22u32, 14u32, 23u32, 1.0e-6f64)
+    emit_circle(mut b, 23u32, '+', 0.0f64, 0.0f64, trim_z, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, radius)
+    emit_torus_node(mut b, 50u32, '+', typeo_core.VEC3_ZERO, major, minor)
+    xt_finish(move b)
+}
+
+priv fn tolerant_blend_fixture(variant: u64) -> Vec<u8> {
+    let b = xt_builder_new()
+    let reversed = variant == 2u64
+    let ambiguous = variant == 6u64
+    let dx = match variant {
+        1u64 => 0.002f64,
+        2u64 => -0.002f64,
+        4u64 => 0.004f64,
+        _ => 0.0f64,
+    }
+    let dyz = if variant == 3u64 { 0.001f64 } else { 0.0f64 }
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+    emit_fin(mut b, 12u32, 11u32, 13u32, if ambiguous { 15u32 } else { 14u32 }, 21u32, 0u32, 30u32, 0u32, '+')
+    emit_fin(mut b, 13u32, 11u32, 14u32, 12u32, 22u32, 0u32, 31u32, 0u32, '+')
+    emit_fin(mut b, 14u32, 11u32, if ambiguous { 15u32 } else { 12u32 }, 13u32, 20u32, 0u32, 32u32, 0u32, '+')
+    if ambiguous {
+        emit_fin(mut b, 15u32, 11u32, 12u32, 14u32, 23u32, 0u32, 33u32, 0u32, '+')
+        let (s, c) = (0.5f64 * std.f64.PI + 0.0004f64).sin_cos()
+        emit_point(mut b, 43u32, -0.004f64 * s, 0.004f64 * c, 0.003f64 * c)
+        emit_vertex(mut b, 23u32, 43u32, 3.0e-6f64)
+        emit_edge(mut b, 33u32, 15u32, 60u32, 1.0e-8f64)
+    }
+    emit_point(mut b, 40u32, -0.004f64 + dx / M_TO_MM, dyz / M_TO_MM, dyz / M_TO_MM)
+    emit_point(mut b, 41u32, 0.0f64, -0.004f64, -0.003f64)
+    emit_point(mut b, 42u32, 0.0f64, -0.003f64, -0.004f64)
+    for i in 0u32..3u32 {
+        emit_vertex(mut b, 20u32 + i, 40u32 + i, if i != 0u32 { 1.0e-8f64 } else if variant == 7u64 { 0.0f64 } else { 3.0e-6f64 })
+        emit_edge(mut b, 30u32 + i, 12u32 + i, 60u32 + i, 1.0e-8f64)
+    }
+    emit_contact_ellipse(mut b, 60u32, '+', 0.8f64, 0.6f64, 0.005f64, 0.004f64, false)
+    emit_circle(mut b, 61u32, '+', 0.0f64, -0.003f64, -0.003f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, -1.0f64, 0.0f64, 0.001f64)
+    emit_contact_ellipse(mut b, 62u32, '-', 0.6f64, 0.8f64, 0.005f64, 0.004f64, false)
+    emit_cylinder(mut b, 51u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.004f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_cylinder(mut b, 52u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.004f64, 1.0f64, 0.0f64, 0.0f64)
+    let d = 0.5f64.sqrt()
+    emit_contact_ellipse(mut b, 53u32, '+', d, d, 0.003f64 / d, 0.003f64, reversed)
+    xt_begin_node(mut b, NT_BLENDED_EDGE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    b.w.push_u8('R')
+    for ptr in [51u32, 52u32, 53u32] { xt_ptr(mut b, ptr) }
+    for value in [-0.001f64, -0.001f64, 1.0f64, 1.0f64] { xt_f64(mut b, value) }
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, 0u32)
+    xt_ptr(mut b, if !reversed && variant != 5u64 { 54u32 } else { 0u32 })
+    xt_ptr(mut b, if reversed { 54u32 } else { 0u32 })
+    if variant != 5u64 {
+        emit_limit_node(mut b, 54u32, 'T', [typeo_core.Vec3.new(-0.003f64, 0.0f64, 0.0f64)])
+    }
+    xt_finish(move b)
+}
+
+test "a spindle cap requires a unique pole within its own declared tolerance" {
+    for v in 0u64..10u64 {
+        let m = decode_xt_to_brep(spindle_cap_fixture(v).view_of())?
+        let surface = m.surfaces[m.faces[0].surface.to_u64()]
+        let unresolved = v == 3u64 || v == 5u64 || v == 7u64 || v == 9u64
+        assert (surface is .Torus { .. }) == (v == 4u64)
+        assert (surface is .Revolution { .. }) == (v != 4u64 && !unresolved)
+        assert (surface is .ProceduralApprox { fallback: .None, .. }) == unresolved
+        if unresolved { assert m.diagnostics.warning_count() > 0u64 }
+        assert !m.validate().has_errors()
+    }
+}
+
+priv fn signed_section_width(surface: typeo_core.Surface, u: f64) -> Option<f64> {
+    let (a, _) = eval_core_bspline_surf(surface, u, 0.0f64)?
+    let (b, _) = eval_core_bspline_surf(surface, u, 1.0f64)?
+    let delta = b.sub(a)
+    .Some(delta.y - delta.z)
+}
+
+test "marked rolling-ball tangencies stay at the boundary with tolerant trim vertices" {
+    for v in 0u64..8u64 {
+        let m = decode_xt_to_brep(tolerant_blend_fixture(v).view_of())?
+        let surface = m.surfaces[m.faces[0].surface.to_u64()]
+        if v == 4u64 || v == 6u64 {
+            assert surface is .ProceduralApprox { fallback: .None, .. }
+            continue
+        }
+        let .BSplineSurface { control_points, v_count, .. } = surface else { assert false; return }
+        let n = v_count.to_u64()
+        let row = if v == 2u64 { control_points.len() - n } else { 0u64 }
+        let span = control_points[row].dist(control_points[row + n - 1u64])
+        if v == 5u64 { assert span > 0.1f64; continue }
+        assert span < 1.0e-10f64
+        let .Some(mid) = signed_section_width(surface, 0.5f64) else { assert false; return }
+        for i in 1u64..100u64 {
+            let .Some(width) = signed_section_width(surface, i.to_f64() / 100.0f64) else { assert false; return }
+            assert width * mid > 0.0f64
+        }
+        assert !m.validate().has_errors()
+    }
+}

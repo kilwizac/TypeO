@@ -230,6 +230,7 @@ pub struct BRepModel {
     pub loops: Vec<Loop> = []
     pub edges: Vec<Edge> = []
     pub vertices: Vec<Vertex> = []
+    pub vertex_loop_tolerance: f64 = 0.0f64
     pub surfaces: Vec<Surface> = []
     pub curves_3d: Vec<Curve3D> = []
     pub curves_2d: Vec<Curve2D> = []
@@ -333,6 +334,9 @@ pub fn BRepModel.vertex_overlap(m: BRepModel, other: BRepModel) -> f64 {
 /// errors or warnings found in a [[DiagnosticLog]].
 pub fn BRepModel.validate(m: BRepModel) -> DiagnosticLog {
     let log = DiagnosticLog.new()
+    if !m.vertex_loop_tolerance.is_finite() || m.vertex_loop_tolerance < 0.0f64 {
+        log.error("brep.bad_vertex_loop_tolerance", "invalid vertex-only loop tolerance")
+    }
     let nb = m.bodies.len()
     let ns = m.shells.len()
     let nf = m.faces.len()

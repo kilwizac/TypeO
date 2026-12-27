@@ -510,6 +510,7 @@ priv fn write_obj_pair(
 /// Scales all coordinates, origins, radii, control points, and tolerances in `model` by `factor`.
 pub fn scale_brep_model(mut model: typeo_core.BRepModel, factor: f64) {
     if factor == 1.0f64 || !factor.is_finite() || factor <= 0.0f64 { return }
+    model.vertex_loop_tolerance *= factor
     for v in mut model.vertices {
         v.point = v.point.scale(factor)
         v.tolerance = v.tolerance * factor
@@ -612,9 +613,10 @@ pub fn merge_brep_models(mut dst: typeo_core.BRepModel, move src: typeo_core.BRe
 
     let typeo_core.BRepModel {
         bodies, shells, faces, loops, edges, vertices, surfaces, curves_3d, curves_2d,
-        units_mm: _, diagnostics,
+        vertex_loop_tolerance, units_mm: _, diagnostics,
     } = move src
 
+    dst.vertex_loop_tolerance = std.f64.max(dst.vertex_loop_tolerance, vertex_loop_tolerance)
     for v in move vertices { dst.vertices.push(v) }
     for c2 in move curves_2d { dst.curves_2d.push(move c2) }
     for c3 in move curves_3d {

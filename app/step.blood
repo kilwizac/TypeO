@@ -195,7 +195,8 @@ priv fn exact_diagnostic(d: typeo_core.Diagnostic) -> typeo_core.Diagnostic {
 }
 
 priv fn max_topology_tolerance_mm(model: typeo_core.BRepModel) -> Option<f64> {
-    let peak = 0.0f64
+    let peak = model.vertex_loop_tolerance
+    if !peak.is_finite() || peak < 0.0f64 { return .None }
     for v in model.vertices {
         if !v.tolerance.is_finite() || v.tolerance < 0.0f64 { return .None }
         peak = std.f64.max(peak, v.tolerance)
