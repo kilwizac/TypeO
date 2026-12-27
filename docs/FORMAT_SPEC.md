@@ -451,6 +451,8 @@ Descriptor (16 bytes LE):
 | `4` | `4` | `8` | `2` | `strip_endpoint_counts: [u32 LE]`. `count == Desc0.count`; `val[i] == 2*L_i - 2`. |
 | `5` | `1` | `8` | `2` | `endpoint_flags: [u8]`. Must satisfy `count == 0 || count == E` (matches Desc3 emptiness). |
 
+Check gaps between decoded tables for evidence of an unread face: paired vector arrays followed by the endpoint header, or a vector header preceding endpoint counts and byte flags. Vector arrays alone, even with preceding strip lengths, also occur in other records. Do not count them as missing faces. This is a diagnostic, not a proof of completeness. Indexed slots must also satisfy their explicit face counts.
+
 4. **Triangle Strip Unpacking** (preserves consistent outward winding):
    - Maintain running `base = 0`. For each strip length `L` in `strip_lengths`:
      - For `i` in `0..(L - 2)`:
@@ -482,6 +484,9 @@ Only use a single recognized, nonzero value of each kind. For classic compound f
 
 ### 4.4 Occurrence binding
 
+- When loading a document, select numbered displays by the saved tree slot or configuration manager, then by a unique saved name or a single available slot. Do not pick the first of several when the active choice is unknown. Prefer a matching numbered display over unscoped streams and warn if both exist. The low-level `build_scene` API retains its all-stream behavior for callers supplying their own archive.
+- For legacy filename labels, match only a unique saved path, configuration, virtual flag and revision identity. Repeated placements may share that identity. Report any visible leaf without a mesh, including unexpanded subassemblies. Without an assembly hierarchy, local coordinates are not a verified placement.
+- For an unchanged indexed occurrence, compare the directory stamp to the display's, or directly to the component tree when no display record is available. A conflict is a stale-display warning even if the other two stamps agree.
 - `uoTempAssemblySHDData_c` records carry MFC paths such as `Holder-1@Cell/Pin-4@Holder` and can include component ID, configuration and stamp. Normalize occurrence paths, not basenames. A renamed part needs a unique ID within the same parent in both the display and the tree, an exact nonempty configuration and matching revision evidence. The directory stamp, when present, must agree with the display. Reject any conflicting tree stamp. If the tree lacks a stamp, only an indexed record with an unchanged saved file path and matching directory and display stamps can recover the renamed occurrence. Omit wrong-configuration data and diagnose stale or unmatched records.
 - For version-2 `FaceTessellations/Directory`, bind direct geometry records and aliases to the named chunk, slot, face count and occurrence. Never place an anonymous face table at an arbitrary matching transform. For inline displays, reuse only an unambiguous already-seen model/configuration/stamp mesh. Hierarchical visibility excludes hidden and suppressed branches.
 - `--fill-missing` checks every missing visible leaf and requires a complete rigid hierarchy, no unresolved body replacements, and an allowed local part with the exact configuration and matching revision. Never reuse a local mesh for a virtual occurrence. Use the part display only for a sole active configuration without conflicting stamps. Exact zero-area strip cleanup is allowed when both document and display stamps match the requested revision; the warning still blocks `--strict-mesh`. Otherwise try to regenerate the selected solids. Do not clear a mismatch for an unrelated node.

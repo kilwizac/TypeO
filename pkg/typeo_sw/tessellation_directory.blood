@@ -131,7 +131,8 @@ priv fn decode_tess_chunks(
             let at = offsets[i]
             let face_count = std.bytes.load_u32_le(data, at + 12u64).to_u64()
             let payload = data[at + 16u64..offsets[i + 1u64]]
-            if tess_component_mesh(payload, entries[ri].path, .Some(face_count), material) is .Some(mesh) {
+            let unread = false
+            if tess_component_mesh(payload, entries[ri].path, .Some(face_count), material, mut unread) is .Some(mesh) {
                 entries[ri].mesh = .Some(scene.add_mesh(move mesh))
             } else {
                 diag.push(typeo_core.Diagnostic.warn("sw.tess_face_count", "slot $i does not contain the declared $face_count valid face table(s)").with_stream(chunk.stream.clone()))
@@ -181,10 +182,14 @@ priv fn link_indexed_tessellation(
             unplaced += 1u64
             continue
         }
+        let inst = tree.instances[index.occurrences[node].instance.to_u64()]
+        let previous = stale
         if by_display.get_cloned_str(entry.path) is .Some(i) && i.to_u64() < records.len()
             && records[i.to_u64()].component is .Some(component) {
-            let inst = tree.instances[index.occurrences[node].instance.to_u64()]
             if !tess_check_revision(inst, component, node, mut stale, mut wrong, mut diag) { continue }
+            if previous == stale && component.stamp != entry.stamp { stale += 1u64 }
+        } else if inst.last_modified_stamp is .Some(stamp) && stamp != entry.stamp {
+            stale += 1u64
         }
         if renamed_key {
             pending.push((node, mesh))

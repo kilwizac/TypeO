@@ -243,12 +243,13 @@ priv fn tess_component_mesh(
     path: str,
     expected_faces: Option<u64>,
     material: Option<u32>,
+    mut unread: bool,
 ) -> Option<typeo_core.TriMesh> {
     let mesh = typeo_core.TriMesh.new(path_basename(path))
     mesh.material_index = material
     let at: u64 = 0u64
     while at < bytes.len() {
-        let .Some((face, next)) = next_tess_table(bytes, at, "") else { break }
+        let .Some((face, next)) = next_tess_table(bytes, at, "", mut unread) else { break }
         at = next
         if mesh.vertex_count() + face.vertex_count() > TESS_MAX_ELEMENTS { return .None }
         let base = mesh.vertex_count().to_u32()
@@ -263,7 +264,7 @@ priv fn tess_component_mesh(
     }
     if mesh.face_spans.is_empty() { return .None }
     if expected_faces is .Some(n) {
-        if mesh.face_spans.len() != n { return .None }
+        if unread || mesh.face_spans.len() != n { return .None }
     }
     .Some(mesh)
 }
@@ -306,7 +307,7 @@ priv fn tess_check_revision(
 
 priv fn tess_report_revision(stale: u64, wrong: u64, renamed: u64, mut diag: typeo_core.DiagnosticLog) {
     if stale > 0u64 {
-        diag.warn("sw.tess_revision_mismatch", "$stale display record(s) have a different revision stamp than the assembly tree; geometry may be out of date")
+        diag.warn("sw.tess_revision_mismatch", "$stale display record(s) have conflicting revision stamps; geometry may be out of date")
     }
     if wrong > 64u64 {
         diag.warn("sw.tess_configuration_mismatch", "omitted ${wrong - 64u64} additional display record(s) saved for a different configuration")
@@ -331,6 +332,7 @@ priv fn link_inline_tessellation(
     let renamed = 0u64
     let stale = 0u64
     let wrong = 0u64
+    let unread = false
     for i in 0..records.len() {
         let rec = records[i]
         if rec.path.is_empty() { continue }
@@ -367,7 +369,7 @@ priv fn link_inline_tessellation(
         if !tess_check_revision(inst, component, ni, mut stale, mut wrong, mut diag) { continue }
         let model = "${inst.model_ref.len()}:${inst.model_ref}${component.stamp}:${inst.config_name}"
         let reusable = !inst.model_ref.is_empty() && inst.config_name == component.config
-        if tess_component_mesh(bytes, rec.path, .None, material) is .Some(mesh) {
+        if tess_component_mesh(bytes, rec.path, .None, material, mut unread) is .Some(mesh) {
             let mesh_id = scene.add_mesh(move mesh)
             scene.nodes[ni].mesh_indices.push(mesh_id)
             if reusable {
@@ -384,6 +386,9 @@ priv fn link_inline_tessellation(
     if unplaced > 0u64 {
         diag.warn("sw.tess_unmatched_occurrence", "omitted $unplaced display record(s) without a unique occurrence matching the saved identity, configuration and revision")
     }
+    if unread {
+        diag.warn("sw.tess_partial_display", "unread inline face table; saved assembly display may be incomplete")
+    }
     tess_report_revision(stale, wrong, renamed, mut diag)
 }
 
@@ -392,7 +397,7 @@ priv fn build_assembly_cache(
     tree: AssemblyTree,
     mut scene: typeo_core.SceneIR,
     mut diag: typeo_core.DiagnosticLog,
-) -> (Vec<u32>, bool) {
+) -> (Vec<u32>, Vec<TessOccurrence>, bool) {
     let index = TessSceneIndex {
         by_path: sw_secure_map(),
         by_component: sw_secure_map(),
@@ -421,17 +426,19 @@ priv fn build_assembly_cache(
     } else {
         false
     }
-    if linked {
-        let missing: u64 = 0u64
-        for ni in 0..index.occurrences.len() {
-            let occ = index.occurrences[ni]
-            if !occ.visible || !scene.nodes[ni].mesh_indices.is_empty() { continue }
-            let inst = tree.instances[occ.instance.to_u64()]
-            if typeo_core.str_ends_with_ascii_ci(inst.file_path, ".sldprt") { missing += 1u64 }
-        }
-        if missing > 0u64 {
-            diag.warn("sw.tess_missing_component", "$missing visible part occurrence(s) lack a matched display mesh; assembly geometry is incomplete")
-        }
+    (move roots, move index.occurrences, linked)
+}
+
+priv fn report_missing_displays(
+    tree: AssemblyTree, occurrences: [TessOccurrence], scene: typeo_core.SceneIR, mut diag: typeo_core.DiagnosticLog,
+) {
+    let missing: u64 = 0u64
+    for ni in 0..occurrences.len() {
+        let occ = occurrences[ni]
+        if !occ.visible || !scene.nodes[ni].mesh_indices.is_empty() { continue }
+        if tree.instances[occ.instance.to_u64()].children.is_empty() { missing += 1u64 }
     }
-    (move roots, linked)
+    if missing > 0u64 {
+        diag.warn("sw.tess_missing_component", "$missing visible leaf occurrence(s) lack a matched display mesh; assembly geometry is incomplete")
+    }
 }

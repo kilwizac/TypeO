@@ -86,6 +86,12 @@ priv fn verify_assembly_bodies(
     let display_diag = typeo_core.DiagnosticLog.new()
     let scene = typeo_sw.build_scene(extra, [], .Some(tree), tree.top_file_path, mut display_diag, true)
     if display_diag.has_errors() || display_diag.warning_count() > 0u64 {
+        for d in display_diag.entries_view() {
+            if d.code == "sw.tess_revision_mismatch" {
+                diag.error("assembly.revision_mismatch", "edited occurrence display and saved component revisions disagree")
+                return []
+            }
+        }
         diag.error("assembly.attachment_display", "could not verify edited occurrences against the saved display data")
         return []
     }

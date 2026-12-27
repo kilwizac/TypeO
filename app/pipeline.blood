@@ -1198,7 +1198,8 @@ priv fn mesh_diagnostics_ok(
             || d.code == "sw.tess_occurrence_tree_invalid" || d.code == "sw.tess_configuration_mismatch"
             || d.code == "sw.tess_directory_invalid" || d.code == "sw.tess_chunk_invalid"
             || d.code == "sw.tess_chunk_missing" || d.code == "sw.tess_face_count"
-            || d.code == "sw.tess_alias_invalid" || d.code == "sw.asm_cycle" { return false }
+            || d.code == "sw.tess_alias_invalid" || d.code == "sw.tess_partial_display"
+            || d.code == "sw.tess_mixed_displays" || d.code == "sw.asm_cycle" { return false }
         if strict && (d.code.starts_with("sw.tess_") || d.code == "sw.configuration_needs_update" || d.code == "step.saved_part_needs_update"
             || d.code.starts_with("modern.") || d.code.starts_with("cfb.")) { return false }
     }

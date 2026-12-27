@@ -12,6 +12,7 @@ pub const TESS_MAX_INFLATE: u64 = 134_217_728u64
 
 priv const TESS_CLASS_MARKER: [u8; 20] = b"uoTempFaceTessData_c"
 priv const TESS_STRIPS: [u8; 12] = b"\x04\x00\x00\x00\x08\x00\x00\x00\x02\x00\x00\x00"
+priv const TESS_VECTORS: [u8; 12] = b"\x0C\x00\x00\x00\x64\x00\x00\x00\x02\x00\x00\x00"
 
 /// One validated 16-byte `uoTempFaceTessData_c` array descriptor header.
 @derive(Copy, Eq, Show)
@@ -214,6 +215,7 @@ pub fn decode_face_tess_tables(
         scan = pos + 20u64
     }
 
+    let unread = false
     if !markers.is_empty() {
         for mi in 0..markers.len() {
             let mpos = markers[mi]
@@ -223,41 +225,68 @@ pub fn decode_face_tess_tables(
             let label = find_preceding_mfc_label(data, label_from, mpos)
             let mesh_name = if label.is_empty() { "tess_${mi}" } else { label }
 
-            scan_tess_tables(data[seg_start..seg_end], mesh_name, false, mut meshes)
+            scan_tess_tables(data[seg_start..seg_end], mesh_name, false, mut meshes, mut unread)
         }
-        return meshes
+    } else {
+        let base_label = path_stem(stream_name)
+        let prefix = if base_label.is_empty() { "tess" } else { base_label }
+        scan_tess_tables(data, prefix, true, mut meshes, mut unread)
     }
-
-    // Direct 6-descriptor table scan without class marker prefix (e.g. SW 2024 assembly
-    // headerless `FaceTessellations/*` streams).
-    let base_label = path_stem(stream_name)
-    let prefix = if base_label.is_empty() { "tess" } else { base_label }
-    scan_tess_tables(data, prefix, true, mut meshes)
-    let _ = diag
+    if unread {
+        diag.push(typeo_core.Diagnostic.warn("sw.tess_partial_display", "unread face table; saved display may be incomplete")
+            .with_stream(stream_name.clone()))
+    }
     meshes
 }
 
-priv fn scan_tess_tables(data: [u8], label: str, numbered: bool, mut meshes: Vec<typeo_core.TriMesh>) {
+priv fn scan_tess_tables(data: [u8], label: str, numbered: bool, mut meshes: Vec<typeo_core.TriMesh>, mut unread: bool) {
     let at: u64 = 0u64
     while at < data.len() {
-        let .Some((mesh, next)) = next_tess_table(data, at, label) else { break }
+        let .Some((mesh, next)) = next_tess_table(data, at, label, mut unread) else { break }
         if numbered { mesh.name = "${label}_${meshes.len()}" }
         meshes.push(move mesh)
         at = next
     }
 }
 
-priv fn next_tess_table(data: [u8], start: u64, label: str) -> Option<(typeo_core.TriMesh, u64)> {
+priv fn unread_face_table(data: [u8]) -> bool {
+    let n = data.len()
+    let first = data.find(0u64, n, TESS_VECTORS)
+    if first >= n { return false }
+    let at = first
+    while at < n {
+        let pos = data.find(at, n, TESS_VECTORS)
+        if pos >= n { break }
+        at = pos + 12u64
+        let .Some(points) = read_tess_desc(data, pos, 12u32, 100u32) else { continue }
+        let .Some(normals) = read_tess_desc(data, points.payload_end, 12u32, 100u32) else { continue }
+        if points.count > 0u32 && n - normals.payload_end >= 12u64
+            && data[normals.payload_end..normals.payload_end + 12u64].eq(TESS_STRIPS) { return true }
+    }
+    at = first + 12u64
+    while at < n {
+        let pos = data.find(at, n, TESS_STRIPS)
+        if pos >= n { break }
+        at = pos + 12u64
+        let .Some(endpoints) = read_tess_desc(data, pos, 4u32, 8u32) else { continue }
+        if endpoints.count > 0u32 && read_tess_desc(data, endpoints.payload_end, 1u32, 8u32) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn next_tess_table(data: [u8], start: u64, label: str, mut unread: bool) -> Option<(typeo_core.TriMesh, u64)> {
     let n = data.len()
     let p = start
     while p < n && n - p >= 96u64 {
         let cand = data.find(p, n, TESS_STRIPS)
         if cand >= n || n - cand < 96u64 { break }
         if try_decode_six_desc_table(data, cand, label) is .Some((mesh, next_off)) {
+            if !unread && cand > start && unread_face_table(data[start..cand]) { unread = true }
             return .Some((move mesh, next_off))
         }
         p = cand + 1u64
     }
+    if !unread && unread_face_table(data[start..n]) { unread = true }
     .None
 }
 
@@ -521,8 +550,15 @@ priv fn collect_mesh_stream(
     }
 }
 
+@derive(Copy)
+priv enum DisplayScope {
+    All
+    Active { slot: Option<u32> }
+}
+
 priv fn collect_mesh_streams(
     archive: typeo_core.ContainerArchive,
+    scope: DisplayScope,
     mut scene: typeo_core.SceneIR,
     mut diag: typeo_core.DiagnosticLog,
 ) {
@@ -541,13 +577,14 @@ priv fn collect_mesh_streams(
         "DisplayLists",
     ]
 
-    for p in priority_paths {
-        collect_mesh_stream(archive, p, mut visited_streams, mut scratch, mut scene, mut diag)
-    }
-
     // Also sweep config-prefixed DisplayLists / Tessellation streams and headerless SW 2024
     // `FaceTessellations/*` streams (excluding `FaceTessellations/Directory`).
-    for entry in archive.entries_view() {
+    let omitted = false
+    let shared: Vec<u64> = []
+    let slotted: Vec<u64> = []
+    let entries = archive.entries_view()
+    for i in 0..entries.len() {
+        let entry = entries[i]
         let is_face_tess_child = (typeo_core.str_starts_with_ascii_ci(entry.path, "facetessellations/")
             || typeo_core.str_contains_ascii_ci(entry.path, "/facetessellations/"))
             && !typeo_core.str_ends_with_ascii_ci(entry.path, "/directory")
@@ -557,15 +594,41 @@ priv fn collect_mesh_streams(
             || typeo_core.str_ends_with_ascii_ci(entry.path, "tessellation")) {
             continue
         }
-        collect_mesh_stream(archive, entry.path, mut visited_streams, mut scratch, mut scene, mut diag)
+        if scope is .Active { slot } && parse_config_index_from_path(entry.path) is .Some(index) {
+            if slot != .Some(index) {
+                omitted = true
+                continue
+            }
+            slotted.push(i)
+        } else {
+            shared.push(i)
+        }
+    }
+    if slotted.is_empty() {
+        for p in priority_paths {
+            collect_mesh_stream(archive, p, mut visited_streams, mut scratch, mut scene, mut diag)
+        }
+    } else if !shared.is_empty() {
+        diag.warn("sw.tess_mixed_displays", "using the active configuration's display without potentially overlapping shared streams")
+    }
+    let selected = if slotted.is_empty() { move shared } else { move slotted }
+    for i in selected {
+        collect_mesh_stream(archive, entries[i].path, mut visited_streams, mut scratch, mut scene, mut diag)
+    }
+    if omitted && scope is .Active { slot: .None } {
+        diag.warn("sw.tess_configuration_mismatch", "omitted configuration-specific displays because the active slot is unknown")
+    } else if omitted && scene.meshes.is_empty() {
+        diag.warn("sw.tess_configuration_omitted", "only inactive configurations had saved displays")
     }
 }
 
-priv fn attach_named_meshes(mut scene: typeo_core.SceneIR) -> Vec<u32> {
+priv fn attach_named_meshes(
+    tree: AssemblyTree, occurrences: [TessOccurrence], mut scene: typeo_core.SceneIR, mut diag: typeo_core.DiagnosticLog,
+) -> Vec<u32> {
     let mesh_name_map: std.SecureMap<str, u64> = sw_secure_map()
     let groups: Vec<Vec<u32>> = []
     for i in 0..scene.meshes.len() {
-        let k = typeo_core.ascii_lower(scene.meshes[i].name)
+        let k = std.text.lower(scene.meshes[i].name)
         if k.is_empty() { continue }
         if mesh_name_map.get_cloned_str(k) is .Some(group) {
             groups[group].push(i.to_u32())
@@ -574,19 +637,40 @@ priv fn attach_named_meshes(mut scene: typeo_core.SceneIR) -> Vec<u32> {
             groups.push([i.to_u32()])
         }
     }
-    let attached: Vec<bool> = Vec.filled(scene.meshes.len(), false)
-    for ni in 0..scene.nodes.len() {
-        let .Some(path) = scene.nodes[ni].part_path else { continue }
-        let key = typeo_core.ascii_lower(path_stem(path))
+    let identities: Vec<Option<str>> = Vec.filled(groups.len(), .None)
+    let ambiguous = Vec.filled(groups.len(), false)
+    let matches: Vec<(u64, u64)> = []
+    for ni in 0..occurrences.len() {
+        let inst = tree.instances[occurrences[ni].instance.to_u64()]
+        if inst.file_path.is_empty() || !inst.children.is_empty() { continue }
+        let key = std.text.lower(path_stem(inst.file_path))
         let .Some(group) = mesh_name_map.get_cloned_str(key) else { continue }
+        let path = std.text.lower(inst.file_path.replace("\\", "/"))
+        let identity = "${path.len()}:$path${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+        if identities[group] is .Some(previous) && previous != identity { ambiguous[group] = true }
+        identities[group] = .Some(move identity)
+        matches.push((ni, group))
+    }
+    let claimed = Vec.filled(scene.meshes.len(), false)
+    for (ni, group) in matches {
+        if ambiguous[group] { continue }
         for mi in groups[group] {
             scene.nodes[ni].mesh_indices.push(mi)
-            attached[mi.to_u64()] = true
+            claimed[mi.to_u64()] = true
         }
     }
+    let omitted = 0u64
+    for group in 0..groups.len() {
+        if !ambiguous[group] { continue }
+        omitted += groups[group].len()
+        for mi in groups[group] { claimed[mi.to_u64()] = true }
+    }
+    if omitted > 0u64 {
+        diag.warn("sw.tess_ambiguous_label", "omitted $omitted cached mesh(es) whose labels match different component identities")
+    }
     let unplaced: Vec<u32> = []
-    for i in 0..attached.len() {
-        if !attached[i] { unplaced.push(i.to_u32()) }
+    for i in 0..claimed.len() {
+        if !claimed[i] { unplaced.push(i.to_u32()) }
     }
     unplaced
 }
@@ -601,25 +685,38 @@ pub fn build_scene(
     mut diag: typeo_core.DiagnosticLog,
     require_occurrence_links: bool = false,
 ) -> typeo_core.SceneIR {
+    build_selected_scene(archive, materials, tree_opt, root_name, mut diag, require_occurrence_links, .All)
+}
+
+priv fn build_selected_scene(
+    archive: typeo_core.ContainerArchive,
+    materials: [typeo_core.MaterialInfo],
+    tree_opt: Option<view AssemblyTree>,
+    root_name: str,
+    mut diag: typeo_core.DiagnosticLog,
+    require_occurrence_links: bool,
+    scope: DisplayScope,
+) -> typeo_core.SceneIR {
     let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
     for mat in materials {
         let _ = scene.add_material(mat.clone())
     }
 
     if tree_opt is .Some(tree) {
-        let (child_roots, linked) = build_assembly_cache(archive, tree, mut scene, mut diag)
+        let (child_roots, occurrences, linked) = build_assembly_cache(archive, tree, mut scene, mut diag)
         let unplaced: Vec<u32> = []
         if !linked {
             if require_occurrence_links {
                 diag.error("sw.tess_occurrence_links_required", "no numbered occurrence links in the display cache")
                 return scene
             }
-            collect_mesh_streams(archive, mut scene, mut diag)
-            unplaced = attach_named_meshes(mut scene)
+            collect_mesh_streams(archive, scope, mut scene, mut diag)
+            unplaced = attach_named_meshes(tree, occurrences.view_of(), mut scene, mut diag)
             if !unplaced.is_empty() {
                 diag.warn("sw.tess_unplaced", "${unplaced.len()} cached mesh(es) have no component association; retaining local coordinates on the assembly root")
             }
         }
+        if linked || !scene.meshes.is_empty() { report_missing_displays(tree, occurrences.view_of(), scene, mut diag) }
         let top = typeo_core.SceneNode {
             name: root_name.clone(),
             config_name: if tree.active_config_name.is_empty() { .None } else { .Some(tree.active_config_name.clone()) },
@@ -629,11 +726,12 @@ pub fn build_scene(
         let top_id = scene.add_node(move top)
         scene.add_root(top_id)
     } else {
-        collect_mesh_streams(archive, mut scene, mut diag)
+        collect_mesh_streams(archive, scope, mut scene, mut diag)
     }
     if tree_opt is .None && !scene.meshes.is_empty() {
         let display = archive.get_bytes_ci("Contents/DisplayLists") ?? b""
-        if archive.contains_ci("FaceTessellations/Directory") || display.find(0u64, display.len(), TESS_SHD_CLASS) < display.len() {
+        if typeo_core.SwFileKind.from_path(root_name) is .Assembly || archive.contains_ci("FaceTessellations/Directory")
+            || display.find(0u64, display.len(), TESS_SHD_CLASS) < display.len() {
             diag.warn("sw.tess_unplaced", "cached assembly lacks an occurrence hierarchy; retaining local coordinates only")
         }
         let all_ids: Vec<u32> = []

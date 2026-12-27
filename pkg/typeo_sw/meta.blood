@@ -367,11 +367,18 @@ pub fn extract_thumbnail(
     mut diag: typeo_core.DiagnosticLog,
     allow_sheet_fallback: bool = true,
 ) -> Option<typeo_core.Thumbnail> {
-    let candidates: Vec<str> = [
-        "Config-${active_config_idx}-PreviewPNG",
-        "Contents/Config-${active_config_idx}-PreviewPNG",
-        "PreviewPNG",
-    ]
+    extract_selected_thumbnail(archive, .Some(active_config_idx), mut diag, allow_sheet_fallback)
+}
+
+priv fn extract_selected_thumbnail(
+    archive: typeo_core.ContainerArchive, slot: Option<u32>, mut diag: typeo_core.DiagnosticLog, allow_sheet_fallback: bool,
+) -> Option<typeo_core.Thumbnail> {
+    let candidates: Vec<str> = []
+    if slot is .Some(index) {
+        candidates.push("Config-${index}-PreviewPNG")
+        candidates.push("Contents/Config-${index}-PreviewPNG")
+    }
+    candidates.push("PreviewPNG")
     if allow_sheet_fallback { candidates.push("Images/Sheet_0") }
     for path in candidates {
         if archive.get_bytes_ci(path) is .Some(raw) {
@@ -384,7 +391,7 @@ pub fn extract_thumbnail(
     for entry in archive.entries_view() {
         if typeo_core.ascii_lower(entry.path).ends_with("previewpng") {
             if typeo_core.str_contains_ascii_ci(entry.path, "config-")
-                && parse_config_index_from_path(entry.path) != .Some(active_config_idx) { continue }
+                && (slot.is_none() || parse_config_index_from_path(entry.path) != slot) { continue }
             if archive.get_bytes(entry.path) is .Some(raw) {
                 if slice_embedded_png(raw, entry.path, mut diag) is .Some(png_bytes) {
                     return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Png, bytes: move png_bytes })
@@ -1009,6 +1016,16 @@ pub fn discover_configurations(
     info_config_name: Option<str>,
     mut diag: typeo_core.DiagnosticLog,
 ) -> (Vec<ConfigInfo>, Vec<typeo_core.CustomProperty>, Option<str>) {
+    let (configs, properties, active, _) = discover_configuration_slots(archive, comp_configs, info_config_name, mut diag)
+    (move configs, move properties, move active)
+}
+
+priv fn discover_configuration_slots(
+    archive: typeo_core.ContainerArchive,
+    comp_configs: [(u32, str)],
+    info_config_name: Option<str>,
+    mut diag: typeo_core.DiagnosticLog,
+) -> (Vec<ConfigInfo>, Vec<typeo_core.CustomProperty>, Option<str>, Option<u32>) {
     let indices: Vec<u32> = []
     let names: std.SecureMap<u32, str> = config_slot_map()
     let sources: std.SecureMap<u32, u32> = config_slot_map()
@@ -1040,7 +1057,7 @@ pub fn discover_configurations(
     indices.dedup()
     if indices.len() > 65_535u64 {
         diag.error("sw.configuration_limit", "too many distinct configuration slots")
-        return ([], [], .None)
+        return ([], [], .None, .None)
     }
     if indices.is_empty() { indices.push(0u32) }
     let configs: Vec<ConfigInfo> = []
@@ -1089,7 +1106,7 @@ pub fn discover_configurations(
         }
         if resolved.len() > 4096u64 || resolved.len() > cfg_text_left / (cfg_props.len() + 1u64) {
             diag.error("sw.configuration_limit", "configuration name or expanded property text exceeds the document limit")
-            return ([], [], .None)
+            return ([], [], .None, .None)
         }
         cfg_text_left -= resolved.len() * (cfg_props.len() + 1u64)
         let properties: std.SecureMap<str, u64> = sw_secure_map()
@@ -1106,19 +1123,22 @@ pub fn discover_configurations(
         configs.push(ConfigInfo { index: idx, name: move resolved, source_index: src_idx })
     }
 
-    let header_active: Option<str> = for h in headers {
-        if h.active { break .Some(h.name.clone()) }
-    } else {
-        .None
+    for h in headers {
+        if h.active {
+            return (move configs, move all_cfg_props, .Some(h.name.clone()), .Some(h.index))
+        }
     }
-    let active: Option<str> = if header_active is .Some(nm) {
-        .Some(nm.clone())
-    } else if info_config_name is .Some(nm) {
-        .Some(nm.clone())
-    } else if !configs.is_empty() {
+    let slot: Option<u32> = .None
+    let active: Option<str> = if info_config_name is .Some(name) {
+        for cfg in configs {
+            if cfg.name != name { continue }
+            if slot.is_some() { slot = .None; break }
+            slot = .Some(cfg.index)
+        }
+        .Some(name.clone())
+    } else {
+        if configs.len() == 1u64 { slot = .Some(configs[0].index) }
         .Some(configs[0].name.clone())
-    } else {
-        .None
     }
-    (configs, all_cfg_props, active)
+    (move configs, move all_cfg_props, move active, slot)
 }

@@ -1,0 +1,78 @@
+namespace typeo
+
+test "display export selects the active saved slot rather than stacking configurations" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let w = std.bytes.Writer.new()
+        w.push_bytes(exchange_part())
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-0/DisplayLists", e2e_build_face_tess("Short.SLDPRT").view_of())
+        let partial = w.into_vec()
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let out = std.path.OsPath.from_str("saved.stl")
+        let strict = ExchangeSelection { strict_mesh: true }
+        std.sys.Fs.write_os(file, partial)?
+        std.sys.Fs.write_os(out, b"prior")?
+        assert run_convert(file, .Stl, out, false, .None, .None, strict) == 1u8
+        assert std.sys.Fs.read_text("saved.stl")? == "prior"
+        assert run_convert(file, .Stl, out, false, .None, .None) == 0u8
+        assert std.bytes.load_u32_le(std.sys.Fs.read("saved.stl")?.view_of(), 80u64) == 12u32
+        let both = std.bytes.Writer.new()
+        both.push_bytes(partial.view_of())
+        e2e_push_modern_chunk(mut both, 3u8, "Config-1/DisplayLists", e2e_build_face_tess("Long.SLDPRT").view_of())
+        let full = both.into_vec()
+        let loaded = load_sw_from_bytes(full.view_of(), "Pin.SLDPRT")?
+        assert loaded.doc.scene.meshes.len() == 1u64 && loaded.doc.scene.meshes[0].name == "Long"
+        std.sys.Fs.write_os(file, full)?
+        assert run_convert(file, .Stl, out, false, .None, .None, strict) == 0u8
+        assert std.bytes.load_u32_le(std.sys.Fs.read("saved.stl")?.view_of(), 80u64) == 3u32
+    }
+}
+
+test "several display slots with no saved active choice cannot be treated as a single part" {
+    let doc = exchange_document([
+        ("Config-0/DisplayLists", e2e_build_face_tess("Short.SLDPRT")),
+        ("Config-1/DisplayLists", e2e_build_face_tess("Long.SLDPRT")),
+    ])
+    let loaded = load_sw_from_bytes(doc.view_of(), "Pin.SLDPRT")?
+    assert loaded.doc.scene.meshes.is_empty()
+    assert loaded.doc.diagnostics.warning_count() > 0u64
+}
+
+test "an active display wins over an unscoped copy without duplicating triangles" {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(exchange_part())
+    e2e_push_modern_chunk(mut w, 3u8, "Contents/DisplayLists", e2e_build_face_tess("Unknown.SLDPRT").view_of())
+    e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-1/DisplayLists", e2e_build_face_tess("Long.SLDPRT").view_of())
+    let data = w.into_vec()
+    let loaded = load_sw_from_bytes(data.view_of(), "Pin.SLDPRT")?
+    assert loaded.doc.scene.meshes.len() == 1u64 && loaded.doc.scene.meshes[0].name == "Long"
+    assert !mesh_diagnostics_ok(loaded.doc.diagnostics, true, false)
+}
+
+test "an unknown active slot never turns the first numbered thumbnail into a saved choice" {
+    let data = exchange_document([
+        ("Config-0-PreviewPNG", sheet_png(1u8)),
+        ("Config-1-PreviewPNG", sheet_png(2u8)),
+    ])
+    let loaded = load_sw_from_bytes(data.view_of(), "Pin.SLDPRT")?
+    assert loaded.doc.thumbnail.is_none()
+}
+
+test "a partial saved display cannot be passed off as a complete strict or 3MF export" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let good = e2e_build_face_tess("Pin.SLDPRT")
+        let bad = good.clone()
+        bad[bad.len() - 30u64] = 99u8
+        let mixed = good.clone()
+        mixed.append_move(move bad)
+        let source = exchange_document([("Contents/DisplayLists", move mixed)])
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let out = std.path.OsPath.from_str("old")
+        std.sys.Fs.write_os(file, source)?
+        std.sys.Fs.write_os(out, b"prior")?
+        assert run_convert(file, .Stl, out, false, .None, .None, ExchangeSelection { strict_mesh: true }) == 1u8
+        assert run_convert(file, .ThreeMf, out, false, .None, .None) == 1u8
+        assert std.sys.Fs.read_text("old")? == "prior"
+        assert run_convert(file, .Glb, out, false, .None, .None) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.tess_partial_display")
+    }
+}

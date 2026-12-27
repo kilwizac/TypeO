@@ -1,0 +1,71 @@
+namespace typeo_sw
+
+test "an indexed display stamp cannot hide behind a matching occurrence name or display record" {
+    for with_record in [false, true] {
+        let dir = tess_fixture_directory(1u32)
+        tess_fixture_row(mut dir, "Pin-1@Top", 7u64, 0u64, 0u32)
+        let slots = std.bytes.Writer.new()
+        tess_fixture_slot(mut slots, 0u32, 7u64, 2u32)
+        let archive = tess_fixture_archive(move dir, move slots)
+        if with_record {
+            let display = std.bytes.Writer.new()
+            tess_fixture_display(mut display, "Pin-1@Top", 31u32, "A", 110u32)
+            archive.add_stream("Contents/DisplayLists", display.into_vec(), false)
+        }
+        let tree = tess_fixture_tree()
+        tree.instances[1].suppressed = true
+        tree.instances[0].last_modified_stamp = .Some(110u32)
+        let diag = typeo_core.DiagnosticLog.new()
+        let scene = build_scene(archive, [], .Some(tree), "Top", mut diag)
+        assert scene.nodes[0].mesh_indices.len() == 1u64
+        assert tess_has_diag(diag, "sw.tess_revision_mismatch")
+    }
+}
+
+test "legacy display labels never overlay different paths, revisions or configurations" {
+    let archive = typeo_core.ContainerArchive.new(.ModernSw)
+    let raw = build_synthetic_face_tess("Pin.SLDPRT")
+    raw.append_move(build_synthetic_face_tess("Pin.SLDPRT"))
+    archive.add_stream("FaceTessellations", move raw, false)
+    for mode in 0..5u64 {
+        let tree = tess_fixture_tree()
+        if mode == 0u64 { tree.instances[1].config_name = "B" }
+        if mode == 1u64 { tree.instances[1].file_path = "Right/Pin.SLDPRT" }
+        if mode == 2u64 {
+            tree.instances[0].file_path = "C:\\Parts\\Pin.SLDPRT"
+            tree.instances[1].file_path = "D:\\Parts\\Pin.SLDPRT"
+        }
+        if mode == 3u64 { tree.instances[1].last_modified_stamp = .Some(123u32) }
+        if mode == 4u64 { tree.instances[1].virtual_component = true }
+        let diag = typeo_core.DiagnosticLog.new()
+        let scene = build_scene(archive, [], .Some(tree), "Top", mut diag)
+        assert scene.nodes[0].mesh_indices.is_empty() && scene.nodes[1].mesh_indices.is_empty()
+        assert scene.nodes[scene.root_nodes[0].to_u64()].mesh_indices.is_empty()
+        assert tess_has_diag(diag, "sw.tess_missing_component")
+    }
+}
+
+test "legacy displays report missing visible leaves but not hidden or suppressed ones" {
+    let archive = typeo_core.ContainerArchive.new(.ModernSw)
+    archive.add_stream("FaceTessellations", build_synthetic_face_tess("Pin.SLDPRT"), false)
+    for missing in ["Arm.SLDPRT", "Sub.SLDASM", ""] {
+        let tree = tess_fixture_tree()
+        tree.instances[1].file_path = missing.clone()
+        for mode in 0..3u64 {
+            tree.instances[1].hidden = mode == 1u64
+            tree.instances[1].suppressed = mode == 2u64
+            let diag = typeo_core.DiagnosticLog.new()
+            let _ = build_scene(archive, [], .Some(tree), "Top", mut diag)
+            assert tess_has_diag(diag, "sw.tess_missing_component") == (mode == 0u64)
+        }
+    }
+}
+
+test "an assembly with only local face labels cannot claim to have placed its meshes" {
+    let archive = typeo_core.ContainerArchive.new(.ModernSw)
+    archive.add_stream("FaceTessellations", build_synthetic_face_tess("Pin.SLDPRT"), false)
+    let assembly = parse_document(archive, [], "Top.SLDASM")
+    assert tess_has_diag(assembly.diagnostics, "sw.tess_unplaced")
+    let part = parse_document(archive, [], "Pin.SLDPRT")
+    assert !tess_has_diag(part.diagnostics, "sw.tess_unplaced")
+}
