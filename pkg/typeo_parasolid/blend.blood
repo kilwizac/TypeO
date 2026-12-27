@@ -1070,7 +1070,7 @@ priv fn BlendSection.dup(s: BlendSection) -> BlendSection {
     BlendSection { c: s.c, dc: s.dc, p0: s.p0, p1: s.p1, r_err: s.r_err }
 }
 
-/// Continue a clamped spline contact in its tangent plane only when the plane is a radius away.
+/// Continue a clamped spline contact when the tangent plane gives a consistent radius.
 /// Retain the original distance error so extending a contact cannot make a rejected blend pass.
 priv fn blend_section_contact(
     cache: BlendCache,
@@ -1080,8 +1080,11 @@ priv fn blend_section_contact(
     r_mm: f64,
 ) -> (typeo_core.Vec3, f64) {
     let err = (q.distance - r_mm).abs()
-    let normal_err = (q.signed_distance.abs() - r_mm).abs()
-    if normal_err <= BLEND_FIT_TOL_MM && cache.surfs.get_view(surface) is .Some(se) {
+    let normal_distance = q.signed_distance.abs()
+    let normal_err = (normal_distance - r_mm).abs()
+    let bracketed = normal_distance <= r_mm && r_mm <= q.distance
+        && err <= 0.05f64 * r_mm && normal_err <= err + BLEND_FIT_TOL_MM
+    if (normal_err <= BLEND_FIT_TOL_MM || bracketed) && cache.surfs.get_view(surface) is .Some(se) {
         if se.geom is .BSpline { surf, .. } && bspline_at_boundary(surf, q.u, q.v) {
             return (c.sub(q.normal.scale(q.signed_distance)), std.f64.max(err, normal_err))
         }

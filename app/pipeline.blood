@@ -771,12 +771,11 @@ priv fn selected_blobs(
     indices
 }
 
-/// At or above this shared-vertex fraction, an imported body is an earlier state of a partition body.
+/// Shared-vertex fallback for imported bodies without saved directory state.
 priv const SUPERSEDED_OVERLAP: f64 = 0.5f64
 
-/// Decodes the bodies of the active or explicitly selected configuration into one [[typeo_core.BRepModel]]. An imported
-/// body that later features edited is stored twice, so its original is left out. Fails if any blob
-/// cannot be decoded, because the remaining bodies would not be the whole part.
+/// Decodes the current bodies of the active or explicitly selected configuration into one [[typeo_core.BRepModel]].
+/// Fails if a selected body cannot be decoded, because the remaining bodies would not be the whole part.
 pub fn decode_active_configuration(
     doc: typeo_sw.SwDocument,
     mut diag: typeo_core.DiagnosticLog,
@@ -792,38 +791,46 @@ priv fn decode_blobs(
     mut diag: typeo_core.DiagnosticLog,
 ) -> typeo_core.BRepModel fails { typeo_core.ParseError } {
     let partition = typeo_core.BRepModel.new(true)
-    let imported: Vec<typeo_core.BRepModel> = []
-    let imported_names: Vec<str> = []
+    let imported: Vec<(u64, typeo_core.BRepModel)> = []
+    let check_overlap = false
     for i in indices {
-        let src_name = doc.parasolid_blobs[i].source_stream.clone()
+        let blob = doc.parasolid_blobs[i]
+        if blob.local_body_active is .Some(false) {
+            diag.push(typeo_core.Diagnostic.info(
+                "parasolid.imported_body_inactive", "left out an inactive imported body from the saved configuration",
+            ).with_stream(blob.source_stream.clone()))
+            continue
+        }
         let decoded = try {
-            typeo_parasolid.decode_xt_to_brep(doc.parasolid_blobs[i].bytes.view_of())?
+            typeo_parasolid.decode_xt_to_brep(blob.bytes.view_of())?
         } catch {
             e => {
                 diag.push(
                     typeo_core.Diagnostic.error(
                         "parasolid.decode_failed",
                         "failed to decode Parasolid blob: ${std.text.show(e)}",
-                    ).with_stream(src_name),
+                    ).with_stream(blob.source_stream.clone()),
                 )
                 fail e
             },
         }
-        if typeo_core.str_ends_with_ascii_ci(src_name, "localbodies") {
-            imported.push(move decoded)
-            imported_names.push(move src_name)
+        if typeo_core.str_ends_with_ascii_ci(blob.source_stream, "localbodies") {
+            if blob.local_body_active is .None { check_overlap = true }
+            imported.push((i, move decoded))
         } else {
             merge_brep_models(mut partition, move decoded)
         }
     }
 
     if !imported.is_empty() {
-        let partition_keys = partition.sorted_vertex_keys()
-        let k: u64 = 0u64
-        for body in move imported {
+        let partition_keys = if check_overlap { partition.sorted_vertex_keys() } else { [] }
+        for (i, body) in move imported {
+            if doc.parasolid_blobs[i].local_body_active is .Some(true) {
+                merge_brep_models(mut partition, move body)
+                continue
+            }
             let overlap = body.vertex_overlap_with_keys(partition_keys.view_of())
-            let src_name = imported_names[k].clone()
-            k += 1u64
+            let src_name = doc.parasolid_blobs[i].source_stream.clone()
             if overlap >= SUPERSEDED_OVERLAP {
                 diag.push(
                     typeo_core.Diagnostic.info(

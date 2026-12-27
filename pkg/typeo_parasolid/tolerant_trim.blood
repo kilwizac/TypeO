@@ -1,0 +1,115 @@
+namespace typeo_parasolid
+
+priv const MIN_CUBIC_GAP_MM: f64 = 5.0e-3f64
+
+priv fn trim_boundary(
+    flat: [f64], poles: [typeo_core.Vec3], t: f64, span: f64,
+) -> f64 {
+    let k = find_knot_span(flat, 3u64, poles.len(), t)
+    let near = if t - flat[k] < flat[k + 1u64] - t { flat[k] } else { flat[k + 1u64] }
+    if (near - t).abs() <= span * 1.0e-6f64
+        && eval_cubic_bspline(flat, poles, near).dist(eval_cubic_bspline(flat, poles, t)) <= CLOSURE_EPS_MM {
+        return near
+    }
+    t
+}
+
+priv fn trim_tolerant_cubic(
+    basis: typeo_core.Curve3D,
+    lo: f64, hi: f64,
+    ends: (typeo_core.Vec3, f64, typeo_core.Vec3, f64),
+    edge_tol_mm: f64,
+) -> Option<typeo_core.Curve3D> {
+    let .BSplineCurve { degree: 3u32, control_points, knots, mults, rational: false, closed: false, .. } = basis else {
+        return .None
+    }
+    let n = control_points.len()
+    if n < 4u64 || n > 4096u64 || knots.len() < 2u64 || knots.len() != mults.len()
+        || mults[0] != 4u32 || mults[mults.len() - 1u64] != 4u32
+        || !lo.is_finite() || !hi.is_finite() || !(hi - lo).is_finite() || hi - lo <= KNOT_MERGE_EPS
+        || lo < knots[0] || hi > knots[knots.len() - 1u64] { return .None }
+    for i in 1u64..knots.len() {
+        if knots[i] - knots[i - 1u64] <= KNOT_MERGE_EPS || (i + 1u64 < knots.len() && mults[i] > 3u32) { return .None }
+    }
+    let flat = expand_flat_knots(knots.view_of(), mults.view_of())?
+    if flat.len() != n + 4u64 { return .None }
+    let (start, start_tol, end, end_tol) = ends
+    let ds = eval_cubic_bspline(flat.view_of(), control_points.view_of(), lo).dist(start)
+    let de = eval_cubic_bspline(flat.view_of(), control_points.view_of(), hi).dist(end)
+    if !ds.is_finite() || !de.is_finite() || !edge_tol_mm.is_finite() || !start_tol.is_finite() || !end_tol.is_finite()
+        || ds > std.f64.min(edge_tol_mm, start_tol) || de > std.f64.min(edge_tol_mm, end_tol)
+        || std.f64.max(ds, de) <= MIN_CUBIC_GAP_MM || ds + de >= start.dist(end) { return .None }
+    let a = trim_boundary(flat.view_of(), control_points.view_of(), lo, hi - lo)
+    let b = trim_boundary(flat.view_of(), control_points.view_of(), hi, hi - lo)
+
+    let grid: Vec<Vec4> = Vec.with_capacity(n)
+    for p in control_points { grid.push(vec4_from_pw(p, 1.0f64)) }
+    let (count, rows, trimmed_knots, trimmed_mults, _) = clamp_direction_rows(
+        3u32, n, 1u64, grid.view_of(), knots.view_of(), mults.view_of(), false, false, false, .Some((a, b)),
+    )?
+    if count < 4u64 || trimmed_knots.len() < 2u64
+        || trimmed_mults[0] != 4u32 || trimmed_mults[trimmed_mults.len() - 1u64] != 4u32 { return .None }
+    let points: Vec<typeo_core.Vec3> = Vec.with_capacity(count)
+    for row in rows {
+        let point = typeo_core.Vec3.new(row.x, row.y, row.z)
+        if !point.is_finite() { return .None }
+        points.push(point)
+    }
+    let last = count - 1u64
+    if start.dist(points[0]) > std.f64.min(edge_tol_mm, start_tol) || end.dist(points[last]) > std.f64.min(edge_tol_mm, end_tol)
+        || start.dist(points[0]) >= points[1].dist(points[0])
+        || end.dist(points[last]) >= points[last - 1u64].dist(points[last]) { return .None }
+    points[0] = start
+    points[last] = end
+    trimmed_knots[0] = lo
+    trimmed_knots[trimmed_knots.len() - 1u64] = hi
+    .Some(typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32, control_points: move points, weights: [], knots: move trimmed_knots,
+        mults: move trimmed_mults, closed: false, rational: false,
+    })
+}
+
+priv fn straight_contact(
+    pts: [typeo_core.Vec3], origin: typeo_core.Vec3, axis: typeo_core.Vec3, radius: f64, min_dot: f64,
+) -> bool {
+    for i in 0..pts.len() {
+        if !pts[i].is_finite() || pts[i].sub(origin).cross(axis).norm() > radius { return false }
+        if i > 0u64 {
+            let .Some(d) = pts[i].sub(pts[i - 1u64]).normalize() else { return false }
+            if d.dot(axis) < min_dot { return false }
+        }
+    }
+    true
+}
+
+priv fn fit_tolerant_contact(
+    chart: [typeo_core.Vec3], pinned: [typeo_core.Vec3],
+    limits: (typeo_core.Vec3, f64, typeo_core.Vec3, f64),
+) -> Option<typeo_core.Curve3D> {
+    if chart.len() < 3u64 || pinned.len() <= chart.len() || pinned.len() > 1024u64 { return .None }
+    let (a, ta, b, tb) = limits
+    if !a.is_finite() || !b.is_finite() || !ta.is_finite() || !tb.is_finite()
+        || a.dist(chart[0]) > 1.0e-7f64 || b.dist(chart[chart.len() - 1u64]) > 1.0e-7f64 { return .None }
+    let last = pinned.len() - 1u64
+    let start = pinned[0]
+    let end = pinned[last]
+    let ds = a.dist(start)
+    let de = b.dist(end)
+    if !ds.is_finite() || !de.is_finite() || ds > ta || de > tb || ds + de > 0.05f64 * a.dist(b) { return .None }
+    let first_turn = pinned[1].sub(start).normalize()?.dot(pinned[2].sub(pinned[1]).normalize()?)
+    let last_turn = end.sub(pinned[last - 1u64]).normalize()?.dot(pinned[last - 1u64].sub(pinned[last - 2u64]).normalize()?)
+    if first_turn >= 0.88f64 && last_turn >= 0.88f64 { return .None }
+    let axis = b.sub(a).normalize()?
+    if !straight_contact(chart, a, axis, INTERSECTION_CHORD_TOL_MM, 0.999f64) { return .None }
+    let samples: Vec<typeo_core.Vec3> = Vec.with_capacity(pinned.len())
+    samples.push(a)
+    for i in 1u64..last { samples.push(pinned[i]) }
+    samples.push(b)
+    if !straight_contact(samples.view_of(), a, axis, INTERSECTION_CHORD_TOL_MM, 0.999f64) { return .None }
+    snap_fin_curve_endpoints_mm(mut samples, start, ta, end, tb, 0.0f64)
+    let curve = try_build_chord_cubic_bspline(samples.view_of(), INTERSECTION_CHORD_TOL_MM, .None)?
+    let .BSplineCurve { degree: 3u32, control_points, .. } = curve else { return .None }
+    let radius = std.f64.max(ds, de) + INTERSECTION_CHORD_TOL_MM
+    if !straight_contact(control_points.view_of(), a, axis, radius, 0.88f64) { return .None }
+    .Some(curve)
+}

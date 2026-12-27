@@ -1,0 +1,122 @@
+namespace typeo_parasolid
+
+test "a clamped blend contact can straddle its radius without hiding the distance error" {
+    let b = xt_builder_new()
+    emit_plane(mut b, 1u32, '+', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let surf = skew_plane_patch(0.0f64)
+    let (grid, du_cell, dv_cell) = build_bspline_grid(surf, 0.0f64)
+    let patch = SurfEval {
+        geom: SurfGeom.BSpline { surf, grid, du_cell, dv_cell },
+        offset_mm: 0.0f64,
+        sense_sign: 1.0f64,
+    }
+    let cache = blend_cache_new()
+    let c = typeo_core.Vec3.new(0.5f64, 1.05f64, 0.9995f64)
+    let .Some(q) = patch.project_point(doc, c) else { assert false; return }
+    cache.surfs.insert(2u32, move patch)
+    let (continued, err) = blend_section_contact(cache, 2u32, c, q, 1.0f64)
+    assert continued.dist(typeo_core.Vec3.new(0.5f64, 1.05f64, 0.0f64)) < 1.0e-9f64
+    assert err >= q.distance - 1.0f64
+    for radius in [0.99f64, 1.0007f64, 1.01f64] {
+        let (untouched, _) = blend_section_contact(cache, 2u32, c, q, radius)
+        assert untouched.dist(q.point) < 1.0e-9f64
+    }
+}
+
+priv fn straight_trim_basis(knot: f64) -> typeo_core.Curve3D {
+    let flat = [0.0f64, 0.0f64, 0.0f64, 0.0f64, knot, knot, 1.0f64, 1.0f64, 1.0f64, 1.0f64]
+    let points: Vec<typeo_core.Vec3> = []
+    for i in 1u64..7u64 {
+        points.push(typeo_core.VEC3_X.scale((flat[i] + flat[i + 1u64] + flat[i + 2u64]) * 100.0f64 / 3.0f64))
+    }
+    typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32, control_points: points, weights: [], knots: [0.0f64, knot, 1.0f64],
+        mults: [4u32, 2u32, 4u32], closed: false, rational: false,
+    }
+}
+
+test "an open cubic trim keeps its interior and snaps tolerant end poles without a microscopic return span" {
+    let start = typeo_core.Vec3.new(25.0f64, -0.005f64, 0.0f64)
+    let end = typeo_core.Vec3.new(80.0f64, 0.054f64, 0.0f64)
+    let ends = (start, 0.01f64, end, 0.06f64)
+    for knot in [0.2500001f64, 0.5f64, 0.7999999f64] {
+        let basis = straight_trim_basis(knot)
+        let .Some(trimmed) = trim_tolerant_cubic(basis, 0.25f64, 0.8f64, ends, 0.1f64) else { assert false; return }
+        let .BSplineCurve { control_points, knots, mults, .. } = trimmed else { assert false; return }
+        let n = control_points.len()
+        assert n == (if knot == 0.5f64 { 6u64 } else { 4u64 })
+        assert control_points[0] == start && control_points[n - 1u64] == end
+        assert knots[0] == 0.25f64 && knots[knots.len() - 1u64] == 0.8f64
+        assert mults[0] == 4u32 && mults[mults.len() - 1u64] == 4u32
+        for i in 1u64..n { assert control_points[i].x > control_points[i - 1u64].x }
+        if knot == 0.5f64 {
+            let .Some(flat) = expand_flat_knots(knots.view_of(), mults.view_of()) else { assert false; return }
+            let p = eval_cubic_bspline(flat.view_of(), control_points.view_of(), knot)
+            assert p.dist(typeo_core.VEC3_X.scale(50.0f64)) < 1.0e-9f64
+        }
+    }
+}
+
+test "a tolerant trim cannot exceed vertex or edge tolerances, reverse a tangent or extrapolate" {
+    let basis = straight_trim_basis(0.5f64)
+    let start = typeo_core.VEC3_X.scale(25.0f64)
+    let end = typeo_core.VEC3_X.scale(80.05f64)
+    let ends = (start, 0.1f64, end, 0.1f64)
+    let close = typeo_core.VEC3_X.scale(80.003f64)
+    assert trim_tolerant_cubic(basis, 0.25f64, 0.8f64, (start, 0.1f64, close, 0.1f64), 0.1f64).is_none()
+    assert trim_tolerant_cubic(basis, 0.25f64, 0.8f64, ends, 0.01f64).is_none()
+    assert trim_tolerant_cubic(basis, 0.25f64, 0.8f64, (start, 0.1f64, end, 0.01f64), 0.1f64).is_none()
+    assert trim_tolerant_cubic(basis, 0.25f64, 0.8f64, (end, 0.1f64, start, 0.1f64), 0.1f64).is_none()
+    assert trim_tolerant_cubic(basis, -0.1f64, 0.8f64, ends, 0.1f64).is_none()
+    let near = typeo_core.VEC3_X.scale(50.0f64)
+    assert trim_tolerant_cubic(basis, 0.4999f64, 0.8f64, (near, 0.1f64, end, 0.1f64), 0.1f64).is_none()
+}
+
+test "a planar blend contact eases tolerant vertices without introducing a sharp end segment" {
+    let b = xt_builder_new()
+    emit_plane(mut b, 1u32, '+', 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 2u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 3u32, '+', 0.002f64, 0.002f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_blend_node(mut b, 4u32, '+', 'R', 1u32, 2u32, 3u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    emit_blend_bound_node(mut b, 5u32, 0u16, 4u32)
+    let a = typeo_core.Vec3.new(2.0f64, 0.0f64, 0.0f64)
+    let z = typeo_core.Vec3.new(2.0f64, 0.0f64, 0.25f64)
+    emit_chart_node(mut b, 6u32, 1.0e-8f64, [
+        a.scale(0.001f64), typeo_core.Vec3.new(0.002f64, 0.0f64, 0.000125f64), z.scale(0.001f64),
+    ])
+    emit_intersection_node(mut b, 7u32, '+', 5u32, 2u32, 6u32, 0u32, 0u32)
+    emit_intersection_node(mut b, 8u32, '-', 2u32, 5u32, 6u32, 0u32, 0u32)
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let ctx = brep_ctx_new(doc.node_count())
+    let s = typeo_core.Vec3.new(2.004f64, 0.0f64, 0.0f64)
+    let e = typeo_core.Vec3.new(1.998f64, 0.0f64, 0.25f64)
+    for rev in [false, true] {
+        let sense: u8 = if rev { '-' } else { '+' }
+        let (idx, ends) = if rev { (8u32, (e, s)) } else { (7u32, (s, e)) }
+        for strict in [true, false] {
+            let ta = if strict { 0.003f64 } else { 0.005f64 }
+            let id = build_intersection_curve_for_edge(doc, idx, sense, .Some(ends), mut ctx, .Some((a, ta, z, 0.003f64)))
+            let .ProceduralApprox { fallback: .Some(cid), .. } = ctx.model.curves_3d[id.to_u64()] else { assert false; return }
+            let .BSplineCurve { degree, control_points, .. } = ctx.model.curves_3d[cid.to_u64()] else { assert false; return }
+            assert degree == (if strict { 1u32 } else { 3u32 })
+            assert control_points[0] == s && control_points[control_points.len() - 1u64] == e
+            for i in 1u64..control_points.len() { assert control_points[i].z > control_points[i - 1u64].z }
+        }
+    }
+}
+
+test "a partial trim or a real corner cannot be smoothed as a tolerant contact" {
+    let a = typeo_core.VEC3_ZERO
+    let b = typeo_core.VEC3_X
+    let mid = b.scale(0.5f64)
+    let s = typeo_core.VEC3_Y.scale(0.004f64)
+    let pinned: Vec<typeo_core.Vec3> = [s, b.scale(0.002f64), b.scale(0.01f64), mid, b]
+    let chart: Vec<typeo_core.Vec3> = [a, mid, b]
+    let limits = (a, 0.005f64, b, 0.005f64)
+    assert fit_tolerant_contact(chart.view_of(), pinned.view_of(), (s, 0.005f64, b, 0.005f64)).is_none()
+    let corner = mid.add(s)
+    assert fit_tolerant_contact([a, corner, b], pinned.view_of(), limits).is_none()
+    pinned[3] = corner
+    assert fit_tolerant_contact(chart.view_of(), pinned.view_of(), limits).is_none()
+}

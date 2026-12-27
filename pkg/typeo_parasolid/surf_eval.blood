@@ -783,6 +783,7 @@ priv struct ProfileSurface {
     priv spun: bool
     priv origin: typeo_core.Vec3
     priv direction: typeo_core.Vec3
+    priv meridian: Option<(f64, f64)>
 }
 
 priv fn profile_surface(doc: XtDocument, surf_idx: u32) -> Option<ProfileSurface> {
@@ -792,7 +793,13 @@ priv fn profile_surface(doc: XtDocument, surf_idx: u32) -> Option<ProfileSurface
     let profile = profile_curve(doc, node.ptr(if spun { "profile" } else { "section" }))?
     let direction = node.vec3(if spun { "axis" } else { "sweep" })?.normalize()?
     let origin = if spun { node.vec3("base")?.scale(M_TO_MM) } else { typeo_core.VEC3_ZERO }
-    .Some(ProfileSurface { profile, spun, origin, direction })
+    let meridian: Option<(f64, f64)> = if spun
+        && spun_half_conic(doc, node, node.ptr("profile"), origin, direction) is .Some(h)
+        && h.stored_end is .Some(end)
+    {
+        .Some((h.t0, end))
+    } else { .None }
+    .Some(ProfileSurface { profile, spun, origin, direction, meridian })
 }
 
 priv fn ProfileSurface.point(s: ProfileSurface, doc: XtDocument, u: f64, v: f64) -> Option<typeo_core.Vec3> {
@@ -951,21 +958,7 @@ priv fn build_spun_samples(
     doc: XtDocument,
 ) -> Vec<(f64, f64, f64)> {
     if !surf.spun { return [] }
-    let (lo, hi, periodic, n_samples): (f64, f64, bool, u64) = if surf.profile.spline is .Some(bc) {
-        let l = bc.basis.knots[bc.basis.degree]
-        let h = bc.basis.knots[bc.basis.count]
-        if h <= l { return [] }
-        let spans = if bc.basis.count > bc.basis.degree { bc.basis.count - bc.basis.degree } else { 1u64 }
-        (l, h, bc.basis.periodic, std.num.clamp<u64>(spans * 4u64, 24u64, 64u64))
-    } else if doc.node_view(surf.profile.curve_idx) is .Some(node) {
-        if node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
-            (0.0f64, std.f64.TAU, true, 32u64)
-        } else {
-            return []
-        }
-    } else {
-        return []
-    }
+    let .Some((lo, hi, periodic, n_samples)) = profile_u_domain(surf, doc, .None) else { return [] }
     let step = (hi - lo) / n_samples.to_f64()
     let end_i = if periodic { n_samples } else { n_samples + 1u64 }
     let out: Vec<(f64, f64, f64)> = Vec.with_capacity(end_i)
@@ -1282,8 +1275,9 @@ priv fn profile_eval_for_u(
 priv fn profile_u_domain(
     surf: ProfileSurface,
     doc: XtDocument,
-    p: typeo_core.Vec3,
+    target: Option<typeo_core.Vec3>,
 ) -> Option<(f64, f64, bool, u64)> {
+    if surf.meridian is .Some((lo, hi)) { return .Some((lo, hi, false, 32u64)) }
     if surf.profile.spline is .Some(bc) {
         let lo = bc.basis.knots[bc.basis.degree]
         let hi = bc.basis.knots[bc.basis.count]
@@ -1296,7 +1290,7 @@ priv fn profile_u_domain(
     if node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
         return .Some((0.0f64, std.f64.TAU, true, 32u64))
     }
-    if node.node_type == NT_LINE {
+    if node.node_type == NT_LINE && target is .Some(p) {
         let p0 = node.vec3("pvec")?.scale(M_TO_MM)
         let d_mm = node.vec3("direction")?.scale(M_TO_MM)
         let d2 = d_mm.norm_sq()
@@ -1475,7 +1469,7 @@ priv fn project_profile_surface(
         }
     }
 
-    let (lo, hi, periodic, n_samples) = profile_u_domain(surf, doc, p)?
+    let (lo, hi, periodic, n_samples) = profile_u_domain(surf, doc, .Some(p))?
     let span = hi - lo
     let step = span / n_samples.to_f64()
 

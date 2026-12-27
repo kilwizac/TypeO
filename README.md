@@ -107,6 +107,12 @@ If two saved paths resolve to one file, restore their subdirectories. For `assem
 
 STEP includes sheets by default. `--prefer-solids` **omits sheet bodies in mixed parts** while retaining sheet-only parts and all solid shells, including voids. `check --json` shows the decoded counts and a separate `omitted_sheets` count. Add `--require-solids` to fail if any non-solid geometry would still be exported. Use `--require-solids` alone if no omissions are acceptable.
 
+On import, SOLIDWORKS can sew separate sheets into solids or drop faces. For surface-heavy models, [compare the imported bodies and faces with the original](docs/VALIDATION.md#independent-solidworks-readback) before using the result. A valid STEP file alone does not establish that the geometry survived.
+
+Reference envelopes are not purchased parts. The grouped BOM skips them and their children. `bom --format tree` keeps the full hierarchy and marks `envelope` on the reference itself. STEP keeps the geometry, **not** the envelope status. If `assembly.envelope_geometry` appears, do not use the imported assembly for quantities or mass properties without checking those references.
+
+`sw.saved_revision_disagreement` means the active part's display and document stamps differ. TypeO uses saved bodies, not a rebuild. Even if `--match-revisions` passes, reopen a copy in SOLIDWORKS and check critical dimensions before relying on that geometry.
+
 For a tolerance-sensitive job, compare `max_source_tolerance_mm` with `step_uncertainty_mm`. The first is the largest decoded edge or vertex tolerance before scaling. The second is the value actually written to the STEP context, **not** a bound on conversion error. On `check` and STEP `convert`, `--max-source-tolerance 0.005` rejects sources above 0.005 mm rather than tightening or healing them.
 
 <details>

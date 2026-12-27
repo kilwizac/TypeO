@@ -74,6 +74,37 @@ The first check should block on the missing reference. The second should reprodu
 9. **Precision policy.** Compare `step_uncertainty_mm` with the STEP `UNCERTAINTY_MEASURE_WITH_UNIT` value and `max_source_tolerance_mm` with the maximum across the source rows. Repeat with `--max-source-tolerance 0.005`. A passing job must have a decoded peak at or below this limit. Check imported tolerances separately: reader healing can create new tolerances.
 10. **Negative controls.** Repeat with unresolved, renamed, conflicting, stale and missing configuration references; check strict modes. Try malformed chunks and attachment mappings, an input alias as destination, nonempty extraction directories and a failing OBJ companion target. Expect a nonzero result and no replacement of protected files. Do not intentionally damage original inputs.
 
+## Independent SOLIDWORKS readback
+
+The additional receiver check used SOLIDWORKS Professional 2025 SP5.0 (revision 33.5.0), with 3D Interconnect enabled. This was a subset of the corpus, not the basis of the Open CASCADE totals. No SOLIDWORKS installation or automation library is required by TypeO.
+
+1. Work on copies in an isolated session. Open native documents silently and read-only. Record the actual active configuration, warnings and rebuild status. For assemblies resolve lightweight components before comparing; count suppressed and unloaded references separately. A flexible pose present in XML but unavailable through `ShowConfiguration2` is not a verified standalone configuration.
+2. Before and after `ForceRebuild3(false)`, collect solid and sheet bodies separately, including hidden bodies. For each body record face count and `IBody2.Check3` faults. Use `IModelDocExtension.GetMassProperties2` at high accuracy with status checked and hidden bodies included. Convert volume and area from SI to mm³ and mm². Do not compare density-dependent mass. Keep failed rebuilds separate: a rebuild can change geometry or move a component.
+3. Match one active part occurrence per placement. Transpose the rotation in `IComponent2.Transform2`, apply the scale and convert translations to mm. Compare against the saved tree and the reimport. Check body geometry too: matching transforms alone cannot distinguish two different parts in the same place.
+4. Close without saving, load the newly written STEP with `LoadFile4`, repeat the measurements and check for **new** faults. Use native STEP `SaveAs3` followed by reimport as a receiver control, not a geometric reference. Sewing can turn sheets into apparent solids or lose faces. For mixed assemblies, compare like-for-like bodies; a cached document volume can include contributions from surface components.
+5. For independent controls, save analytic native parts including oblique cuts, thin walls, multiple bodies and sheets. Compare both AP242 and AP214. Separately retain, hide, overlap, coincide, suppress or delete an imported body. Check body counts even when every individual solid passes the kernel validity test.
+6. If document volume and summed body volume disagree, check `IComponent2.IsEnvelope` and compare the same subsets using `IMassProperty2.SelectedItems`. Check the selected count, include hidden bodies and require a successful recomputation. Envelopes are a reference convention, not zero-volume geometry. Compare suspect dimensions against the original partition and saved bounds. A reader may reject an extracted partition as a standalone Parasolid file.
+
+### Measured receiver results
+
+The default AP242 comparison covered 675 public part paths and 38 assemblies (704 distinct input hashes). It combined targeted cases, NIST, and 480 parts selected by path hash after removing duplicate content and priority cases. These are not independent random designs. Thirteen native documents failed their forced rebuild; the figures below use the opened state. The additional configuration, control and alternate-policy trials are not part of the 713 pairs.
+
+| Native input | Paths | Observed after STEP reimport |
+|---|---:|---|
+| Solid-only parts | 639 | All retained the solid count. Of 631 without native body faults, none acquired one. Nine face counts changed. |
+| Sheet-only parts | 31 | 30 had sheet faults, 23 changed face counts and three acquired solids. |
+| Mixed parts | 5 | Two changed face counts. |
+| Assemblies | 38 | All 956 active part transforms matched within 0.000001 mm per translation entry and 0.000000001 per rotation entry. Two changed solid counts. |
+
+For the 639 solid-only parts, the 95th percentile absolute volume difference was 7.19 ppm or less. **Two were off by 9.46%.** The other 637 were within 66.38 ppm. Neither the percentile nor a clean body check is a dimensional guarantee.
+
+- **ARIG 2021 tubes 1 and 4:** both native documents opened and rebuilt with a maximum Y of 255.841 mm. Their saved partition geometry and TypeO STEP put it at 241.891 mm. SOLIDWORKS' own STEP returned 255.841 mm. The saved model and display stamps differed. Matching the assembly's part stamp did not detect this. TypeO warns; it cannot reconstruct the rebuilt shape from the display.
+- **NIST MTC Rev D:** 36 solid occurrences and 1,831 faces on each side, no reported body faults, 0.412 ppm volume difference. This does not test materials or semantic PMI.
+- **Panthera v3.1 Link6:** all 85 active part placements were retained. Eight nested screws were envelopes even though their separate BOM exclusion flag was off. Grouped quantity for the same screw configuration is two, not ten. The native selection of eight contributed zero volume; the same STEP selection contributed 885.69 mm³. The other 77 occurrences agreed within 0.14 ppm.
+- **ARIG 2022 full robot:** all 329 active part placements matched the opened assembly. The native rebuild failed. Both STEP policies reimported with zero solid faults but 91 sheet faults. The board alone went from 314 sheets to 123 solids and 61 sheets, even on a SOLIDWORKS-to-STEP-to-SOLIDWORKS control. This implicates receiver behavior; it does not establish equivalent surface geometry.
+
+Separately, eight named part configurations and ten selectable assembly configurations retained their solid counts without new faults. Four requested flexible poses were not selectable and are not counted. Six imported-body controls retained the intended current bodies. Sixteen generated native controls passed both AP242 and AP214 body and face counts without reported faults.
+
 ## External corpus and attribution
 
 No sample CAD files are distributed here. Counts are paths, including repeated geometry across project snapshots: 1,396 distinct part hashes out of 1,603 part paths. All 183 assembly hashes and 89 drawing hashes were distinct.

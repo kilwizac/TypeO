@@ -19,6 +19,7 @@ pub struct AssemblyInstance {
     pub has_transform: bool = false
     pub virtual_component: bool = false
     pub flexible: bool = false
+    pub envelope: bool = false
     pub suppressed: bool = false
     pub hidden: bool = false
     pub exclude_from_bom: bool = false
@@ -150,6 +151,7 @@ priv fn collect_model_references(
         let component_id = if rnode.attr_local_ci("swid") is .Some(v) { v.to_owned() } else { "" }
         let virtual_component = if rnode.attr_local_ci("swisvirtualcomponent") is .Some(v) { parse_sw_bool(v) } else { false }
         let flexible = if rnode.attr_local_ci("swflexible") is .Some(v) { parse_sw_bool(v) } else { false }
+        let envelope = rnode.attr_local_ci("swzone") is .Some(v) && parse_sw_bool(v)
         let model_ref = if rnode.attr_local_ci("swmodelref") is .Some(v) { v.to_owned() } else { "" }
         let comp_ref = if rnode.attr_local_ci("swcomponentreference") is .Some(v) { v.to_owned() } else { "" }
 
@@ -284,6 +286,7 @@ priv fn collect_model_references(
             has_transform,
             virtual_component,
             flexible,
+            envelope,
             suppressed,
             hidden,
             exclude_from_bom,
@@ -856,6 +859,7 @@ priv fn accumulate_bom_nodes(
     for nid in node_ids {
         if visited.contains(nid) { continue }
         let .Some(inst) = tree.instances.get_view(nid.to_u64()) else { continue }
+        if inst.envelope { continue }
         let saved = visited.len()
         visited.push(nid)
 

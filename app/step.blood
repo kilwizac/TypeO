@@ -75,10 +75,18 @@ priv fn plan_assembly(
     let groups: Vec<typeo_export.StepAssemblyGroup> = []
     let parents = Vec.filled(tree.instances.len(), tree.instances.len())
     let assembly_stems = Vec.filled(tree.instances.len(), "")
+    let envelopes = 0u64
     for i in 0..tree.instances.len() {
+        if tree.instances[i].envelope && !tree.instances[i].suppressed { envelopes += 1u64 }
         if tree.instances[i].children.is_empty() { continue }
         assembly_stems[i] = std.text.lower(typeo_sw.path_stem(tree.instances[i].file_path))
         for child in tree.instances[i].children { parents[child.to_u64()] = i }
+    }
+    if envelopes > 0u64 {
+        report.diagnostics.warn(
+            "assembly.envelope_geometry",
+            "STEP includes geometry for $envelopes reference envelope(s) without their envelope status; check imported quantities and mass properties",
+        )
     }
     assembly_stems.push(std.text.lower(typeo_sw.path_stem(tree.top_file_path)))
     for i in 0..tree.instances.len() {
@@ -230,6 +238,13 @@ priv fn decode_part(
     }
     if part.configuration is .None { part.configuration = doc.meta.active_configuration.clone() }
     if part.configuration is .None { part.configuration = .Some(doc.parasolid_blobs[0].config_name.clone()) }
+    if part.configuration == doc.meta.active_configuration
+        && doc.meta.model_stamp is .Some(model) && doc.meta.display_stamp is .Some(display) && model != display {
+        diag.warn(
+            "sw.saved_revision_disagreement",
+            "display stamp $display differs from document stamp $model; saved bodies can differ from a native rebuild, verify dimensions in SOLIDWORKS",
+        )
+    }
     for cfg in doc.configuration_details {
         if part.configuration is .Some(name) && name == cfg.name {
             part.source_stamp = cfg.last_modified_stamp

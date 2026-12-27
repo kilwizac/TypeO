@@ -1092,6 +1092,7 @@ priv fn build_intersection_curve_for_edge(
     combined_sense: u8,
     edge_ends: Option<(typeo_core.Vec3, typeo_core.Vec3)>,
     mut ctx: BrepCtx,
+    contact_limits: Option<(typeo_core.Vec3, f64, typeo_core.Vec3, f64)> = .None,
 ) -> typeo_core.Curve3DId {
     let fallback: Option<typeo_core.Curve3DId> = if read_intersection_seed_mm(doc, inter_idx) is .Some((raw, chord_err_mm)) {
         // Trim per-edge in INTERSECTION's forward direction (when combined_sense == '-', the edge
@@ -1106,10 +1107,16 @@ priv fn build_intersection_curve_for_edge(
 
         // Refine onto BLEND_BOUND contact surface (Law 5) or surface[0] ∩ surface[1] via cached SurfEval.
         let seam_tangent: Option<typeo_core.Vec3> = .None
+        let fitted: Option<typeo_core.Curve3D> = .None
         let refined: Vec<typeo_core.Vec3> = if doc.node_view(inter_idx) is .Some(inode) {
             let s0_idx = inode.ptr_at("surface", 0u64)
             let s1_idx = inode.ptr_at("surface", 1u64)
             if try_refine_blend_bound_points(doc, mut ctx.blend_cache, s0_idx, s1_idx, trimmed.view_of(), chord_err_mm, edge_ends.is_some()) is .Some(bb_pts) {
+                if contact_limits is .Some(limits)
+                    && doc.node_view(s0_idx) is .Some(s0) && doc.node_view(s1_idx) is .Some(s1)
+                    && (s0.node_type == NT_PLANE || s1.node_type == NT_PLANE) {
+                    fitted = fit_tolerant_contact(raw.view_of(), bb_pts.view_of(), limits)
+                }
                 bb_pts
             } else {
                 let active = make_visited_set()
@@ -1134,10 +1141,8 @@ priv fn build_intersection_curve_for_edge(
             trimmed
         }
 
-        let fitted: Option<typeo_core.Curve3D> = if seam_tangent.is_some() {
-            try_build_chord_cubic_bspline(refined.view_of(), 4.0f64 * INTERSECTION_CHORD_TOL_MM, seam_tangent)
-        } else {
-            .None
+        if seam_tangent.is_some() {
+            fitted = try_build_chord_cubic_bspline(refined.view_of(), 4.0f64 * INTERSECTION_CHORD_TOL_MM, seam_tangent)
         }
         if fitted is .None { fitted = build_chord_bspline_curve(refined.view_of(), true) }
         if fitted is .Some(c3d) {

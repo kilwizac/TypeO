@@ -20,6 +20,7 @@ pub struct ExtractedParasolid {
     pub source_stream: str
     pub bytes: Vec<u8>
     pub is_text: bool
+    pub local_body_active: Option<bool> = .None
 }
 
 /// Checks whether `bytes` starts with an RFC 1950 zlib header (`CMF=0x78`, valid FCHECK `% 31 == 0`).
@@ -53,9 +54,11 @@ priv fn classify_parasolid_payload(bytes: [u8]) -> u8 {
     0u8
 }
 
+priv const TRANSMIT_MAX_RECORDS: u64 = 65_536u64
+
 priv struct TransmitBudget {
     priv remaining: u64
-    priv records_left: u64 = 65_536u64
+    priv records_left: u64 = TRANSMIT_MAX_RECORDS
     priv labels_left: u64 = 16_777_216u64
     priv failed: bool = false
     priv scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
@@ -66,6 +69,7 @@ priv enum TransmitError {
     Limit
     Length
     Inflate
+    LocalDirectory
 }
 
 priv fn TransmitBudget.charge(mut budget: TransmitBudget, count: u64) fails { TransmitError } {
@@ -112,6 +116,70 @@ priv fn inflate_transmit(
     (move combined, pos)
 }
 
+priv fn has_local_directory(data: [u8], direct_kind: u8) -> bool {
+    if data.len() >= 7u64 && data[4u64..7u64].eq(b"\xFF\xFE\xFF") { return true }
+    if direct_kind != 0u8 || is_zlib_header(data) { return false }
+    if data.len() >= 20u64 && data[4u64..20u64].eq(PARASOLID_BLOB_GUID) { return false }
+    let count = std.bytes.load_u32_le(data, 0u64).to_u64()
+    count > 0u64 && count <= TRANSMIT_MAX_RECORDS
+}
+
+priv fn read_local_group(mut reader: std.bytes.Reader, data: [u8]) -> Option<(bool, u64)> {
+    if read_mfc_string(mut reader)?.is_empty() { return .None }
+    let marker = reader.pos() + 14u64
+    if marker + 16u64 <= data.len() && data[marker..marker + 16u64].eq(PARASOLID_BLOB_GUID) {
+        return .Some((false, 1u64))
+    }
+    if reader.u32_le()? != 0u32 { return .None }
+    let count = reader.u32_le()?.to_u64()
+    if count == 0u64 { return .None }
+    .Some((true, count))
+}
+
+priv fn read_local_body(mut reader: std.bytes.Reader) -> Option<(u64, bool)> {
+    let inactive = reader.u32_le()?
+    if inactive > 1u32 || reader.u8()? != 0u8 { return .None }
+    let outer = reader.u32_le()?.to_u64()
+    if reader.u8()? != 0u8 { return .None }
+    let size = reader.u32_le()?.to_u64()
+    if size < 24u64 || outer != size + 5u64 { return .None }
+    let marker = reader.pos()
+    if !reader.take(size)?[0..16u64].eq(PARASOLID_BLOB_GUID) { return .None }
+    .Some((marker, inactive == 0u32))
+}
+
+priv fn extract_local_bodies(
+    stream_path: str,
+    config_name: str,
+    data: [u8],
+    mut budget: TransmitBudget,
+) -> Vec<ExtractedParasolid> fails { TransmitError } {
+    let reader = std.bytes.Reader.new(data)
+    let groups = (reader.u32_le() ?? fail TransmitError.LocalDirectory).to_u64()
+    if groups > budget.records_left { fail TransmitError.Limit }
+    let out: Vec<ExtractedParasolid> = []
+    let grouped = false
+    for i in 0..groups {
+        let (layout, count) = read_local_group(mut reader, data) ?? fail TransmitError.LocalDirectory
+        if i != 0u64 && grouped != layout { fail TransmitError.LocalDirectory }
+        grouped = layout
+        if count > budget.records_left { fail TransmitError.Limit }
+        for _ in 0..count {
+            let (marker, active) = read_local_body(mut reader) ?? fail TransmitError.LocalDirectory
+            let (combined, next) = inflate_transmit(data, marker, mut budget)?
+            let kind = classify_parasolid_payload(combined.view_of())
+            if next != reader.pos() || (kind != 1u8 && kind != 3u8) { fail TransmitError.LocalDirectory }
+            budget.label(stream_path, config_name)?
+            out.push(ExtractedParasolid {
+                config_name: config_name.clone(), source_stream: stream_path.clone(),
+                bytes: move combined, is_text: kind == 3u8, local_body_active: .Some(active),
+            })
+        }
+    }
+    if reader.remaining() != 0u64 { fail TransmitError.LocalDirectory }
+    out
+}
+
 priv fn extract_transmits(
     stream_path: str,
     config_name: str,
@@ -122,6 +190,9 @@ priv fn extract_transmits(
     let n = data.len()
     if n < 4u64 { return [] }
     let direct_kind = classify_parasolid_payload(data)
+    if typeo_core.str_ends_with_ascii_ci(stream_path, "localbodies") && has_local_directory(data, direct_kind) {
+        return extract_local_bodies(stream_path, config_name, data, mut budget)?
+    }
     let out: Vec<ExtractedParasolid> = []
     if direct_kind == 0u8 {
         let search_pos = 0u64
@@ -194,6 +265,7 @@ priv fn extract_with_budget(
                 .Limit => typeo_core.Diagnostic.warn("sw.parasolid_max_out", "Parasolid extraction exceeded the cumulative byte or record limit"),
                 .Length => typeo_core.Diagnostic.warn("sw.parasolid_length_mismatch", "truncated Parasolid blob or inconsistent chunk lengths"),
                 .Inflate => typeo_core.Diagnostic.warn("sw.parasolid_inflate_failed", "failed to inflate Parasolid zlib data"),
+                .LocalDirectory => typeo_core.Diagnostic.warn("sw.parasolid_local_directory", "invalid LocalBodies directory or body state"),
             }
             diag.push(d.with_stream(stream_path.clone()))
             []

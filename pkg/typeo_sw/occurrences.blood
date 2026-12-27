@@ -16,6 +16,7 @@ pub struct OccurrenceRow {
     pub last_modified_stamp: Option<u32>
     pub virtual_component: bool
     pub flexible: bool
+    pub envelope: bool
     pub suppressed: bool
     pub hidden: bool
     pub visible: bool
@@ -80,6 +81,7 @@ priv fn occurrence_rows(
             component_reference: inst.component_ref.clone(), model_ref: inst.model_ref.clone(),
             file_path: normalize_windows_path(inst.file_path), file_kind: kind, configuration: inst.config_name.clone(),
             last_modified_stamp: inst.last_modified_stamp, virtual_component: inst.virtual_component, flexible: inst.flexible,
+            envelope: inst.envelope,
             suppressed: inst.suppressed, hidden: inst.hidden, visible: shown, exclude_from_bom: inst.exclude_from_bom,
             local_matrix: if inst.has_transform { .Some(std.slice.to_vec(inst.transform.m)) } else { .None },
             world_matrix: if placed is .Some(m) { .Some(std.slice.to_vec(m.m)) } else { .None },

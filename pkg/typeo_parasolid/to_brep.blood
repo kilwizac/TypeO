@@ -335,7 +335,7 @@ priv fn conic_point_at(
     origin.add(x_dir.scale(ra * ct)).add(y_dir.scale(rb * st))
 }
 
-/// The half `[t0, t0 + pi]` of a spun conic that connects its two poles on the revolution axis.
+/// Pole-to-pole meridian of a spun conic, with a half-turn fallback for missing limits.
 priv struct SpunHalfConic {
     frame: typeo_core.Axis2Placement3D
     y_dir: typeo_core.Vec3
@@ -343,6 +343,7 @@ priv struct SpunHalfConic {
     rb: f64
     axis: typeo_core.Vec3
     t0: f64
+    stored_end: Option<f64>
     sense: u8
     spherical: bool
 }
@@ -401,7 +402,7 @@ priv fn spun_half_conic(
     // between the two axis poles; otherwise pick the half matching SPUN_SURF.x_axis (or conic x_dir).
     let t0: f64 = t_pole
     let eff_sense: u8 = csense
-    let used_stored: bool = false
+    let stored_end: Option<f64> = .None
     if spun_node.double("start_param") is .Some(sp) && spun_node.double("end_param") is .Some(ep) {
         if !is_null_double(sp) && !is_null_double(ep) && sp.is_finite() && ep.is_finite() {
             let span = (ep - sp).abs()
@@ -417,12 +418,12 @@ priv fn spun_half_conic(
                         t0 = ep
                         eff_sense = if csense == '-' { '+' } else { '-' }
                     }
-                    used_stored = true
+                    stored_end = .Some(std.f64.max(sp, ep))
                 }
             }
         }
     }
-    if !used_stored {
+    if stored_end is .None {
         let pref_raw = spun_node.vec3("x_axis") ?? x_dir
         let pref_perp = pref_raw.sub(axis_u.scale(pref_raw.dot(axis_u)))
         let pref = pref_perp.normalize() ?? x_dir
@@ -432,7 +433,7 @@ priv fn spun_half_conic(
         }
     }
 
-    .Some(SpunHalfConic { frame, y_dir, ra, rb, axis: axis_u, t0, sense: eff_sense, spherical: pnode.node_type == NT_CIRCLE && off_axis <= SPHERE_CENTER_TOL_MM })
+    .Some(SpunHalfConic { frame, y_dir, ra, rb, axis: axis_u, t0, stored_end, sense: eff_sense, spherical: pnode.node_type == NT_CIRCLE && off_axis <= SPHERE_CENTER_TOL_MM })
 }
 
 priv fn SpunHalfConic.point_at(h: SpunHalfConic, t: f64) -> typeo_core.Vec3 {
@@ -453,13 +454,15 @@ priv fn SpunHalfConic.sphere(h: SpunHalfConic) -> (typeo_core.Surface, bool) {
 
 /// Adds the half-meridian as an exact 2-span rational quadratic B-spline.
 priv fn SpunHalfConic.add_profile(h: SpunHalfConic, mut ctx: BrepCtx) -> typeo_core.Curve3DId {
+    let end = h.stored_end ?? (h.t0 + std.f64.PI)
+    let quarter = (end - h.t0) * 0.25f64
+    let w_mid = quarter.cos()
+    let center = h.frame.origin
     let p0 = h.point_at(h.t0)
-    let p2 = h.point_at(h.t0 + 0.5f64 * std.f64.PI)
-    let p4 = h.point_at(h.t0 + std.f64.PI)
-    let v_eq = p2.sub(h.frame.origin)
-    let p1 = p0.add(v_eq)
-    let p3 = p4.add(v_eq)
-    let w_mid: f64 = 0.7071067811865476f64
+    let p1 = center.add(h.point_at(h.t0 + quarter).sub(center).scale(1.0f64 / w_mid))
+    let p2 = h.point_at(h.t0 + 2.0f64 * quarter)
+    let p3 = center.add(h.point_at(end - quarter).sub(center).scale(1.0f64 / w_mid))
+    let p4 = h.point_at(end)
 
     ctx.model.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
         degree: 2u32,
@@ -1132,14 +1135,36 @@ priv fn convert_edge(
     let curve_idx = enode.ptr("curve")
     let (curve_opt, edge_same_sense): (Option<typeo_core.Curve3DId>, bool) = if curve_idx != 0u32 {
         if unwrap_intersection_curve(doc, curve_idx) is .Some((inter_idx, combined_sense)) {
-            let cid = build_intersection_curve_for_edge(doc, inter_idx, combined_sense, edge_ends_pts, mut ctx)
+            let limits: Option<(typeo_core.Vec3, f64, typeo_core.Vec3, f64)> = if
+                edge_ends_full is .Some((_, st, _, et))
+                && doc.node_view(curve_idx) is .Some(trim) && trim.node_type == NT_TRIMMED_CURVE
+                && trim.ptr("owner") == edge_idx && trim.ptr("basis_curve") == inter_idx
+                && trim.vec3("point_1") is .Some(a) && trim.vec3("point_2") is .Some(b) {
+                let (ta, tb) = if combined_sense == '-' { (et, st) } else { (st, et) }
+                .Some((a.scale(M_TO_MM), ta, b.scale(M_TO_MM), tb))
+            } else { .None }
+            let cid = build_intersection_curve_for_edge(doc, inter_idx, combined_sense, edge_ends_pts, mut ctx, limits)
             (.Some(cid), combined_sense != '-')
         } else if edge_ends_pts.is_some() && is_surface_curve(doc, curve_idx) {
             let sampled = sample_fin_curve_cached_mm(doc, curve_idx, mut ctx.blend_cache, edge_ends_pts)
             (.Some(add_sampled_curve(sampled, curve_idx, mut ctx)), true)
         } else {
             let (cid, csense) = convert_curve_3d(doc, curve_idx, 0u64, mut ctx)?
-            (.Some(cid), csense != '-')
+            let selected = cid
+            if base_tol_mm > MIN_CUBIC_GAP_MM
+                && edge_ends_full is .Some((s, st, e, et))
+                && doc.node_view(curve_idx) is .Some(trim) && trim.node_type == NT_TRIMMED_CURVE
+                && trim.ptr("owner") == edge_idx
+                && doc.node_view(trim.ptr("basis_curve")) is .Some(basis) && basis.node_type == NT_B_CURVE
+                && trim.double("parm_1") is .Some(t0) && trim.double("parm_2") is .Some(t1) {
+                let ends = if csense == '-' { (e, et, s, st) } else { (s, st, e, et) }
+                if trim_tolerant_cubic(
+                    ctx.model.curves_3d[cid.to_u64()], std.f64.min(t0, t1), std.f64.max(t0, t1), ends, base_tol_mm,
+                ) is .Some(trimmed) {
+                    selected = ctx.model.add_curve_3d(move trimmed)
+                }
+            }
+            (.Some(selected), csense != '-')
         }
     } else if convert_fin_curve(doc, rep_fin_idx, edge_ends_full, base_tol_mm, mut ctx)? is .Some((cid, along)) {
         (.Some(cid), along)
