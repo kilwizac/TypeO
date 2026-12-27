@@ -1,0 +1,59 @@
+namespace typeo
+
+priv fn display_part(model: u8, display: u8, cache: bool = true, tail: u8 = 0u8) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(stamped_part())
+    e2e_push_modern_chunk(mut w, 3u8, "ModelStamps", [8u8, 7u8, 0u8, 0u8, model, 0u8, 0u8, 0u8, 39u8, 0u8, 0u8, 0u8])
+    e2e_push_modern_chunk(mut w, 3u8, "_DL_VERSION_7000/DLUpdateStamp", [display, 0u8, 0u8, 0u8, tail, 0u8])
+    if cache { e2e_push_modern_chunk(mut w, 3u8, "FaceTessellations", e2e_build_face_tess("Pin.SLDPRT")) }
+    w.into_vec()
+}
+
+test "document stamps distinguish stale preview data from a missing cache" {
+    let current = load_sw_from_bytes(display_part(42u8, 42u8), "Pin.SLDPRT")?
+    assert current.doc.meta.model_stamp == .Some(42u32) && current.doc.meta.display_stamp == .Some(42u32)
+    assert !current.doc.scene.meshes.is_empty() && mesh_diagnostics_ok(current.doc.diagnostics, true, true)
+    let stale = load_sw_from_bytes(display_part(42u8, 37u8), "Pin.SLDPRT")?
+    assert stale.doc.meta.display_stamp == .Some(37u32)
+    assert !mesh_diagnostics_ok(stale.doc.diagnostics, true, true)
+    let absent = load_sw_from_bytes(display_part(42u8, 37u8, false), "Pin.SLDPRT")?
+    assert absent.doc.scene.meshes.is_empty()
+    for d in absent.doc.diagnostics.entries_view() { assert d.code != "sw.tess_document_revision_mismatch" }
+}
+
+test "mismatched part cache is replaced only with matching active saved geometry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let dest = std.path.OsPath.from_str("out.glb")
+        std.sys.Fs.write("Pin.SLDPRT", display_part(42u8, 42u8))?
+        assert run_convert(file, .Glb, dest, true, .None, .None) == 0u8
+        let cached = std.sys.Fs.read("out.glb")?
+        std.sys.Fs.write("Pin.SLDPRT", display_part(42u8, 37u8))?
+        assert run_convert(file, .Glb, dest, true, .None, .None, ExchangeSelection { strict_mesh: true }) == 1u8
+        assert std.sys.Fs.read("out.glb")? == cached
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.tess_document_revision_mismatch")
+        assert run_convert(file, .Glb, dest, true, .None, .None) == 0u8
+        let refreshed = std.sys.Fs.read("out.glb")?
+        assert refreshed != cached
+        assert run_convert(file, .Glb, dest, true, .None, .None, ExchangeSelection { tessellate: .Some(0.02f64) }) == 0u8
+        assert std.sys.Fs.read("out.glb")? == refreshed
+        std.sys.Fs.write("Pin.SLDPRT", display_part(43u8, 37u8))?
+        assert run_convert(file, .Glb, dest, true, .None, .None) == 0u8
+        assert std.sys.Fs.read("out.glb")? == cached
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("retaining the possibly stale saved display")
+    }
+}
+
+test "invalid and ambiguous display stamp records are not evidence for replacement" {
+    assert typeo_container.stream_matches_filter("_dl_version_1/DLUPDATEstamp", .Scene)
+    for path in ["_DL_VERSION_/DLUpdateStamp", "_DL_VERSION_3x/DLUpdateStamp", "x/_DL_VERSION_1/DLUpdateStamp"] {
+        assert !typeo_container.stream_matches_filter(path, .Scene)
+    }
+    let bad = load_sw_from_bytes(display_part(42u8, 37u8, true, 1u8), "Pin.SLDPRT")?
+    assert bad.doc.meta.display_stamp.is_none() && !mesh_diagnostics_ok(bad.doc.diagnostics, true, false)
+    let w = std.bytes.Writer.new()
+    w.push_bytes(display_part(42u8, 37u8))
+    e2e_push_modern_chunk(mut w, 3u8, "_DL_VERSION_8000/DLUpdateStamp", b"\x2a\0\0\0\0\0")
+    let two = load_sw_from_bytes(w.into_vec(), "Pin.SLDPRT")?
+    assert two.doc.meta.display_stamp.is_none() && !mesh_diagnostics_ok(two.doc.diagnostics, true, false)
+}

@@ -107,6 +107,8 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
             let want_brep = filter is .Inspect | .BRep
             let want_scene = filter is .Inspect | .Scene
 
+            if (want_scene || want_brep) && (typeo_core.str_eq_ascii_ci(path, "ModelStamps")
+                || typeo_core.is_display_stamp_path(path)) { return true }
             if want_thumb {
                 if typeo_core.str_ends_with_ascii_ci(path, "previewpng")
                     || typeo_core.str_eq_ascii_ci(path, "preview")

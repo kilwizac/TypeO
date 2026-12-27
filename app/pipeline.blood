@@ -339,6 +339,8 @@ pub fn format_inspect_human(r: InspectReport) -> str {
     if r.meta.active_configuration is .Some(cfg) {
         out.push_str("Active Config:  $cfg\n")
     }
+    if r.meta.model_stamp is .Some(stamp) { out.push_str("Document stamp: $stamp\n") }
+    if r.meta.display_stamp is .Some(stamp) { out.push_str("Display stamp:  $stamp\n") }
     if !r.meta.configurations.is_empty() {
         let cfgs = std.text.join(r.meta.configurations, ", ")
         out.push_str("Configurations: $cfgs\n")
@@ -1192,6 +1194,22 @@ priv fn mesh_diagnostics_ok(log: typeo_core.DiagnosticLog, strict: bool, surface
     true
 }
 
+priv fn refresh_part_mesh(file: std.path.OsPath, meta: typeo_core.DocumentMeta) -> Option<typeo_core.SceneIR> needs { std.sys.Fs } {
+    let .Some(active) = meta.active_configuration else { return .None }
+    let loaded = load_sw_from_path(file, .BRep, exact_options(.None)) ?? return .None
+    if loaded.doc.meta.active_configuration != meta.active_configuration || loaded.doc.meta.model_stamp != meta.model_stamp
+        || loaded.doc.meta.display_stamp != meta.display_stamp { return .None }
+    let part = StepPartReport {
+        reference: path_stem_or(file, "Part"), configuration: .Some(active.clone()),
+        expected_stamp: meta.model_stamp, source: .Some(file.display_safe()),
+    }
+    let diag = typeo_core.DiagnosticLog.new()
+    let budget = MeshFillBudget {}
+    let scene = matching_part_mesh(move loaded.doc, mut part, mut budget, mut diag)?
+    if !mesh_diagnostics_ok(diag, true, true) { return .None }
+    .Some(move scene)
+}
+
 priv fn mesh_for_export(
     file: std.path.OsPath, selection: ExchangeSelection, surface: bool, mut sources: Vec<str>,
 ) -> Option<typeo_core.SceneIR> needs { std.sys.Fs, std.sys.Stdio } fails { typeo_core.ExportError } {
@@ -1221,6 +1239,14 @@ priv fn mesh_for_export(
         if !mesh_diagnostics_ok(loaded.doc.diagnostics, selection.strict_mesh, surface) {
             std.sys.Stdio.eprintln("typeo convert: saved display data failed the requested mesh checks; no file was written")
             return .None
+        }
+        if !loaded.doc.scene.meshes.is_empty() && loaded.doc.meta.file_kind is .Part && loaded.doc.assembly.is_none()
+            && loaded.doc.meta.model_stamp is .Some(model) && loaded.doc.meta.display_stamp is .Some(display) && model != display {
+            if refresh_part_mesh(file, loaded.doc.meta) is .Some(scene) {
+                std.sys.Stdio.eprintln("typeo convert: replaced mismatched display with ${scene.total_triangles()} triangles from revision-matched saved solids at 0.02 mm deflection")
+                return .Some(move scene)
+            }
+            std.sys.Stdio.eprintln("typeo convert: could not regenerate a verified replacement; retaining the possibly stale saved display")
         }
         if !loaded.doc.scene.meshes.is_empty() || selection.strict_mesh || !(loaded.doc.meta.file_kind is .Part)
             || !mesh_diagnostics_ok(loaded.doc.diagnostics, false, true) {

@@ -239,6 +239,8 @@ pub struct DocumentMeta {
     pub modified_filetime: Option<u64> = .None
     pub configurations: Vec<str> = []
     pub active_configuration: Option<str> = .None
+    pub model_stamp: Option<u32> = .None
+    pub display_stamp: Option<u32> = .None
     pub materials: Vec<MaterialInfo> = []
     pub active_material_index: Option<u64> = .None
     pub custom_properties: Vec<CustomProperty> = []
@@ -253,4 +255,16 @@ pub struct DocumentMeta {
 
 pub fn DocumentMeta.new(file_kind: SwFileKind, container_kind: ContainerKind) -> DocumentMeta {
     DocumentMeta { file_kind, container_kind }
+}
+
+pub fn is_display_stamp_path(path: str) -> bool {
+    let start = "_DL_VERSION_"
+    let end = "/DLUpdateStamp"
+    if path.len() <= start.len() + end.len() || !str_starts_with_ascii_ci(path, start)
+        || !str_ends_with_ascii_ci(path, end) { return false }
+    for i in start.len()..path.len() - end.len() {
+        let b = path.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
 }

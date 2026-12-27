@@ -109,6 +109,9 @@ pub fn parse_document_with_options(
     }
     merge_ole_properties(ole_props, mut meta)
 
+    if (options.need_scene || options.need_parasolid) && !(file_kind is .Drawing) {
+        document_stamps(archive, mut meta, mut diag)
+    }
     if options.need_scene || options.need_bom {
         if archive.get_bytes_ci("swXmlContents/MATERIALTREE") is .Some(mat_bytes) {
             let (materials, binding) = parse_material_tree_with_binding(mat_bytes, mut diag, meta.active_configuration)
@@ -200,6 +203,11 @@ pub fn parse_document_with_options(
         }
     } else {
         typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    }
+
+    if !scene.meshes.is_empty() && meta.model_stamp is .Some(model) && meta.display_stamp is .Some(display)
+        && model != display {
+        diag.warn("sw.tess_document_revision_mismatch", "saved display stamp $display differs from document stamp $model; cached geometry may be stale")
     }
 
     // Copy final diagnostics into meta summary as well
