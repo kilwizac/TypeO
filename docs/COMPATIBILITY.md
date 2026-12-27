@@ -21,6 +21,7 @@ External part samples reported SOLIDWORKS years **2012, 2014, 2015, 2016, 2018, 
 | `bom` | Grouped JSON or CSV by saved identity and configuration, or an ungrouped JSON `tree` with component IDs, flags and placements. Assemblies require a readable saved root, even for grouped output. The grouped inventory skips envelope branches and respects each occurrence's own exclusion flag; it does not evaluate BOM templates, child display settings or the drawing's authored BOM. |
 | `table` | Literal CSV from an authored rectangular table. Irregular cells and runs stay in inspection JSON. |
 | `streams --dump`, `extract-xt --all-dir` | Decoded streams or full transmit payloads. New or empty output directory required. Use a separate path outside it for `extract-xt -o`. Generated transmit names keep their index and extension, shortening long configuration labels at a UTF-8 boundary. No delta replay. |
+| `extract-xt --bodies-dir` | Current binary body transmits for a directly saved imported part configuration, with `bodies.json` as a completion manifest. Requires a verified empty partition and a named `LocalBodies` directory. No native or hybrid part, assembly, unframed fallback, linked replacement, history, delta replay or geometry rewrite. Use separately from `-o` and `--all-dir`. |
 
 ## Assembly and configuration policy
 
@@ -67,7 +68,7 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 | `stl`, `obj` | Visible world-space triangles, millimeters by default; binary STL or OBJ with companion MTL | Flattened hierarchy; STL does not carry units or material semantics. STL rejects facets that collapse at binary32 precision after placement. |
 | `3mf` | Millimeter OPC package with placed **surface** resources | Reference geometry, not a manufacturing solid. Rejects incomplete placement or invalid triangles. |
 | `3mf-model` | Regenerated **part solids**, one connected oriented skin per body, exact position welding and topology checks | Rejects disconnected skins, including separate cavity shells. Does not check all possible self-intersections, union overlapping bodies or certify printability. |
-| `x_b` | First selected binary transmit; no geometry rewrite | Other payloads need `extract-xt --all-dir`. No combined assembly Parasolid writer. |
+| `x_b` | First selected binary transmit; no geometry rewrite | `parasolid.raw_partition` warns about an internal partition. Use `extract-xt --bodies-dir` for eligible imported parts or `--all-dir` for raw payloads. No combined assembly Parasolid writer. |
 
 ### Display versus regeneration
 

@@ -629,7 +629,7 @@ pub fn parse_xt(bytes: [u8]) -> XtDocument fails { typeo_core.ParseError } {
 }
 
 /// Parses a Parasolid XT transmit stream with a caller-specified node count cap.
-pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { typeo_core.ParseError } {
+pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64, require_eof: bool = false) -> XtDocument fails { typeo_core.ParseError } {
     let stream = "parasolid.xt"
     let header = parse_xt_header(bytes)?
     let key = std.crypto.SipKey.from_bytes(DOC_SIP_KEY)
@@ -681,6 +681,11 @@ pub fn parse_xt_with_limits(bytes: [u8], max_nodes: u64) -> XtDocument fails { t
                     stream,
                     offset: term_off,
                     detail: "invalid Parasolid terminator marker ${term_idx}",
+                }
+            }
+            if require_eof && r.remaining() != 0u64 {
+                fail typeo_core.ParseError.MalformedStream {
+                    stream, offset: r.pos(), detail: "trailing data after the Parasolid terminator",
                 }
             }
             saw_terminator = true

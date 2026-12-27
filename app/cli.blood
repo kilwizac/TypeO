@@ -125,6 +125,8 @@ pub enum TypeoCmd {
         out: Option<std.path.OsPath>
         @cli.Command(long: "all-dir", value_name: "DIR", help: "Write all selected Parasolid blobs to a new or empty directory")
         all_dir: Option<std.path.OsPath>
+        @cli.Command(long: "bodies-dir", value_name: "DIR", help: "Copy current imported part transmits and a manifest to a new or empty directory; requires an empty native partition")
+        bodies_dir: Option<std.path.OsPath>
         @cli.Command(long: "configuration", value_name: "NAME", help: "Limit extraction to one exact saved part configuration")
         configuration: Option<str>
     }

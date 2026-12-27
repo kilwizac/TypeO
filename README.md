@@ -86,6 +86,7 @@ Diagnostics:    2 (0 warning(s), 0 error(s))
 | Select a drawing sheet by its exact name | `typeo thumb drawing.SLDDRW --sheet "Sheet1" -o sheet.png` |
 | Extract an embedded model-based view | `typeo thumb part.SLDPRT --model-view 0 -o view.png` |
 | Extract every saved full Parasolid transmit | `typeo extract-xt part.SLDPRT --all-dir ./xt` |
+| Copy current bodies from an eligible imported part | `typeo extract-xt part.SLDPRT --bodies-dir ./bodies` |
 | List internal streams | `typeo streams part.SLDPRT --json` |
 
 Use `inspect --json` to find names and zero-based image/table indices. `bom` also takes `--configuration`; its default format is grouped JSON. Tree matrices are row-major with translations in meters. CSV preserves literal source text: import untrusted values as text, not spreadsheet formulas.
@@ -108,6 +109,8 @@ If two saved paths resolve to one file, restore their subdirectories. For `assem
 STEP includes sheets by default. `--prefer-solids` **omits sheet bodies in mixed parts** while retaining sheet-only parts and all solid shells, including voids. `check --json` shows the decoded counts and a separate `omitted_sheets` count. Add `--require-solids` to fail if any non-solid geometry would still be exported. Use `--require-solids` alone if no omissions are acceptable.
 
 On import, SOLIDWORKS can sew separate sheets into solids or drop faces. `check --json` reports `sheet_boundary_edges` including repeated occurrences and `parts[].sheet_edges` for retained sheets. A free edge can be intentional. Zero free edges does not prove a solid. `parasolid.crossing_sheet_trim` means two decoded trims cross and the face may not mesh. TypeO does not silently reshape it. For surface-heavy models, [compare the imported bodies and faces with the original](docs/VALIDATION.md#independent-solidworks-readback) before using the result.
+
+For imported parts with an empty native partition and a complete saved body directory, `extract-xt --bodies-dir DIR` bypasses STEP. It copies **one unmodified binary Parasolid transmit per current body** and writes `bodies.json` last. Use a new or empty directory and check the manifest before using any files. This does not combine the bodies, rebuild features or guarantee that another application can open them. `--all-dir` also includes history. `--to x_b` and `extract-xt -o` copy only the first record, which can be an internal modelling partition rather than a standalone part.
 
 Reference envelopes are not purchased parts. The grouped BOM skips them and their children. `bom --format tree` keeps the full hierarchy and marks `envelope` on the reference itself. STEP keeps the geometry, **not** the envelope status. If `assembly.envelope_geometry` appears, do not use the imported assembly for quantities or mass properties without checking those references.
 

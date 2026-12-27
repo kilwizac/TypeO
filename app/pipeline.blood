@@ -1158,6 +1158,13 @@ priv fn write_report(
     0u8
 }
 
+priv fn warn_raw_partition(blob: typeo_sw.ExtractedParasolid, mut diag: typeo_core.DiagnosticLog) {
+    let header = typeo_parasolid.parse_xt_header(blob.bytes.view_of()) ?? return
+    if header.transmit_kind is .Partition {
+        diag.warn("parasolid.raw_partition", "the first saved transmit is a modelling partition, not a standalone Parasolid part; use STEP for exchange or --bodies-dir for supported imported bodies")
+    }
+}
+
 /// Executes `typeo extract-xt`.
 pub fn run_extract_xt(
     file: std.path.OsPath,
@@ -1165,9 +1172,14 @@ pub fn run_extract_xt(
     all_dir_opt: Option<std.path.OsPath>,
     configuration: Option<str> = .None,
     binary_only: bool = false,
+    bodies_dir: Option<std.path.OsPath> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if out_opt is .None && all_dir_opt is .None {
-        std.sys.Stdio.eprintln("typeo extract-xt: specify -o <OUT> and/or --all-dir <DIR>")
+    if bodies_dir.is_some() && (out_opt.is_some() || all_dir_opt.is_some()) {
+        std.sys.Stdio.eprintln("typeo extract-xt: use --bodies-dir separately from -o and --all-dir")
+        return 2u8
+    }
+    if out_opt is .None && all_dir_opt is .None && bodies_dir is .None {
+        std.sys.Stdio.eprintln("typeo extract-xt: specify -o <OUT> and/or --all-dir <DIR>, or --bodies-dir <DIR>")
         return 2u8
     }
     let .Some(loaded) = load_sw_filtered_or_report(
@@ -1185,7 +1197,7 @@ pub fn run_extract_xt(
         let checked = exact_diagnostic(d)
         if checked.severity is .Error { diag.push(move checked) }
     }
-    let selected = if configuration is .None && out_opt is .None {
+    let selected = if configuration is .None && out_opt is .None && bodies_dir is .None {
         []
     } else if configuration is .None {
         selected_blobs(loaded.doc, loaded.doc.meta.active_configuration, mut diag)
@@ -1198,8 +1210,12 @@ pub fn run_extract_xt(
     if out_opt is .Some(_) && selected.len() > 1u64 {
         diag.warn("parasolid.more_blobs", "writing 1 of ${selected.len()} blobs to the output file; use --all-dir for the rest")
     }
+    if out_opt.is_some() && !selected.is_empty() { warn_raw_partition(loaded.doc.parasolid_blobs[selected[0]], mut diag) }
     emit_diagnostics_stderr(diag)
     if diag.has_errors() || (out_opt is .Some(_) && selected.is_empty()) { return 1u8 }
+    if bodies_dir is .Some(dir) {
+        return extract_body_set(loaded.doc, dir, selected.view_of(), configuration)
+    }
     let blobs = loaded.doc.parasolid_blobs.view_of()
     let first_bytes: [u8] = if out_opt.is_some() { blobs[selected[0]].bytes.view_of() } else { b"" }
     let written = try {
@@ -1471,7 +1487,7 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
         .Thumb { file, out, sheet, model_view } => run_thumb(file.path, out, sheet, model_view),
         .Bom { file, format, out, configuration } => run_bom(file.path, format, out, configuration),
         .Table { file, index, out } => run_table(file.path, index, out),
-        .ExtractXt { file, out, all_dir, configuration } => run_extract_xt(file.path, out, all_dir, configuration),
+        .ExtractXt { file, out, all_dir, configuration, bodies_dir } => run_extract_xt(file.path, out, all_dir, configuration, false, bodies_dir),
         .Check { file, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance, json } => {
             let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance }
             let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }

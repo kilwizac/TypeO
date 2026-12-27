@@ -111,7 +111,13 @@ The 31 sheet-only paths above contained 5,653 sheets and 51,049 faces. The origi
 
 Check each STEP shell against its own face list, not just the total. Walk oriented edge uses, verify adjacent endpoints and compare incidence counts with `parts[].sheet_edges`. In OCCT bind each transferred face back to the original STEP face and account for splits via its shell. Preserve unbound fragments in area and bounds calculations. A reader split one cylindrical face, giving 7,250 faces for a 7,249-face part. Changing the cylinder reference direction restored the exact count, with all faces meshed and less than 0.000000001 mm² change in the affected shell's area. This is an OCCT result, not a new SOLIDWORKS trial.
 
+After the sheet changes, both AP242 and AP214 transferred all 51,049 faces with a direct match to their STEP records, over 31 paths (23 distinct outputs per schema). There were 105,448 free edges, 90,904 paired edges and no conflicting uses. Shell bounds were unchanged from the earlier OCCT readback. Neither matching edges nor matching bounds rules out self-intersections or changes in a different reader.
+
 The two part paths and four assemblies with missing triangulations contain the same fitting. Its original sheet already failed the native self-intersection check. Independently evaluating the saved quadratic trims on their plane located ten interior crossings; the emitted splines also crossed ten times. The crossing warning identified all six paths and no other default path with retained non-solid bodies. `--prefer-solids` removes that sheet from the mixed part; it does not repair it.
+
+### Current imported bodies
+
+Independently inflate each directory record, read its state and compare the original bytes with the files named in `bodies.json`. Require exact lengths, hashes, face counts and indices, and no extra files. In the 1,786 part and assembly paths, `extract-xt --bodies-dir` accepted 124 parts and refused the rest. The 9,052 output bodies matched byte for byte. The sets excluded 54 inactive records and 124 empty partitions. Across the 73 accepted parts also measured in SOLIDWORKS, body and face totals matched the **original** documents, including all 31 sheet-only paths. Counts alone are not downstream import tests. The earlier fitting control imported one bare solid transmit in SOLIDWORKS with 62 faces and no body faults; that result does not cover the separate sheet.
 
 ### Opt-in bend check
 
