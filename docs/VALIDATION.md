@@ -1,0 +1,86 @@
+# Exchange validation
+
+The [compatibility snapshot](COMPATIBILITY.md#external-validation-snapshot) is a corpus measurement, not a certification. The CLI and its tests need no commercial SDK or modeling kernel. The checks below use **separate** readers outside this repository. Keep CAD inputs, validator dependencies, reports with source paths and generated files outside the checkout.
+
+## Start with the native tests
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood check && blood lint
+blood build typeo.main --release -o typeo
+./typeo --version
+```
+
+The local measurement used Linux x86-64, Blood 0.0.22 and Clang 18. For arithmetic and native memory checks, `blood test --release --guard`, `blood test --asan` and `blood test --ubsan` use separate builds. The sanitizer runs need the compiler-rt libraries matching Clang.
+
+## Try one assembly
+
+Use a private, writable output directory. Keep the input tree read-only. These examples use the NIST MTC CRADA assembly and its supplied parts in the same directory; replace the input with a complete package of your own.
+
+```sh
+src="SolidWorks/nist_mtc_crada_assembly_rev-D.SLDASM"
+typeo inspect "$src" --json > inspection.json
+typeo bom "$src" --format tree -o occurrences.json
+typeo bom "$src" --format csv -o computed.csv
+typeo table "$src" --index 0 -o authored.csv
+typeo check "$src" --json > preflight.json &&
+  typeo convert "$src" --to step -o model.step
+typeo convert "$src" --to glb --no-yup -o preview.glb
+typeo convert "$src" --to 3mf -o reference.3mf
+```
+
+Check for **one** root, **eight** referenced part definitions and **36** placed parts. The authored BOM quantities in saved row order are `1, 4, 1, 4, 1, 1, 14, 10`. Do not assume the computed BOM and an authored table have the same fields, sorting or grouping. The baseline GLB had only two mesh-bearing nodes for this input. A structurally valid glTF file alone is not evidence of a complete assembly.
+
+For a moved-reference example, the cryostat project documents three filename substitutions. From its `cad` directory:
+
+```sh
+typeo check ChipStage.SLDASM \
+  --map-part CPW_Stage.SLDPRT=sample_stage.SLDPRT \
+  --map-part Coax_Bracket.SLDPRT=cable_bracket.SLDPRT \
+  --map-part Coax_BracketBottom.SLDPRT=cable_bracket.SLDPRT --json
+```
+
+Expect four part instances and four revision mismatches. The fourth component, `CPW_Chip.SLDPRT`, resolves beside the assembly without a rename. Pass the same mappings to `convert` to produce STEP. Without mappings this input counts as **blocked** in the default results. `--match-revisions` blocks it even with mappings. A substitution is a decision by the caller, not proof that the file contents are identical.
+
+For a preview example, inspect `2024_robot/CHC.SLDPRT` from the ARIG snapshot below. The active `Vis CHC M3x10` has stamp 330 but the display has stamp 300. With `--no-yup`, the old mesh spans roughly −170 to +36 mm in Y. Default GLB regeneration should give −10 to +3 mm, matching the saved solid. `--strict-mesh` should reject the mismatched cache; explicit `--tessellate 0.02` should reproduce the regenerated mesh.
+
+### Check a mixed revision package
+
+The separate [NIST box dataset](https://doi.org/10.18434/T4/1503154) contains a useful control under `CAD/`. The Rev-A and Rev-B directories contain **byte-identical assemblies**, but Rev-B lacks the referenced Rev-A box. From `CAD/`, try:
+
+```sh
+src=NIST-MTC-CRADA-Models_Rev-B/nist_mtc_crada_assembly.SLDASM
+typeo check "$src" --json
+typeo check "$src" --no-local --search-dir NIST-MTC-CRADA-Models_Rev-A \
+  --match-revisions --json
+```
+
+The first check should block on the missing reference. The second should reproduce Rev-A: 36 placed parts, **40** solid occurrences. Its plate has five solids, also present in the supplied plate STEP. Explicitly mapping to the Rev-B box instead triggers a stamp mismatch (461 versus 542). Rev-C's assembly has two revision mismatches. Rev-D has 36 placed parts and 36 solids. These extra scenarios are controls, not additional paths in the coverage table.
+
+## Reproduce the measurements
+
+1. **Inventory.** Record relative path, byte length and SHA-256 for each input. Keep assembly trees intact. Count native paths, excluding temporary `~$` lock files, not existing neutral exports. Run the baseline and new executable against the same unchanged tree in separate output directories. Never count an old file after a failed command.
+2. **Default STEP.** For each part and assembly run `check --json` and `convert --to step` with no maps, search directories or overrides. Record exit, diagnostics, STEP size and hash. Repeat with `--prefer-solids` separately. For repeated runs, reuse a readback only when **both** native and freshly written STEP hashes match. Compare the solid count, not just the body count. A STEP definition can be used many times; representation counts are not instance counts.
+3. **Kernel readback.** With Open CASCADE 7.9.3.1 (Python `cadquery-ocp` 7.9.3.1.1), use `STEPControl_Reader`, transfer all roots, reject null shapes and run `BRepCheck_Analyzer` before and after `BRepMesh_IncrementalMesh(shape, 0.05, false, 0.25, false)`. Distances are in millimeters, angles in radians. Check status flags and inspect **every face** for a nonempty triangulation. Reader healing, seam splitting and representation grouping can change face/shell counts. Neither a zero exit nor a shape-valid solid guarantees usable triangulation or source fidelity.
+4. **Hierarchy.** Use `STEPCAFControl_Reader` and XCAF labels. Independently traverse `swConfiguration` → `swModelRef` → `swReference` in the saved component XML. Compare the selected root, names, order, shared definitions, parents, placements and occurrence-specific variants, skipping suppressed branches. Transpose saved row-vector matrices and convert translations to millimeters; compare components to `1e-6` absolute. Track extra geometry children below mixed leaves separately. Check the entire occurrence BOM, including suppressed rows, against the XML in meters.
+5. **Reference geometry.** Compare single solids to matching published STEP references using adaptive `BRepGProp` integration at `1e-10` and `BRepBndLib.AddOptimal` without triangulation or shape tolerance inflation. Measure volume and area relative to the reference, and maximum coordinate difference in bounds and centroid. Do not include PMI graphics or unrelated sheet geometry in a solid's bounds. Different reference editions are not independent parts.
+6. **Meshes.** Export `--to glb --no-yup` twice. Check hashes, accessor lengths, index bounds, finite vertices, unit normals, node paths and composed visible placements against the native XML. Run Khronos `gltf-validator` 2.0.0-dev.3.10. Repeat with `--fill-missing` on assemblies. For regenerated parts (`--tessellate 0.02`), weld exact float32 positions for incidence analysis, require opposite edge pairs, positive oriented volume, nonzero areas and agreement with every corner normal. Compare each output to its STEP solids; this measures agreement between two conversions, not with an independent original design.
+7. **3MF.** Check ZIP CRCs, content types, relationships and model XML against [OPC](https://ecma-international.org/publications-and-standards/standards/ecma-376/) and [3MF Core](https://github.com/3MFConsortium/spec_core/tree/1.4.0). Load in strict lib3mf 2.5.0 and compare placed triangles to GLB, allowing exactly the GLB binary32 storage conversion from meters. For `3mf-model`, independently check each mesh with Manifold3D 4.0.0: status, vertex/triangle counts, signed volume, connectedness and Euler characteristic. Do not treat a `surface` object as a `model`.
+8. **Saved records.** Compare extracted XT bytes with an independent CFB/DEFLATE/zlib read, excluding deltas. Check saved mass fields and rebuild flags by slot. Decode each named PNG with a separate image decoder and compare bytes to the saved entry. Read authored table cells from XML and parse the exported CSV with a CSV reader, including quoted multiline cells.
+9. **Precision policy.** Compare `step_uncertainty_mm` with the STEP `UNCERTAINTY_MEASURE_WITH_UNIT` value and `max_source_tolerance_mm` with the maximum across the source rows. Repeat with `--max-source-tolerance 0.005`. A passing job must have a decoded peak at or below this limit. Check imported tolerances separately: reader healing can create new tolerances.
+10. **Negative controls.** Repeat with unresolved, renamed, conflicting, stale and missing configuration references; check strict modes. Try malformed chunks and attachment mappings, an input alias as destination, nonempty extraction directories and a failing OBJ companion target. Expect a nonzero result and no replacement of protected files. Do not intentionally damage original inputs.
+
+## External corpus and attribution
+
+No sample CAD files are distributed here. Counts are paths, including repeated geometry across project snapshots: 1,396 distinct part hashes out of 1,603 part paths. All 183 assembly hashes and 89 drawing hashes were distinct.
+
+| Source | Parts | Assemblies | Drawings |
+|---|---:|---:|---:|
+| [Cryostat stage](https://github.com/paulggin/solidworks-cryostat-sample-stage/tree/77751f2461a130f7f5d9ed4111da787ecb9cc4f2), MIT, © 2026 Paul Gin | 3 | 1 | 2 |
+| [Panthera-HT](https://github.com/HighTorque-Robotics/Panthera-HT_Model/tree/0d81e76ccad34c7587c810b9410076606d1ece12), `1_sw2024`, MIT, © 2026 HighTorque Robotics | 159 | 20 | 34 |
+| [CAD projects](https://github.com/ARIG-Robotique/cad-projects/tree/1d21ceadbe350cbb573afa2392fb4dc6f6773155), selected top-level files, MIT, © 2020–2024 Association ARIG Robotique | 1,414 | 161 | 53 |
+| [NIST MBE PMI validation and testing](https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0), [NIST data terms](https://www.nist.gov/open/license) | 27 | 1 | 0 |
+
+ARIG directories: `2019_all`, `2020_all`, `2020_vision_balise`, `2021_caisse`, `2021_nerell`, `2021_odin`, `2021_vision_centrale`, `2022_caisse`, `2022_robots`, `2022_table`, `2022_vitrine`, `2024_pami`, `2024_robot`, `2024_vision`. Use actual LFS content, not pointer text. Third-party library subdirectories were not recursively collected. A missing reference means unavailable **in this test layout**, not necessarily absent upstream.
+
+NIST source packages: [2012 CTC](https://www.nist.gov/document/nist-ctc-pmi-cad-models), [2015 FTC](https://www.nist.gov/document/nist-ftc-pmi-cad-models), [2018 MBD](https://www.nist.gov/document/nist-ftc-ctc-pmi-cad-models), [MTC assembly](https://www.nist.gov/document/nist-cad-models-mtc-assembly) and [reference STEP](https://www.nist.gov/document/nist-pmi-step-files). The tests are independent; NIST does not endorse TypeO. Use of PMI test cases does not imply semantic PMI support.

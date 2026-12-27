@@ -1,45 +1,41 @@
-# TypeO Compatibility & Support Matrix
+# TypeO compatibility
 
-This document provides an honest, up-to-date account of what TypeO currently supports, what operates in best-effort / diagnostic mode, and what is intentionally out of scope for a pure-Blood, kernel-free CAD exchange tool.
+TypeO exchanges saved data. A file with a recognized header may have no saved model, an outdated configuration, missing components or unsupported surface definitions. The [validation protocol](VALIDATION.md) explains the numbers below. They describe specific public files, not a guarantee for every model from a given release.
 
-**Legend**:
-- **Supported** — Implemented, unit-tested, and verified end-to-end.
-- **Partial** — Core structure works; specific edge cases emit structured `DiagnosticLog` warnings.
-- **Planned** — Designed in [`docs/FORMAT_SPEC.md`](docs/FORMAT_SPEC.md), not yet fully implemented.
-- **Out of Scope** — Requires a proprietary feature-history solver or commercial kernel.
+## Containers and documents
 
----
+| Reader | Scope | Boundaries |
+|---|---|---|
+| Classic MS-CFB v3/v4 | 512/4,096-byte sectors, DIFAT/FAT/MiniFAT/MiniStream, property sets and GUID-framed `__ZLB` | Legacy display layouts vary; a separate `__Zip` wrapper is not established by this evidence. |
+| Modern chunks | Per-file rotated UTF-8 names, selective raw DEFLATE, CRC and size checks | A warning on a stream unrelated to the requested geometry is not proof of geometry loss. |
+| Hybrid and ZIP/OPC | Embedded modern streams, stored/deflated ZIP entries | Container support is not full 3DEXPERIENCE document support. |
 
-## 1. SOLIDWORKS File Container Eras
+External part samples reported SOLIDWORKS years **2012, 2014, 2015, 2016, 2018, 2020, 2023, 2024 and 2025**. In particular, recognizing a 2026 build number does not establish support for every 2026 record. The corpus contains 924 parts marked 2018, so these are **not** independent trials across all releases.
 
-| Era / Format | SOLIDWORKS Versions | Internal Build | Status | Notes |
-|---|---|---|---|---|
-| **Classic MS-CFB v3 (512B sectors)** | SW 2000 – SW 2014 | `1500` – `7000` | **Supported** | Full DIFAT/FAT/MiniFAT/MiniStream, 32-bit size masking, RB-tree traversal + cycle guards, `[MS-OLEPS]` property sets. |
-| **Classic MS-CFB v4 (4096B sectors)** | SW 2008 – SW 2014+ | `3800+` | **Supported** | Full 4096B sector & 64-bit stream size support. |
-| **Hybrid OLE2 + Modern Chunks** | Transition / mixed files | `8000+` | **Supported** | Automatically detects embedded `14 00 06 00 08 00` chunk streams inside OLE2 wrappers and promotes to `HybridOle2Modern`. |
-| **Modern Chunk Container** | **SW 2015 – SW 2026+** | `8000` – `19000+` | **Supported** | Auto-detects 6-byte chunk marker within first 64B, decodes per-file ROL stream names (`buf[7] & 7`), selectively skips unneeded streams with zero-inflate fast paths, inflates raw DEFLATE with 1 GiB cumulative archive cap, verifies IEEE CRC-32 + exact length, and flags duplicate streams. |
-| **ZIP / OPC Container** | 3DExperience / OPC variants | — | **Partial** | Stored & raw-DEFLATE ZIP entry extraction implemented in `typeo_container`; full 3DExperience schema mapping is evolving. |
+| Command or field | What it means |
+|---|---|
+| `inspect` / `convert --to json` | Summary and custom properties, materials, streams and counts, cached configuration details, sheet metadata, tables, model images and diagnostics where present. Not a full model dump. |
+| `configuration_details` | Slot, exact name, active flag, saved XT count, optional last-modified stamp, rebuild flag and saved mass properties in SI units. Missing is distinct from zero. |
+| `meta.model_stamp`, `meta.display_stamp` | Optional document and display revision markers. These are distinct from the per-configuration and assembly component stamps. |
+| `thumb` | Saved preview, exact named drawing sheet, or zero-based model image. Validated sheet and model PNGs are copied, not rerendered. No vector extraction or semantic annotation translation. |
+| `bom` | Grouped JSON or CSV by saved part identity and configuration, or an ungrouped JSON `tree` with component IDs, flags and placements. Not the drawing's authored BOM. |
+| `table` | Literal CSV from an authored rectangular table. Irregular cells and runs stay in inspection JSON. |
+| `streams --dump`, `extract-xt --all-dir` | Decoded streams or full transmit payloads. New or empty output directory required. No delta replay. |
 
----
+## Assembly and configuration policy
 
-## 2. Document Types & Extracted Data
+- **Selection:** STEP, raw part extraction, regenerated part meshes and assembly BOMs accept explicit saved configuration names. A missing, ambiguous or uncached explicit selection is not silently replaced by the active one. Display caches are not arbitrary configuration selectors.
+- **Parts:** keep separate imported bodies, and suppress an earlier imported state where substantial vertex overlap indicates a superseding partition body. This is a heuristic, not reconstruction of feature history. A special path recognizes a uniquely bound, saved linked import in a verified empty partition.
+- **Assemblies:** use the saved tree and parent-relative placements. Hidden and BOM-excluded components still belong to STEP; suppressed ones do not. Display scenes exclude hidden and suppressed branches. Flexible assemblies are saved poses only. Repeated components share product definitions unless configuration or occurrence-specific edits differ.
+- **Resolution:** read allowed local files, explicit mappings, embedded imported components and supported virtual components, including verified nested owners. Keep the matching configuration for each occurrence. Unresolved paths, ambiguous matches, unsupported placements and unverified body replacements block STEP.
+- **Freshness:** a saved part needing a rebuild or a differing stamp can produce a warning on ordinary STEP. `--match-revisions` requires known equal stamps on referenced part configurations. A stale assembly configuration or an unverified assembly edit is not safe to substitute. Matching stamps are not proof of identity.
+- **Sheets:** default STEP keeps surface bodies. `--prefer-solids` removes sheet bodies only from mixed parts and reports their count separately; this changes the deliverable. `--require-solids` rejects any remaining non-solid bodies. Neither option reconstructs solids from open surfaces.
+- **Tolerance:** `--max-source-tolerance MM` rejects a selected source whose decoded edge or vertex tolerance exceeds a positive threshold in millimeters, including topology from sheets before optional omission. `step.loose_topology` warns when a scaled peak exceeds the emitted STEP context uncertainty. Neither measurement guarantees downstream precision.
+- **Preflight:** `check --json` exercises selection, decoding and default AP242 encoding in memory. It checks neither destination access nor downstream topology, meshing, application-specific tolerances or authoring fidelity.
 
-| Capability | `.SLDPRT` (Part) | `.SLDASM` (Assembly) | `.SLDDRW` (Drawing) | Notes |
-|---|---|---|---|---|
-| Container & stream listing / dump | **Supported** | **Supported** | **Supported** | Path-sanitized dump prevents `..` traversal. |
-| Version & build code detection | **Supported** | **Supported** | **Supported** | Reads `_MO_VERSION_<N>`, `Header2`, `ISolidWorksInformation`, and `[MS-OLEPS]`. |
-| Summary & custom properties | **Supported** | **Supported** | **Supported** | Merges modern `docProps/{core,custom,Config-N-Properties,Cutlist-Properties}.xml` + classic `[MS-OLEPS]`. |
-| Preview thumbnail (`PreviewPNG` / `Preview`) | **Supported** | **Supported** | **Supported** | Scans for PNG magic (`89 50 4E 47 0D 0A 1A 0A`) to skip leading wrapper bytes; supports `Images/Sheet_<idx>` on drawings. |
-| Configurations & `MATERIALTREE` | **Supported** | **Supported** | **Partial** | Discovers `Config-<N>`, reads names and the active configuration from `CMgrHdr2`, `KeyWords` `SourceIndex`, material density/colors. Inactive configs only contain geometry if saved cached by SOLIDWORKS. |
-| Assembly tree, transforms & BOM | N/A | **Supported** | **Partial** | Parses `swXmlContents/COMPINSTANCETREE` (incl. abbreviated suppressed entries & 16-double `swTransform`), `ExternalReferences`, and Windows→POSIX path resolution. |
-| Cached display meshes | **Supported** | **Supported** | **Partial** | Parses both class-marked `uoTempFaceTessData_c` (`Contents/DisplayLists*`) and headerless SW 2023–2024+ `FaceTessellations/*` streams, plus classic `DisplayLists__ZLB` zlib fallback. |
-| Embedded Parasolid XT extraction | **Supported** | **Partial** | N/A | Extracts GUID-wrapped multi-chunk zlib blobs from `Config-N-Partition` with automatic `FeatureBodies/LocalBodies` fallback (imported parts). STEP export uses the active configuration only, and leaves out an imported body when an edited version of it is also saved. Assemblies reference external part files for child B-Rep solids. |
-| 2D drawing sheet vectors → DXF / SVG | N/A | N/A | **Planned** | Sheet names, views, model refs, and sheet preview thumbnails are extracted today; 2D Detailing Mode vector export is planned for Phase 4. |
-| Parametric feature history rebuild | **Out of Scope** | **Out of Scope** | **Out of Scope** | TypeO extracts saved cached B-Rep/mesh states; it does not evaluate sketches, constraints, or mates. |
+## Parasolid XT and B-Rep coverage
 
----
-
-## 3. Parasolid XT & B-Rep Entity Coverage (`typeo_parasolid`)
+Supported below means the implementation handles the described forms, not every possible trim or combination. Partial means explicit restrictions apply.
 
 TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a clean-room `SCH_13006` baseline plus embedded schema delta edit scripts (`0xFF`, `C`/`D`/`I`/`A`/`Z`) and full inline definitions for post-V13 node types.
 
@@ -52,48 +48,56 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 | **Tolerant Edges & P-Curves** | `SP_CURVE` (137) | **Partial** | Evaluates 2D UV `SP_CURVE` on analytic, NURBS, swept, revolved, and offset host surfaces when `edge.curve == 0` (chord-length-parameterized `B_SPLINE_CURVE`, aimed at 0.0005 mm, with tolerance-consistent endpoint snapping to edge vertices and full `TRIMMED_CURVE`/`SP_CURVE`/`B_CURVE` sense handling), preserves `CoEdge.pcurve`, and propagates edge tolerances into STEP uncertainty, up to 0.005 mm. STEP export stops with an error if the host surface cannot be evaluated. |
 | **Swept & Revolved Surfaces** | `SWEPT_SURF` (67), `SPUN_SURF` (68) | **Supported** | Exported exactly as STEP `SURFACE_OF_LINEAR_EXTRUSION` and `SURFACE_OF_REVOLUTION`. A circle spun around an axis through its center is exported as `SPHERICAL_SURFACE`. |
 | **Offset Surfaces** | `OFFSET_SURF` (60) | **Supported** | Exported as exact STEP `OFFSET_SURFACE` (with distance sign negation on `'-'` basis sense; zero offsets simplify directly to their basis surface). Tolerant-edge `SP_CURVE` evaluation also supports offset host surfaces. |
-| **Rolling-Ball & Cliff-Edge Blends** | `BLENDED_EDGE` (56, `'R'` & `'E'`), `BLEND_BOUND` (59) | **Supported** *(constant-radius)* | Constant-radius rolling-ball (`'R'`) and cliff-edge (`'E'`) fillets (`\|range[0]\| == \|range[1]\| > 0`, `thumb_weight == [1, 1]`) — including recursive blend-on-blend supports, zero-radius `'E'` cliff helpers, and `OFFSET_SURF` / `SWEPT_SURF` supports — are fitted via exact canal-surface projection to rational `(u_deg<=3, v_deg=2)` `B_SPLINE_SURFACE`s with outward natural normals. `BLEND_BOUND` contact curves refine directly onto the mating support surface without grazing-angle singularity. Unsupported variants (variable-radius `'V'`, unequal ranges, non-unit conic `thumb_weight`, or degenerate blends) remain `ProceduralApprox` (`fallback: .None`) so STEP export stops cleanly with an error instead of dropping faces. |
+| **Rolling-Ball & Cliff-Edge Blends** | `BLENDED_EDGE` (56, `'R'` & `'E'`), `BLEND_BOUND` (59) | **Partial** *(constant-radius)* | Constant-radius rolling-ball (`'R'`) and cliff-edge (`'E'`) fillets (`\|range[0]\| == \|range[1]\| > 0`, `thumb_weight == [1, 1]`) — including recursive blend-on-blend supports, zero-radius `'E'` cliff helpers, and `OFFSET_SURF` / `SWEPT_SURF` supports — are fitted using canal-surface projection to rational `(u_deg<=3, v_deg=2)` `B_SPLINE_SURFACE`s with outward natural normals. `BLEND_BOUND` contact curves refine directly onto the mating support surface without grazing-angle singularity. Unsupported variants (variable-radius `'V'`, unequal ranges, non-unit conic `thumb_weight`, or degenerate blends) remain `ProceduralApprox` (`fallback: .None`) so STEP export stops cleanly with an error instead of dropping faces. |
 | **Intersections & Foreign Procedural Entities** | `INTERSECTION` (38) + `CHART` (40) + `LIMIT` (41), `PE_SURF` (120), `PE_CURVE` (130) | **Partial (Diagnostic)** | Decoded safely without crashing; `INTERSECTION` curves are trimmed per edge to `[start_vertex, end_vertex]` (incorporating only `LIMIT.hvec[0]` to avoid tangency-tip U-turns, honoring `sense` and closed/looping charts), refined onto `surface[0] ∩ surface[1]` (or `BLEND_BOUND` contact surfaces) via damped Newton projection + adaptive subdivision, and emitted as chord-length-parameterized B-splines with a `PARASOLID_PROCEDURAL_ENTITY` warning. Foreign `PE_SURF`/`PE_CURVE` entities stop STEP export cleanly with an error. |
 | **Attributes / Colors** | `SDL/TYSA_COLOUR` (`_2`), `SDL/TYSA_TRANSPARENCY` / `SDL/TYSA_TRANSLUCENCY_2` | **Supported** | Propagated (both v1 and SW 2024 `_2` attribute names) to face/body colors in `BRepModel` and STEP `STYLED_ITEM`. |
 | **Standalone ASCII `.x_t` / Native-Machine Binary** | `**...` ASCII XT, non-zero `PS` flavour | **Partial** | Header detected cleanly; non-neutral native-machine binary is rejected with an explicit diagnostic. |
 | **Delta Rollback Streams** | `(deltas)` transmits | **Partial** | Detected and classified separately from `partition`/`part` transmits; delta playback is not applied. |
 
----
+## Output choices
 
-## 4. Export Targets (`typeo_export`)
+| Target | Geometry | Important limits |
+|---|---|---|
+| `step`, `ap242`, `ap214` | Saved part or assembly B-Rep in millimeters, shared definitions, placements and supported face/body colors | Unsupported geometry can stop the whole export. Procedural fits and imported topology need receiving-kernel checks. No editable feature history or semantic PMI. |
+| `glb` | glTF 2.0 scene in meters, Y up unless `--no-yup`, shared meshes, node transforms and compatible material swatches | No promise of original textures, decals, lighting or rendered appearance. |
+| `stl`, `obj` | Visible world-space triangles, millimeters by default; binary STL or OBJ with companion MTL | Flattened hierarchy; STL does not carry units or material semantics. |
+| `3mf` | Millimeter OPC package with placed **surface** resources | Reference geometry, not a manufacturing solid. Rejects incomplete placement or invalid triangles. |
+| `3mf-model` | Regenerated **part solids**, one connected oriented skin per body, exact position welding and topology checks | Rejects disconnected skins, including separate cavity shells. Does not check all possible self-intersections, union overlapping bodies or certify printability. |
+| `x_b` | First selected binary transmit; no geometry rewrite | Other payloads need `extract-xt --all-dir`. No combined assembly Parasolid writer. |
 
-| Target Format | CLI `--to` | Input IR | Status | Details & Caveats |
-|---|---|---|---|---|
-| **ISO 10303-21 STEP AP242** | `step`, `ap242` | `BRepModel` | **Supported** | Deterministic `#1..#N`, mm units, exact analytics & clamped rational/non-rational NURBS (alphabetical complex entities), `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` / `SHELL_BASED_SURFACE_MODEL`, RGB `STYLED_ITEM` colors, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` assembly placement. Periodic seamless surfaces without explicit seam edges may require healing in strict downstream kernels. One part of the 105-part test, `spitzer_basiert.SLDPRT`, still fails Open CASCADE `BRepCheck_Analyzer` ([#5](https://github.com/kilwizac/TypeO/issues/5)). |
-| **ISO 10303-21 STEP AP214** | `ap214` | `BRepModel` | **Supported** | `AUTOMOTIVE_DESIGN` schema with the same B-Rep, color, and assembly entity support. |
-| **glTF 2.0 Binary (`.glb`)** | `glb` | `SceneIR` | **Supported** | Spec-compliant 12B header, 4-byte-aligned JSON (`0x20` padded) + BIN (`0x00` padded), required `POSITION` min/max, unit `NORMAL`s, `pbrMetallicRoughness` materials, same-material `FaceSpan` coalescing and node-exclusive multi-mesh batching while preserving shared mesh instancing, column-major matrix transpose, optional `--no-yup`. |
-| **Binary STL (`.stl`)** | `stl` | `SceneIR` | **Supported** | 80B header never starting with `"solid "`, flattened world transforms, negative-determinant reflection winding correction, computed unit facet normals, mm default scale. |
-| **Wavefront OBJ + MTL** | `obj` | `SceneIR` | **Supported** | Automatically writes companion `.mtl`, globally cumulative 1-based vertex/normal indices across objects, sanitized tokens, reflection winding correction. |
-| **Raw Parasolid Binary (`.x_b`)** | `x_b` | Extracted blob | **Supported** | Direct passthrough of inflated Parasolid transmit stream (`Config-N-Partition` or `LocalBodies`). |
-| **BOM JSON & RFC 4180 CSV** | `bom` subcommand | `BomReport` | **Supported** | Pretty JSON and strict RFC 4180 CRLF CSV with proper quote escaping. |
-| **IGES / DXF / SVG** | — | — | **Planned** | Deferred to post-v0.1 milestones. |
+### Display versus regeneration
 
----
+GLB, STL, OBJ and reference 3MF prefer saved display triangles. TypeO checks named/numbered occurrence bindings, configuration and stamp evidence where available. It can skip an incorrect display or warn that a preview is incomplete or stale. Exactly empty strip triangles may be removed with a warning. `--strict-mesh` rejects display-integrity and placement warnings and disables automatic preview regeneration.
 
-## 5. Known Practical Limitations
+- `sw.tess_document_revision_mismatch` means the saved display and document have different revisions. It does not prove a shape change. For a standalone part, TypeO tries the active configuration's saved solids at 0.02 mm if there is exactly one matching name and stamp and no rebuild flag. Otherwise it retains the cache with an explicit warning. Existing assembly displays are not regenerated.
+- `--fill-missing` opts into external assembly mesh lookup. It requires an exact configuration and matching saved stamp for each missing visible leaf. It does **not** rewrite existing stale displays. It is unavailable for virtual/embedded substitutions or unresolved assembly edits.
+- When no part cache is present, a supported part can fall back to the B-Rep at 0.02 mm. `--tessellate MM` explicitly uses this path even when a cache exists. `3mf-model` always regenerates rather than reclassifying a saved display.
+- The bounded tessellator handles planar profiles with holes, supported analytic trims, sampled spline edges and a single simple trim on certain open clamped degree 1–3 spline surfaces. It verifies sharing, winding and positive body volume. Unsupported projections, folds, trims, invalid shell incidence or exhausted limits fail rather than producing a partial part. Chord deflection is **not** a certified Hausdorff, volume or manufacturing tolerance.
+- A preview is not a model rebuild. There is no mate solver, sketch/feature evaluator, native SOLIDWORKS writer, IGES writer or DXF/SVG drawing export.
 
-1. **Uncached Inactive Configurations**: SOLIDWORKS only guarantees saved Parasolid partitions and display tessellations for the last-saved active configuration unless the author explicitly rebuilt all configurations or enabled Display Data Marks.
-2. **External Assembly Resolution**: `.SLDASM` files reference child `.SLDPRT`/`.SLDASM` files by Windows path rather than inlining full child B-Rep solids. Full assembly B-Rep export requires child part files to be reachable relative to the assembly or via search directories; single-file `.SLDASM` inspection still extracts the complete BOM, transforms, properties, and any cached `FaceTessellations`.
-3. **Virtual / In-Context Components & Pack-and-Go Renames**: Virtual components embedded inside assemblies and deeply procedural surface-surface intersections/variable-radius blends remain active areas of ongoing improvement.
-4. **No B-Rep Kernel Healing**: Because TypeO is 100% pure Blood with zero C++ dependencies, it exports exact topology/geometry directly rather than running heavy geometric healing or B-Rep re-tessellation. If any surface in a part cannot be converted, STEP export stops with an error and writes no file.
-5. **Files Without Saved Geometry**: Some parts hold neither a Parasolid body nor a display mesh, for example sketch-only parts. There is nothing to convert until they are rebuilt and saved in SOLIDWORKS.
-6. **Outdated Display Meshes**: GLB, STL and OBJ use the display mesh as SOLIDWORKS saved it. It can differ from the exact geometry in the same file, and TypeO does not check for this. STEP is not affected.
+## External validation snapshot
 
----
+Tests used 1,875 paths, including repeated files across project snapshots. **Do not add the optional rows to the default rows.** Baseline is [87dc97e](https://github.com/kilwizac/TypeO/commit/87dc97e4714ce314e2ef84fd6c557341314ae963). See [method, corpus and attribution](VALIDATION.md).
 
-## 6. Real-File Test Results
+| Measurement | Parts (1,603 paths) | Assemblies (183 paths) |
+|---|---:|---:|
+| Baseline STEP passing Open CASCADE shape check | 1,591 | 0 |
+| Current default STEP passing before and after meshing | 1,602 | 168 |
+| Default STEP with triangles on **every** transferred face | 1,600 | 164 |
+| With `--prefer-solids`, passing and fully meshed | 1,602 | 168 |
+| `--require-solids` preflight, no omissions | 1,548 | 136 |
+| `--prefer-solids --require-solids` preflight | 1,556 | 141 |
+| `--max-source-tolerance 0.005` preflight | 1,515 | 130 |
+| GLB produced, no validator errors or warnings | 1,587 | 182 |
+| Reference 3MF opened by strict lib3mf | 1,587 | 180 |
+| With `--fill-missing`, complete visible GLB and reference 3MF | — | 183 |
+| Forced GLB regeneration at 0.02 mm | 1,044 | — |
+| Verified model 3MF at 0.02 mm | 1,042 | — |
 
-STEP export was run on 105 public SOLIDWORKS parts and checked with Open CASCADE 7.9.3 `BRepCheck_Analyzer` (the parts are not stored in this repository):
+One part was sketch-only. Of the 15 blocked assemblies, nine lacked required references under the default roots, five lacked verifiable edit bindings, and one referenced a part with no exportable body. Revision matching was stricter: 149 assemblies passed. Seven default XCAF imports expose extra representation children **below** mixed part leaves. The six incomplete STEP files all contain the same crossing sheet trim in two versions of a pneumatic fitting. Removing sheets explicitly is a different product, not a repair of that trim.
 
-| Result | Parts | Notes |
-|---|---:|---|
-| Exported and passed Open CASCADE's shape check | 91 | Includes both rolling-ball and cliff-edge fillet parts from [#4](https://github.com/kilwizac/TypeO/issues/4) |
-| Exported, but failed the shape check ([#5](https://github.com/kilwizac/TypeO/issues/5)) | 1 | `spitzer_basiert.SLDPRT` opens as a shell with a small gap |
-| Stopped with an error: no geometry saved in the file | 13 | Expected (sketch-only or unsaved cached bodies) |
+Of 1,551 parts with saved display meshes, 137 had differing document/display stamps. TypeO regenerated 95 and warned on the 42 retained previews. Another 36 parts without a display were generated. Among assemblies, 91 cached scenes carried a document-level revision warning. A complete scene here means all expected visible placements were present, **not** that the cached shapes were current.
 
-Of the 90 originally exported parts, 62 also had a display mesh to compare with; volume, surface area, and overall size agreed for 54 of them (within 2%, 2%, and 0.1 mm).
+The 89 drawing paths provided 90 named sheet PNGs and 262 saved model-view references. Separately, parts and assemblies supplied 51 embedded model-view PNGs. A saved image is not semantic PMI.
+
+The historical [issue 5](https://github.com/kilwizac/TypeO/issues/5) sample was not available for this run. Its earlier gap report remains open evidence; the larger corpus does not establish that it was fixed.

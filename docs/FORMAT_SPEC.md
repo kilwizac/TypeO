@@ -1,7 +1,7 @@
 # TypeO Clean-Room Binary Format & CAD Exchange Specification
 
 > **Audience**: TypeO implementation modules (`typeo_container`, `typeo_sw`, `typeo_parasolid`, `typeo_export`, and `app`).
-> **Scope**: Pure-Blood, zero-FFI parsing of native SOLIDWORKS files (`.SLDPRT`, `.SLDASM`, `.SLDDRW`) across classic MS-CFB v3/v4 (pre-2015) and modern SOLIDWORKS (2015–2026+) containers, plus exact B-Rep and mesh export to ISO 10303-21 STEP (AP214/AP242), glTF 2.0 / GLB, Binary STL, and Wavefront OBJ+MTL.
+> **Scope**: Pure-Blood, zero-FFI parsing of native SOLIDWORKS parts, assemblies and drawings across classic MS-CFB v3/v4 and modern chunk containers. STEP AP214/AP242 uses the stored B-Rep including fitted procedural geometry. Display and regenerated mesh outputs include GLB, binary STL, OBJ + MTL and 3MF. These are observations on specific records, not compatibility guarantees by release year.
 > **Clean-Room Policy**: Derived solely from open standards (`[MS-CFB]`, `[MS-OLEPS]`, ISO 10303-21, Khronos glTF 2.0, public Parasolid XT format documentation) and permissively licensed open research. Never bundle proprietary schema files, vendor SDKs, or copyrighted CAD models.
 
 ---
@@ -9,7 +9,7 @@
 ## Table of Contents
 
 1. [MS-CFB v3/v4 & `[MS-OLEPS]` Specification](#1-ms-cfb-v3v4--ms-oleps-specification)
-2. [Modern SOLIDWORKS (2015–2026+) Container Specification](#2-modern-solidworks-20152026-container-specification)
+2. [Modern SOLIDWORKS chunk container](#2-modern-solidworks-chunk-container)
 3. [SOLIDWORKS Document Streams & Metadata](#3-solidworks-document-streams--metadata)
 4. [Tessellation & DisplayList Binary Specification](#4-tessellation--displaylist-binary-specification)
 5. [Parasolid XT Binary Transmit (`x_b` / `p_b`) Specification](#5-parasolid-xt-binary-transmit-x_b--p_b-specification)
@@ -178,9 +178,9 @@ At `section_offset + offset`: **NO `TypedPropertyValue` header!** Begins directl
 
 ---
 
-## 2. Modern SOLIDWORKS (2015–2026+) Container Specification
+## 2. Modern SOLIDWORKS chunk container
 
-Starting in SOLIDWORKS 2015 (internal build `8000`), Dassault replaced plain OLE2 compound files with a compact flat chunk container (~50% smaller) using raw DEFLATE compression, CRC-32 checksums, and per-file byte-rotated stream names.
+This family, seen in files from the 2015 era onward, uses raw DEFLATE compression, CRC-32 checksums and per-file byte-rotated stream names. Detect the container from its signatures rather than relying on a year or filename.
 
 ### 2.1 File Format Auto-Detection Order
 
@@ -299,7 +299,8 @@ Parse from **both** modern XML streams (SW 2015+) and classic `[MS-OLEPS]` strea
   - Drawings (`.SLDDRW`): match sheet name index from `SheetPreviews/SheetNames` → `Images/Sheet_<idx>`, fallback `PreviewPNG`.
 - **Critical Parsing Rule**: SOLIDWORKS sometimes prepends binary wrapper bytes before the PNG header!
   - Scan the stream for the 8-byte PNG signature: `89 50 4E 47 0D 0A 1A 0A`.
-  - Optionally trim at the end of the `IEND` chunk (`49 45 4E 44 AE 42 60 82`, +8 bytes) if trailing garbage exists; otherwise slice from signature to end of stream.
+  - For named sheets and model-based views, do not treat a signature as proof of a decodable image. Validate IHDR dimensions (1–32,768 per axis), 8-bit noninterlaced grayscale, grayscale+alpha, RGB or RGBA, chunk framing/order and CRCs, IDAT zlib consumption, exact scanline sizes, filter bytes and IEND. Limit each encoded PNG to 32 MiB and charge expanded scanlines against the shared preview budget.
+  - `SheetPreviews/SheetNames` starts with a little-endian `u16` count followed by MFC UTF-16LE strings and a zero-based `u32` active index. Pair each slot with `Images/Sheet_N`. Never substitute another sheet on an explicit request. `ModelBasedImages/ModelBasedImageN` is a separate, zero-based index, not a camera transform or semantic PMI record.
 
 ### 3.4 `SwXmlContents` XML Streams
 
@@ -333,11 +334,11 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
 </swSolidWorks>
 ```
 
-- **Selecting the active top-level assembly model for configuration `config_index`**:
-  1. Build `file_id -> swPath` map from `<swHeader>/<swFile>`; record first `id` as `top_file_id`.
-  2. Build `model_id -> (swFileRef, swConfigurationName)` map from `<swModelList>/<swModel>`.
-  3. Find `<swModel>` matching ALL three: `swConfigurationId == config_index`, has at least one `<swReference>` child, AND `swFileRef == top_file_id` (prevents accidentally selecting a nested sub-assembly model that shares `config_index == 0`!).
-  4. When no `config_index` is requested, use the `<swModel>` named by `swModelRef` on the `<swConfiguration>` with `swMostRecentConfiguration="YES"`. Its index is often not `0`.
+- **Selecting the top-level assembly model**:
+  1. Index `<swFile>` by ID and `<swModel>` by ID. The first file is the root owner. A reused part name is not an occurrence key.
+  2. Prefer the selected `swConfiguration` declaration and its `swModelRef`; use `swMostRecentConfiguration="YES"` for the default, not slot zero. Use an explicit declaration’s `swName` even when several flexible snapshots point at the same model or have the same underlying `swConfigurationName`. Validate that the model belongs to the root file.
+  3. In older trees without a named declaration, consider the root model’s configuration name or slot. Do not use a child model with the same slot. Unknown or ambiguous explicit choices are errors.
+  4. Visit each reference path, retaining `swReferenceNumber`, `swID`, `swComponentReference`, model/file binding, flags and the child model’s `swLastModifiedStamp`. `bom --format tree` emits parent IDs plus row-major local and world matrices for column vectors. A missing transform makes the world placement unknown below it; do not substitute identity.
 - **Abbreviated / Suppressed `<swReference>` Rule**:
   - When `swSuppressed` attribute is **absent**, SOLIDWORKS wrote an abbreviated entry for a **suppressed** component → treat as `is_suppressed = true`, `is_hidden = true`, `exclude_from_bom = true`, fall back to `model_config_names[swModelRef]` for configuration name, and default transform to Identity.
   - Boolean attributes accept `"YES"`, `"TRUE"` (case-insensitive) as `true`.
@@ -359,6 +360,13 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
 
 - **Parts/Assemblies**: `<Configuration SourceIndex="<partition_idx>" id="<resolved_features_idx>"/>` maps configurations to partition indices.
 - **Drawings (`.SLDDRW`)**: `<Keywords><Sheet Type="Sheet|Blatt|List" Name="Sheet1"><View Name="Drawing View1" Description="Default">Part1.SLDPRT</View></Sheet></Keywords>`. Skip template/format nodes (which lack `<View>` children and carry localized multi-word `Type` like `"Sheet Format"`).
+  - Additional drawing records can occur in `SW-All Sheet Format Data` (groups of 8 or 11 `@`-delimited fields per sheet, including size in meters and scale) and `SW-Config-Model-View-Sheet-List`. Bind these by sheet; an absent view or configuration is not a default model selection.
+
+#### `swXmlContents/Features`, properties and tables
+
+- Associate `swConfiguration/@swID` with the configuration slot. Read `swConfigurationNeedsUpdate` as a nullable flag. Follow `swModelRef` to a unique `swModel/@id`, and require matching `swConfigurationId` and `swConfigurationName` before exposing a numeric `swLastModifiedStamp`. This is a saved revision hint, not a content hash.
+- Resolve `SW-MassProp-Config-N` by **slot**, not array position. The saved values are center of mass (m), volume (m³), area (m²), mass (kg) and inertia terms. Leave ambiguous, invalid or missing caches unknown. Unqualified mass is not copied to every configuration.
+- `swXmlContents/Tables` contains authored data, independent of the assembly tree. Read `Table_Type`, `Display_Name`, `Num_Rows`, `Num_Cols`, optional `ReferencedDocument` and `ReferenceConfigurations`. Keep numbered `Row` / `Column` coordinates and ordered `Cell/Text_Element/@Text` runs. For rectangular tables only, emit CSV with embedded lines between runs. A title block with extra slots must not be shifted to fit its declared column count.
 
 ### 3.5 `ExternalReferences` & Windows→POSIX Path Resolution
 
@@ -366,12 +374,9 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
 - **Binary Extraction Pattern**:
   - Scan stream bytes for UTF-16LE Windows drive-letter starts (`[A-Za-z]\0:\0\\\0`) or UNC starts (`\\\0\\\0`), reading UTF-16LE code units (`>= 0x0020 && != 0xFFFF`) until a path ends with `.sldprt` or `.sldasm` (ASCII case-insensitive). Deduplicate case-insensitively.
   - Also scan MFC length-prefixed UTF-16LE strings: `FF FE FF <u8 unit_count> <2 * unit_count bytes UTF-16LE>`.
-- **Windows→POSIX Resolution Rules** (in priority order):
-  1. Replace `\` with `/`, strip drive prefix (`C:/`) or UNC server/share prefix (`//server/share/`).
-  2. Probe relative to the owning `.SLDASM`'s directory using progressively shorter trailing path suffixes (`a/b/Part.SLDPRT` → `b/Part.SLDPRT` → `Part.SLDPRT`).
-  3. Probe any user-configured search directories (`--search-dir`).
-  4. On case-sensitive filesystems, perform a case-insensitive directory entry match on the basename.
-  5. Record unresolved references as `Warning` diagnostics (never abort BOM/partial assembly export).
+- **Read policy**: library parsers report paths; only the CLI resolves files. Normalize Windows separators and rooted prefixes, reject traversal and invalid segments, then apply an explicit basename map if supplied. For embedded references use `IC~~` → `ImportedComp/<filename>` or `VC~~` → `VirtualComp/<stem before ^>`. A nested virtual component requires the correct, verified owner archive.
+- Otherwise compare suffixes of the saved path, **longest first across all enabled roots**. Resolve each path segment within its directory. Reject ambiguity, links on traversed components and distinct saved paths that silently collapse to one candidate. Search beside the assembly unless `--no-local` is set, plus repeated `--search-dir` roots. Do not search arbitrary subtrees or automatically open the saved drive/UNC path.
+- `inspect` and `bom` do not resolve external geometry. STEP requires every nonsuppressed part, even if hidden or excluded from the grouped BOM. A nonexistent reference blocks the entire export. `--match-revisions` additionally requires known equal source/expected stamps.
 
 ### 3.6 Configuration Discovery & Parasolid Blob Extraction
 
@@ -388,6 +393,7 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
   3. **Both present**: A part can hold bodies in `Partition` and in `LocalBodies`. Some are separate bodies, and both belong to the part. Others are an imported body and the version of it that later features edited, which is the one in `Partition`. The two versions share most of their vertices (observed `0.6..1.0`); separate bodies share none.
   4. **One configuration**: Never combine bodies from different `Config-<N>` streams. Each holds the whole part in one configuration.
   5. **Exclude**: Never select `Config-<N>-GhostPartition` as primary model geometry (report only in stream diagnostics).
+  6. **Linked imports**: an empty active partition may be accompanied by one `Multi_CAD_Imported` feature. Require a clean, unique saved configuration and linked model/path binding, an unambiguous `mbBodyImportIDMaps_c`-associated record in the matching resolved features and a single supported part body. Do not load an external CAD file merely because its name appears in an XML attribute.
 - **GUID-Wrapped Parasolid Blob Format** (identical inside both OLE2 streams and Modern SW 2015+ streams!):
   - Scan stream bytes for the 16-byte marker:
     `BLOB_GUID = 23 1D D5 71 DA 81 48 A2 A8 58 98 B2 1B 89 EF 99`
@@ -399,14 +405,17 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
 | `+0x10` | 4 | `DecompressedSize` (`dsz`) | `u32 LE` of chunk 0 |
 | `+0x14` | 4 | `CompressedSize` (`csz`) | `u32 LE` of chunk 0 |
 | `+0x18` | `csz` | `ZlibChunk[0]` | **RFC 1950 zlib** stream (first byte `0x78`; use `std.compress.deflate.inflate_zlib`) |
-| *repeat* | `8 + csz_k` | `ContinuationChunk[k]` | While `pos + 9 <= limit` and next chunk starts with `0x78`: `u32 LE dsz_k`, `u32 LE csz_k`, `csz_k` zlib bytes |
+| *repeat* | `8 + csz_k` | `ContinuationChunk[k]` | `u32 LE dsz_k`, `u32 LE csz_k`, `csz_k` RFC 1950 bytes. Charge the full expansion, require exact compressed consumption and output size, and respect the declared record boundary. A zero-size pair may terminate the record. |
 
   - **Optional SolidWorks Body Name**: Within the 200 bytes immediately preceding `Marker`, find the last occurrence of `FF FE FF <u8 n> <2*n bytes UTF-16LE>` and decode as the body label (e.g., `"Imported1"`, `"Boss-Extrude1"`).
-  - **Transmit Classification** (first 80 bytes of inflated payload):
-    - Must start with `"PS"` (`0x50, 0x53`).
-    - Contains `"(partition)"` → `Partition` transmit.
-    - Contains `"(deltas)"` → `Deltas` transmit (associated rollback/delta log; do not treat as standalone body).
-    - Contains `"TRANSMIT FILE created"` → `Part` transmit (typical of `LocalBodies`).
+  - **Transmit classification**: binary `PS` or text `**` payloads can be retained for raw extraction. Distinguish `(partition)`, full part transmits and rollback `(deltas)`; never count deltas as another body. `--to x_b` requires binary. XT decoding for STEP uses neutral binary. Truncation, a failed checksum or an over-budget sibling is not permission to export just the other bodies.
+  - **Classic `__ZLB`**: the outer CFB stream starts with `BLOB_GUID` at offset zero, followed by little-endian `(dsz, csz)` and exactly `csz` RFC 1950 bytes per block. A final `(0, 0)` must end the stream. Expose a suffix-free decoded stream only if its name does not collide and every block verifies. Do not confuse this layer with embedded XT records in its decoded contents.
+
+#### Assembly-specific replacements
+
+A saved assembly edit can replace one occurrence but not another occurrence of the same part. For the supported one- and two-level case, cross-check `swAssemblyFeatureEffectedComponents`, `swUserComponent/@swReference`, numbered component IDs, the affected file, feature ID and owner-local `swBodyXform` against the composed placement. The transform is evidence, **not** an extra placement. Bind the typed `Contents/Config-N-Attachment` record to the exact target. In classic files the named `Config-N_caBody_K` stream contains a length wrapper and a GUID record at offset 9; modern `Config-N_caBodyPartition_<hex>` names require the saved mapping, never lexical or spatial order.
+
+Require a fresh, matching original part revision and one closed replacement solid. Check overlap with the original and the replacement vertices against the occurrence’s own saved display. Split the product definition and affected ancestors only on that path. Missing, inconsistent, nested-owner or ambiguous evidence blocks STEP rather than substituting an unedited part.
 
 ---
 
@@ -446,18 +455,34 @@ Descriptor (16 bytes LE):
        - If `(i & 1) == 0`: emit triangle `(base + i, base + i + 1, base + i + 2)`.
        - If `(i & 1) == 1`: emit triangle `(base + i, base + i + 2, base + i + 1)`.
      - `base += L`.
+   - After assigning strip parity, a scene may omit duplicate-point or exactly collinear triangles with a warning. For collinearity require reversible binary32 edge differences (their products are exact in binary64); never use an area epsilon. Compact spans without changing the surviving index order. Do not drop an entire collapsed mesh silently.
 
 ### 4.2 Classic / Pre-2023 `DisplayLists__ZLB` / `DisplayLists__Zip` / `DisplayLists`
 
 - **Decompression Framing**:
   - In **Modern SW 2015+**: `Contents/DisplayLists*` is already inflated by the modern container's raw DEFLATE layer.
-  - In **Classic OLE2**: `Contents/DisplayLists__ZLB` and `Contents/DisplayLists__Zip` wrap an RFC 1950 **zlib** stream (`0x78 0x01|0x5E|0x9C|0xDA`). If byte 0 is not `0x78`, check for a 4-byte or 8-byte little-endian uncompressed/compressed size prefix before `0x78`.
+  - For **classic OLE2**, the verified GUID-framed `__ZLB` format is described in §3.6. Standalone zlib and short legacy length prefixes can also occur in display data. `__Zip` is not assumed to have the same framing as `__ZLB`.
 - **MFC `CArchive` Header Markers & Defensive Parsing**:
   - MFC serializes class descriptors as `FF FF <u16 LE schema_ver> <u16 LE name_len> <ASCII class name>` (e.g., `uoTempFaceTessData_c`, `moTess...`, `moBodyDisp...`).
   - **Parser priority**:
-    1. Run the exact 6-descriptor `uoTempFaceTessData_c` scanner first (zero false positives due to strict `V`/`E` cross-descriptor invariants!).
+    1. Prefer the six-descriptor table scanner with the `V`/`E` cross-checks above. A valid table alone says nothing about the occurrence that owns it.
     2. Fallback for legacy pre-2015 display lists lacking `uoTempFaceTessData_c`: scan for contiguous `(u32 count, [f32; 3*count])` vertex/normal blocks and `(u32 strip_count, strip_lengths...)` structures guarded by strict sanity checks: finite floats, bounding-box extent `1e-7 < diag < 1e4` m, non-degenerate triangles, unit-ish normals (`0.5 < |n| < 1.5`). Emit a `Warning` diagnostic whenever heuristic fallback is triggered.
-  - **Availability Caveat**: Cached tessellations are only guaranteed for the **last-saved active configuration** (unless SOLIDWORKS Display Data Marks were saved on other configs). If no tessellation is found, emit a clear diagnostic and suggest B-Rep path (`typeo_parasolid`).
+  - **Availability**: a display is optional even for the active configuration. Verify revision and configuration evidence when available.
+
+### 4.3 Display revisions
+
+Two independently stored markers were consistent across the tested part and assembly files:
+
+- The second little-endian `u32` of the 12-byte root `ModelStamps` matched the active model's `swLastModifiedStamp`. For the tested parts it also matched the first `u32` of `Contents/Config-<slot>-LWDATA`.
+- The six-byte `_DL_VERSION_<digits>/DLUpdateStamp` holds a little-endian `u32` followed by a zero `u16` in the observed layout. This revision can differ from the active model.
+
+Only use a single recognized, nonzero value of each kind. Do not choose the highest version directory when more than one is present. A difference on a nonempty cached scene warrants `sw.tess_document_revision_mismatch`, independent of the component stamps below. It does not establish what geometry changed or authorize replacing individual assembly parts.
+
+### 4.4 Occurrence binding
+
+- `uoTempAssemblySHDData_c` records carry MFC paths such as `Holder-1@Cell/Pin-4@Holder` and can include component ID, configuration and stamp. Normalize occurrence paths, not basenames. A rename needs an unambiguous ID within the same parent and matching configuration and revision. Omit wrong-configuration data and diagnose stale or unmatched records.
+- For version-2 `FaceTessellations/Directory`, bind direct geometry records and aliases to the named chunk, slot, face count and occurrence. Never place an anonymous face table at an arbitrary matching transform. For inline displays, reuse only an unambiguous already-seen model/configuration/stamp mesh. Hierarchical visibility excludes hidden and suppressed branches.
+- `--fill-missing` checks every missing visible leaf and requires a complete rigid hierarchy, no unresolved body replacements, and an allowed local part with the exact configuration and matching revision. Use its display only when it is the sole active configuration; otherwise regenerate the selected solids. Do not clear a mismatch for an unrelated node.
 
 ---
 
@@ -623,6 +648,7 @@ Common geometry prefix `_common` (7 fields):
 ### 5.5 Topology Orientation, Tolerant Edges & Coordinate Rules
 
 - **Units**: All Parasolid XT coordinates, radii, offsets, and tolerances are in **meters**.
+- **Sheets vs wires**: Classify a type-3 `BODY` with a direct shell, only `V` regions and a decoded face-bearing shell as a sheet, not a wire. This combination accounts for 7,412 non-solid bodies in the external part sample. Do not infer a closed solid from a void region, or discard a wire simply because it has no usable surface. The type-2 sheet path is also supported. The default STEP writer retains both solid and sheet representations. With `--prefer-solids`, filter only sheet **bodies** of a part with at least one closed solid; never filter individual shells (a solid can contain voids). Sheet-only parts remain in the assembly.
 - **Sense / Orientation Rules**:
   - `Face.same_sense = (face.sense == surface.sense)` (outward face normal aligns with natural surface normal iff both `'+'` or both `'-'`).
   - `Edge` canonical direction aligns with `edge.curve` iff `curve.sense == '+'`.
@@ -657,6 +683,8 @@ Common geometry prefix `_common` (7 fields):
 
 ### 6.1 ISO 10303-21 STEP (AP214 & AP242)
 
+`check --json` reports `max_source_tolerance_mm` per source and overall, and `step_uncertainty_mm` on successful encoding. Source limits are applied to decoded vertex and edge tolerances before export scaling and sheet selection. A missing native tolerance may use the decoder's 0.001 mm default. The STEP context value is shared across the file and capped at 0.005 mm; a very narrow lens can require the lower limit to avoid losing a face on import. Comparing the scaled peak with the actual context detects a discrepancy, not a measured surface error. `--max-source-tolerance MM` rejects rather than changing the input.
+
 - **File Skeleton**:
   ```step
   ISO-10303-21;
@@ -674,8 +702,8 @@ Common geometry prefix `_common` (7 fields):
   - For **AP214**, use `APPLICATION_CONTEXT('automotive design')` / `APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#ctx)`.
 - **Formatting Rules**:
   - Every `REAL` MUST contain a decimal point (`0.`, `12.5`, `1.25E-4` — never `0`, `NaN`, or `Inf`). Use `std.text.push_f64_shortest` and append `.` if no `.` or `E` is present (insert `.` before `E` if integer mantissa).
-  - Escape single quotes inside strings as `''`.
-  - Scale all lengths/coordinates from meters (`BRepModel`) to **millimeters** (`× 1000.0`).
+  - Double apostrophes, escape reverse solidus and encode non-ASCII text with STEP Unicode escape sequences.
+  - The decoded B-Rep is already in millimeters; scale the assembly placement translations from meters exactly once. Apply a user scale to both geometry and translations, not the orientation basis.
 - **Required Context & Unit Graph (mm / radians / steradians)**:
   ```step
   #10=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
@@ -709,7 +737,7 @@ Common geometry prefix `_common` (7 fields):
   - `SURFACE_OF_LINEAR_EXTRUSION('', #section_curve, #vector)` / `SURFACE_OF_REVOLUTION('', #profile_curve, #axis1_placement)`.
   - `LINE('', #pt, #vec)` (`VECTOR('', #dir, 1000.)`), `CIRCLE('', #ax, R_mm)`, `ELLIPSE('', #ax, R_maj_mm, R_min_mm)`, `B_SPLINE_CURVE_WITH_KNOTS` / complex rational `B_SPLINE_CURVE`.
 - **Assembly Structure (`.SLDASM`)**:
-  - One `PRODUCT` + `SHAPE_REPRESENTATION` per unique part/sub-assembly.
+  - Use a product definition per saved model/configuration and changed occurrence variant. Keep nested products and shared references; never bake the same placement into both a body and its occurrence. A mixed solid/sheet product links its two representation types. A reader may expose those as two additional children below the correctly placed leaf.
   - Each occurrence:
     ```step
     #nauo = NEXT_ASSEMBLY_USAGE_OCCURRENCE('<id>','<inst_name>','',#parent_pd,#child_pd,$);
@@ -745,7 +773,7 @@ All integers and floats in GLB are **little-endian**.
   - **CRITICAL**: glTF `node.matrix` is a **column-major** 16-element float array! Because `typeo_core.Mat4` is **row-major**, **transpose** `Mat4` when serializing `node.matrix`!
 - **Materials & Assembly Instancing**:
   - Materials use `pbrMetallicRoughness: { baseColorFactor: [r,g,b,a], metallicFactor, roughnessFactor }`, `alphaMode: "BLEND"` if `a < 1.0`, `doubleSided: true` for open sheet meshes.
-  - Deduplicate identical part meshes in `meshes[]` and reference them by index across multiple assembly `nodes[]` with per-instance `matrix` transforms!
+  - Preserve explicitly shared mesh handles across occurrences. Meshes exclusive to a node can be coalesced by material; do not merge by label alone. Apply handedness consistently when flattening transforms.
 
 ### 6.3 Binary STL (`.stl`)
 
@@ -764,6 +792,23 @@ All integers and floats in GLB are **little-endian**.
 - **Critical**: OBJ vertex/normal indices are **1-based and globally cumulative** across all `o`/`g` blocks in the file! Track `vertex_offset` and `normal_offset`.
 - Emit companion `.mtl` with `newmtl <mat_name>`, `Kd r g b`, `Ks 0.2 0.2 0.2`, `Ns 32.0`, `d alpha`.
 
+### 6.5 Regenerated solid meshes
+
+Sample each shared B-Rep edge once. Use chord-limited arcs and bounded rational spline subdivision. Triangulate simple planar contours and holes, cylindrical developments, supported conical, spherical and toroidal regions, preserving shared rims. Reject a folded chart, ambiguous seam or invalid pole rather than drawing an arbitrary fan.
+
+For a single simple sampled loop on an open clamped degree 1–3 spline surface, require positive bounded weights and continuous first partials. Enclose derivatives from homogeneous control differences and the rational quotient rule. Verify the projected Jacobian over the parameter domain by bounded subdivision before inverting the shared samples. Bound the interpolation error of an element by `(Muu·du² + 2 Muv·|du dv| + Mvv·dv²)/8` plus sample residual, using a finer verification lattice where necessary. Split paired interior edges only. This tests the sampled trim approximation **before** storage rounding, not the unknown exact design intent.
+
+The entire body must pass finite-coordinate, orientation, incidence and positive-volume checks. Requested deflection is in millimeters. Limits on samples, triangles, curve/patch work and polygon size are hard failure conditions.
+
+### 6.6 3MF Core packages
+
+Use an OPC ZIP with `[Content_Types].xml`, `_rels/.rels` and `3D/3dmodel.model`. Emit millimeter units, object resources before their use, transforms in 3MF order, component instances and a build item. Weld exact local positions per surface, not across instances. Reject a degenerate triangle at input, scaled or reader precision.
+
+- `3mf`: `type="surface"` resources from the selected scene. This is reference geometry, not a physical union.
+- `3mf-model`: `type="model"` resources only from regenerated part solids. Require exactly two oppositely directed users per edge, one connected fan per vertex, one connected skin per body, no new position collisions after float32 conversion and positive oriented volume. Reject disconnected cavity skins. This is not a global triangle self-intersection test.
+
+See the [3MF Core specification](https://github.com/3MFConsortium/spec_core/blob/1.4.0/3MF%20Core%20Specification.md) and [validation protocol](VALIDATION.md).
+
 ---
 
 ## 7. Permissive Real-World Sample Corpus & Validation
@@ -772,7 +817,7 @@ TypeO's unit tests should synthesize minimal MS-CFB, Modern SW, `uoTempFaceTessD
 
 | Source | URL | License | SW Version & Contents | Validation Value |
 |---|---|---|---|---|
-| **NIST MBE PMI Validation Models** | `https://www.nist.gov/programs-projects/mbe-pmi-validation-and-testing` (`https://github.com/usnistgov/CAD-PMI-Testing`) | **Public Domain** (US Gov, 17 U.S.C. § 105) | SOLIDWORKS 2018 `.SLDPRT` + ground-truth **STEP AP242** | Gold-standard B-Rep volume/face parity against official STEP AP242 |
+| **NIST MBE PMI Validation Models** | [Source packages and terms](VALIDATION.md#external-corpus-and-attribution) | NIST data terms | Native test parts, an assembly and reference STEP editions | Compare solid geometry, not PMI graphics or raw face counts |
 | **Cryostat Sample Stage** (`paulggin`) | `https://github.com/paulggin/solidworks-cryostat-sample-stage` | **MIT** | SOLIDWORKS 2024 `.SLDPRT` / `.SLDASM` + matching **STEP** exports | Modern SW 2024 container + `FaceTessellations` + assembly transforms + STEP parity |
 | **Panthera-HT Robot Model** | `https://github.com/HighTorque-Robotics/Panthera-HT_Model` | **MIT** | SOLIDWORKS 2024 (`1_sw2024`) `.SLDPRT` / `.SLDASM` | Multi-part modern SW 2024 assemblies & BOM trees |
 | **ARIG Robotique CAD Projects** | `https://github.com/ARIG-Robotique/cad-projects` | **MIT** | Mixed SOLIDWORKS `.SLDPRT` / `.SLDASM` | Mechanical assemblies, configurations, path resolution |

@@ -25,14 +25,16 @@
 </p>
 
 ```console
-$ typeo convert bracket.SLDPRT --to step -o bracket.step
+$ typeo check gearbox.SLDASM --json
+$ typeo convert gearbox.SLDASM --to step -o gearbox.step
 ```
 
-- **No SOLIDWORKS needed.** No installation, no Windows, no COM, no vendor DLLs.
-- **Old and new files.** Reads parts, assemblies and drawings from SOLIDWORKS 2000 through 2026.
-- **Exact geometry.** STEP export carries the real surfaces and curves, not a mesh approximation.
-- **Safe on untrusted files.** The parsers can't touch your filesystem or network, and the compiler enforces it.
-- **No silent gaps.** If part of the exact geometry can't be converted, STEP export stops with an error instead of leaving it out.
+- **Local, native exchange.** No Windows, COM, vendor DLLs, network service or CAD kernel needed. The library packages have no host capabilities.
+- **Parts and assemblies to STEP.** Keep nested products, repeated instances, placements and supported colors. TypeO reads the saved boundary representation (B-Rep), not the preview mesh.
+- **Know what was saved.** Inspect configurations, cached mass properties, rebuild flags, materials, sheet views and authored tables. Trace each assembly part to its source and revision before writing.
+- **Choose the geometry.** Export a lightweight display scene, regenerate supported solid meshes, or extract the original Parasolid payloads.
+
+TypeO reads classic OLE2 and modern chunk files. Support depends on the records and geometry in each file, not just its release year. See [tested coverage](docs/COMPATIBILITY.md).
 
 ## Quickstart
 
@@ -53,15 +55,18 @@ Container:      Modern SOLIDWORKS (2015+)
 Document Kind:  Part (.SLDPRT)
 SOLIDWORKS:     2024 (build 17000)
 Active Config:  Default
+Document stamp: 126
+Display stamp:  126
 Configurations: Default
+Modified stamp: 126
 Streams:        42
 Thumbnail:      yes (PNG, 65186 bytes)
 Materials:      1
-  - SOLIDWORKS Materials|Copper (density=8900.0 kg/m^3)
+  - SOLIDWORKS Materials|Copper (active) (density=8900.0 kg/m^3)
 ...
 Meshes:         10 mesh(es), 462 vertices, 332 triangles
 Parasolid XT:   1 blob(s)
-  - Contents/Config-0-Partition
+  - [Default] Contents/Config-0-Partition
 Diagnostics:    2 (0 warning(s), 0 error(s))
 ```
 
@@ -71,14 +76,36 @@ Diagnostics:    2 (0 warning(s), 0 error(s))
 
 | I want to… | Run |
 |---|---|
-| See what's in a file | `typeo inspect part.SLDPRT` |
-| Convert to STEP, GLB, STL or OBJ | `typeo convert part.SLDPRT --to step -o part.step` |
-| Export a bill of materials | `typeo bom assembly.SLDASM --format csv -o bom.csv` |
-| Save the preview thumbnail | `typeo thumb part.SLDPRT -o preview.png` |
-| Extract the raw Parasolid data | `typeo extract-xt part.SLDPRT -o part.x_b` |
-| List the streams inside a file | `typeo streams part.SLDPRT` |
+| Inspect saved data and diagnostics | `typeo inspect part.SLDPRT --json` |
+| Test STEP conversion without writing | `typeo check assembly.SLDASM --json` |
+| Export a named saved configuration | `typeo convert part.SLDPRT --configuration Short --to step -o short.step` |
+| Export a grouped bill of materials | `typeo bom assembly.SLDASM --format csv -o bom.csv` |
+| Get each occurrence and its local and world placement | `typeo bom assembly.SLDASM --format tree -o tree.json` |
+| Export a table as authored, not a computed BOM | `typeo table assembly.SLDASM --index 0 -o table.csv` |
+| Save a document preview | `typeo thumb part.SLDPRT -o preview.png` |
+| Select a drawing sheet by its exact name | `typeo thumb drawing.SLDDRW --sheet "Sheet1" -o sheet.png` |
+| Extract an embedded model-based view | `typeo thumb part.SLDPRT --model-view 0 -o view.png` |
+| Extract every saved full Parasolid transmit | `typeo extract-xt part.SLDPRT --all-dir ./xt` |
+| List internal streams | `typeo streams part.SLDPRT --json` |
 
-Add `--json` to `inspect` or `streams` for machine-readable output. Run `typeo <command> --help` for every option.
+Use `inspect --json` to find names and zero-based image/table indices. `bom` also takes `--configuration`; its default format is grouped JSON. Tree matrices are row-major with translations in meters. CSV preserves literal source text: import untrusted values as text, not spreadsheet formulas.
+
+### Moving an assembly
+
+`check` runs the STEP encoder in memory. Its JSON includes `ready`, `step_bytes`, instance and body counts, a `parts` array with resolved sources and stamps, and `diagnostics.entries`. A blocked check exits nonzero. A ready result means **TypeO could encode the saved state**; it is not a downstream kernel check or a rebuild.
+
+```bash
+typeo check assembly.SLDASM --no-local --search-dir ./parts \
+  --map-part "Old Pin.SLDPRT=./renamed/Pin.SLDPRT" --match-revisions --json
+typeo convert assembly.SLDASM --no-local --search-dir ./parts \
+  --map-part "Old Pin.SLDPRT=./renamed/Pin.SLDPRT" --match-revisions --to step -o out.step
+```
+
+Use the same selection and reference options on both commands. By default TypeO searches beside the assembly. It compares saved path suffixes, longest first, under the allowed roots, not arbitrary absolute paths from the file. Use `--no-local` to disable the implicit root. Tied matches, unsupported edits, unresolvable visible **or hidden** parts and missing required placements block STEP. Suppressed components are skipped. `--match-revisions` requires known matching part stamps. [Reference policy and limits](SECURITY.md)
+
+STEP includes sheets by default. `--prefer-solids` **omits sheet bodies in mixed parts** while retaining sheet-only parts and all solid shells, including voids. `check --json` shows the decoded counts and a separate `omitted_sheets` count. Add `--require-solids` to fail if any non-solid geometry would still be exported. Use `--require-solids` alone if no omissions are acceptable.
+
+For a tolerance-sensitive job, compare `max_source_tolerance_mm` with `step_uncertainty_mm`. The first is the largest decoded edge or vertex tolerance before scaling. The second is the value actually written to the STEP context, **not** a bound on conversion error. On `check` and STEP `convert`, `--max-source-tolerance 0.005` rejects sources above 0.005 mm rather than tightening or healing them.
 
 <details>
 <summary><strong>More examples and conversion options</strong></summary>
@@ -90,26 +117,36 @@ typeo convert part.SLDPRT --to ap242 -o part.step --product-name "Bracket"
 # STEP AP214, for tools that don't read AP242
 typeo convert part.SLDPRT --to ap214 -o part_ap214.step
 
-# OBJ also writes part.mtl next to it
+# GLB uses the saved display when present. Do not read local parts implicitly.
+typeo convert assembly.SLDASM --to glb -o saved.glb
+
+# Explicitly fill missing visible components from verified local parts
+typeo convert assembly.SLDASM --fill-missing --to glb -o filled.glb
+
+# Bypass the display cache; requested chord deflection is in millimeters
+typeo convert part.SLDPRT --tessellate 0.02 --to stl -o part.stl
+typeo convert part.SLDPRT --to 3mf-model -o part.3mf
+
+# OBJ writes part.mtl next to it
 typeo convert part.SLDPRT --to obj -o part.obj
 
 # Full metadata as JSON
 typeo convert part.SLDPRT --to json -o part_meta.json
 
-# Dump every decoded stream to a folder
+# Raw directory outputs need a new or empty folder
 typeo streams part.SLDPRT --dump ./streams
-
-# Extract every Parasolid blob, not just the first
-typeo extract-xt part.SLDPRT --all-dir ./xt_blobs
+typeo extract-xt part.SLDPRT --configuration Short --all-dir ./short_xt
 ```
 
 | `convert` option | What it does |
 |---|---|
-| `--to <format>` | `step`, `ap242`, `ap214`, `glb`, `stl`, `obj`, `x_b` or `json` |
 | `-o, --out <path>` | Output file |
 | `--product-name <name>` | Product name written to STEP |
-| `--scale <factor>` | Overrides the unit scale. By default GLB is in meters; STL and OBJ are in millimeters |
+| `--scale <factor>` | STEP: multiplier on millimeter geometry and placements (default 1). Mesh: replaces the meters-to-output factor (GLB 1; STL/OBJ/3MF 1000) |
 | `--no-yup` | Keeps Z up in GLB instead of converting to glTF's Y up |
+| `--strict-mesh` | Rejects warnings about display data, placement and freshness; disables automatic part preview replacement |
+| `--tessellate <mm>` | Regenerates supported part solids; allows exact `--configuration` selection on mesh targets |
+| `--fill-missing` | Opts into disk resolution for missing visible assembly meshes, not arbitrary configuration changes |
 
 </details>
 
@@ -119,35 +156,30 @@ typeo extract-xt part.SLDPRT --all-dir ./xt_blobs
 
 | Writes | `--to` | Best for |
 |---|---|---|
-| STEP AP242 | `step` or `ap242` | Opening parts in other CAD tools |
+| STEP AP242 | `step` or `ap242` | Opening parts and assemblies in other CAD tools |
 | STEP AP214 | `ap214` | Older CAD tools |
 | GLB (glTF 2.0) | `glb` | Web viewers and rendering |
-| Binary STL | `stl` | 3D printing |
+| Binary STL | `stl` | Flattened, unitless triangle interchange |
 | OBJ + MTL | `obj` | 3D modeling tools |
-| Parasolid | `x_b` | Tools that read Parasolid directly |
+| 3MF reference surfaces | `3mf` | Placed meshes for visualization or reference, **not** model solids |
+| 3MF model | `3mf-model` | Regenerated part solids with closed, oriented mesh checks |
+| Binary Parasolid | `x_b` | First selected binary transmit; use `extract-xt --all-dir` for all payloads |
+| Inspection JSON | `json` | Metadata and diagnostics, not a geometry file |
 
-STEP and Parasolid come from the exact geometry stored in the file. GLB, STL and OBJ use the display mesh SOLIDWORKS saved with it.
+GLB, STL, OBJ and reference 3MF normally use the saved display. If a part has no usable cache, TypeO can try its saved solids at 0.02 mm. When a part's display revision differs from the document revision, TypeO warns and tries to regenerate from a verified active configuration. If it cannot, it warns that it kept the suspect preview. Assembly revision warnings do not trigger automatic replacement. Use `--strict-mesh` to reject these caches instead.
+
+`3mf-model` always regenerates (default 0.02 mm). It rejects unsupported faces, unresolved trims and disconnected skins rather than substituting display geometry. Check clearances, intersections and printability in your target tool.
 
 ## Limitations
 
-TypeO reads what SOLIDWORKS saved. It doesn't rebuild the model.
-
-- **Feature history** (sketches, mates, constraints) isn't evaluated.
-- **Files with no saved geometry** can't be converted. Some parts hold only sketches, or were saved without a solid body or display mesh.
-- **Variable-radius and non-circular fillets** (such as conic/rho blends or foreign `PE_SURF` surfaces) can't be written to STEP yet, so the export stops with an error ([#4](https://github.com/kilwizac/TypeO/issues/4)). Constant-radius rolling-ball (`'R'`) and cliff-edge (`'E'`) fillets — including recursive blends and `OFFSET_SURF` supports — are fitted to rational NURBS surfaces and exported to STEP. For unsupported procedural faces, you can still extract the Parasolid data with `--to x_b`.
-- **One known part fails Open CASCADE's shape check.** `spitzer_basiert.SLDPRT` exports, but opens as a surface with a small gap instead of a closed solid ([#5](https://github.com/kilwizac/TypeO/issues/5)).
-- **GLB, STL and OBJ** use the display mesh saved in the file, which can be out of date. STEP uses the exact geometry.
-- **Configurations:** STEP export writes the active one. Others only have geometry if SOLIDWORKS saved it.
-- **Assemblies** export to GLB, STL and OBJ, plus the bill of materials. For STEP or Parasolid, convert each part file.
-- **Drawings** give you metadata, sheet info and previews, but not DXF or SVG yet.
-
-In a test on 105 public parts, 92 exported to STEP and the other 13 had no saved geometry. Of the 92, 91 passed Open CASCADE 7.9.3's shape check.
-
-The [compatibility matrix](docs/COMPATIBILITY.md) has the full picture by version, file type and geometry type.
+- TypeO reads **saved state**. It does not solve mates, rebuild features or sketches, recalculate mass, translate semantic PMI, or produce vector drawings. A configuration name alone does not imply cached geometry.
+- STEP preserves supported analytic and spline surfaces. Some procedural curves and constant-radius blends are fitted. Unsupported variable-radius, conic and foreign surfaces can stop export ([issue 4](https://github.com/kilwizac/TypeO/issues/4)). A reported gap in `spitzer_basiert.SLDPRT` remains unverified here ([issue 5](https://github.com/kilwizac/TypeO/issues/5)).
+- Saved previews can be incomplete or stale even when a viewer opens them. A matching stamp is evidence, not proof of identity. Inspect warnings, check the [compatibility matrix](docs/COMPATIBILITY.md), and validate critical transfers in the receiving CAD tool.
 
 ## Documentation
 
 - [Compatibility](docs/COMPATIBILITY.md): what's supported, partial and planned
+- [Validation](docs/VALIDATION.md): how to reproduce the exchange checks on your own files
 - [Architecture](docs/ARCHITECTURE.md): how the packages fit together
 - [Format specification](docs/FORMAT_SPEC.md): the file formats, byte by byte
 - [Security](SECURITY.md): how to report a vulnerability
