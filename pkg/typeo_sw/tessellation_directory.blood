@@ -141,13 +141,13 @@ priv fn decode_tess_chunks(
     }
 }
 
-priv fn tess_source_mesh(entry: TessDirectoryEntry, dir: TessDirectory, bytes: [u8]) -> Option<u32> {
-    if entry.source == 0u64 { return entry.mesh }
+priv fn tess_source_mesh(entry: TessDirectoryEntry, dir: TessDirectory, bytes: [u8]) -> Option<(u32, Option<u64>)> {
+    if entry.source == 0u64 { return .Some((entry.mesh?, .None)) }
     let target = dir.by_id.get_cloned(entry.source)?
     let source = dir.entries[target]
     if source.source != 0u64 || source.stamp != entry.stamp { return .None }
     if !bytes[source.bodies_start..source.bodies_end].eq(bytes[entry.bodies_start..entry.bodies_end]) { return .None }
-    source.mesh
+    .Some((source.mesh?, .Some(target)))
 }
 
 priv fn link_indexed_tessellation(
@@ -174,7 +174,7 @@ priv fn link_indexed_tessellation(
     let claimed: Vec<u64> = Vec.filled(scene.nodes.len(), 0u64)
     for entry in dir.entries {
         if entry.source == 0u64 && entry.slot == std.u32.MAX { continue }
-        let .Some(mesh) = tess_source_mesh(entry, dir, bytes) else {
+        let .Some((mesh, alias)) = tess_source_mesh(entry, dir, bytes) else {
             if entry.source != 0u64 { missing += 1u64 }
             continue
         }
@@ -183,6 +183,19 @@ priv fn link_indexed_tessellation(
             continue
         }
         let inst = tree.instances[index.occurrences[node].instance.to_u64()]
+        if alias is .Some(target) {
+            let .Some((origin, _)) = indexed_tess_node(dir.entries[target], records, by_display, by_component, tree, index) else {
+                missing += 1u64
+                continue
+            }
+            let scope = index.occurrences[node].reuse_scope
+            let source = tree.instances[index.occurrences[origin].instance.to_u64()]
+            if scope.is_none() || scope != index.occurrences[origin].reuse_scope
+                || (scope != .Some(0u32) && tess_part_identity(inst) != tess_part_identity(source)) {
+                missing += 1u64
+                continue
+            }
+        }
         let previous = stale
         if by_display.get_cloned_str(entry.path) is .Some(i) && i.to_u64() < records.len()
             && records[i.to_u64()].component is .Some(component) {

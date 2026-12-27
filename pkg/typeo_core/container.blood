@@ -142,6 +142,10 @@ pub fn ContainerArchive.add_decoded_alias(mut a: ContainerArchive, move path: st
     a.decoded.insert(move key, (move entry, move data))
 }
 
+pub fn ContainerArchive.has_decoded_alias(a: ContainerArchive, path: str) -> bool {
+    a.decoded.contains_str(ascii_lower(normalize_stream_path(path)))
+}
+
 /// Registers a `Stream` entry's path, declared uncompressed size, and compression flag without
 /// retaining its payload bytes (used for metadata-only listings and filtered extraction).
 pub fn ContainerArchive.add_stream_metadata(

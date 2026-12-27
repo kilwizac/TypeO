@@ -1,0 +1,87 @@
+namespace typeo_sw
+
+priv fn virtual_display_tree(right: str, root: str) -> AssemblyTree {
+    let pin = tess_fixture_instance("4", "61", "A")
+    pin.file_path = "VC~~\\Holder\\Pin^Holder.SLDPRT"
+    let left = AssemblyInstance {
+        name: "Holder", reference_number: "1", file_path: "left\\Holder.SLDASM",
+        model_ref: "left", config_name: "A", children: [0u32],
+    }
+    let sibling = AssemblyInstance {
+        name: "Holder", reference_number: "2", file_path: right.clone(),
+        model_ref: "right", config_name: "A", children: [2u32],
+    }
+    AssemblyTree {
+        top_file_path: root.clone(), root_instances: [1u32, 3u32],
+        instances: [pin.clone(), move left, move pin, move sibling],
+    }
+}
+
+test "embedded identity prevents inline and indexed mesh reuse across virtual owners" {
+    let source = "Holder-1@Cell/Pin-4@Holder"
+    let alias = "Holder-2@Cell/Pin-4@Holder"
+    for indexed in [false, true] {
+        let archive = if indexed {
+            let dir = tess_fixture_directory(2u32)
+            tess_fixture_row(mut dir, alias, 8u64, 7u64, std.u32.MAX)
+            tess_fixture_row(mut dir, source, 7u64, 0u64, 0u32)
+            let slots = std.bytes.Writer.new()
+            tess_fixture_slot(mut slots, 0u32, 7u64, 2u32)
+            tess_fixture_archive(move dir, move slots)
+        } else {
+            let display = std.bytes.Writer.new()
+            tess_fixture_display(mut display, source, 61u32, "A", 101u32)
+            display.push_bytes(build_headerless_face_tess_stream().view_of())
+            tess_fixture_display(mut display, alias, 61u32, "A", 101u32)
+            let a = typeo_core.ContainerArchive.new(.ModernSw)
+            a.add_stream("Contents/DisplayLists", display.into_vec(), false)
+            a
+        }
+        for (path, root, part, reuse) in [
+            ("LEFT/holder.SLDASM", "Cell.SLDASM", "VC~~\\Holder\\Pin^Holder.SLDPRT", true),
+            ("right\\Holder.SLDASM", "Cell.SLDASM", "VC~~\\Holder\\Pin^Holder.SLDPRT", false),
+            ("left\\Holder.SLDASM", "Holder.SLDASM", "VC~~\\Holder\\Pin^Holder.SLDPRT", false),
+            ("right\\Holder.SLDASM", "Cell.SLDASM", "VC~~\\Cell\\Pin^Cell.SLDPRT", true),
+            ("right\\Holder.SLDASM", "Cell.SLDASM", "Pin^Holder.SLDPRT", false),
+            ("left\\Holder.SLDASM", "Cell.SLDASM", "Pin.SLDPRT", false),
+        ] {
+            let tree = virtual_display_tree(path, root)
+            for id in [0u64, 2u64] {
+                tree.instances[id].file_path = part.clone()
+                tree.instances[id].virtual_component = !part.starts_with("VC~~")
+            }
+            let log = typeo_core.DiagnosticLog.new()
+            let scene = build_scene(archive, [], .Some(tree), root, mut log)
+            assert scene.nodes[0].mesh_indices.len() == 1u64
+            assert scene.nodes[2].mesh_indices.is_empty() == !reuse
+            assert tess_has_diag(log, "sw.tess_missing_component") == !reuse
+        }
+    }
+}
+
+test "embedded identity rejects indexed aliases for different virtual files in the same owner" {
+    let dir = tess_fixture_directory(2u32)
+    tess_fixture_row(mut dir, "Holder-1@Cell/Pin-4@Holder", 7u64, 0u64, 0u32)
+    tess_fixture_row(mut dir, "Holder-2@Cell/Pin-4@Holder", 8u64, 7u64, std.u32.MAX)
+    let slots = std.bytes.Writer.new()
+    tess_fixture_slot(mut slots, 0u32, 7u64, 2u32)
+    let archive = tess_fixture_archive(move dir, move slots)
+    let tree = virtual_display_tree("left/Holder.SLDASM", "Cell.SLDASM")
+    tree.instances[2].file_path = "VC~~\\Holder\\Other^Holder.SLDPRT"
+    tree.instances[2].model_ref = "other"
+    let log = typeo_core.DiagnosticLog.new()
+    let scene = build_scene(archive, [], .Some(tree), "Cell", mut log)
+    assert scene.nodes[0].mesh_indices.len() == 1u64
+    assert scene.nodes[2].mesh_indices.is_empty()
+    assert tess_has_diag(log, "sw.tess_alias_invalid") && tess_has_diag(log, "sw.tess_missing_component")
+}
+
+test "embedded identity leaves ambiguous legacy virtual mesh labels unplaced" {
+    let tree = virtual_display_tree("right/Holder.SLDASM", "Cell.SLDASM")
+    let a = typeo_core.ContainerArchive.new(.ModernSw)
+    a.add_stream("FaceTessellations", build_synthetic_face_tess("Pin^Holder.SLDPRT"), false)
+    let log = typeo_core.DiagnosticLog.new()
+    let scene = build_scene(a, [], .Some(tree), "Cell", mut log)
+    assert scene.nodes[0].mesh_indices.is_empty() && scene.nodes[2].mesh_indices.is_empty()
+    assert tess_has_diag(log, "sw.tess_ambiguous_label") && tess_has_diag(log, "sw.tess_missing_component")
+}

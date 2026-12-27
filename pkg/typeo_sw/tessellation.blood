@@ -648,8 +648,8 @@ priv fn attach_named_meshes(
         if inst.file_path.is_empty() || !inst.children.is_empty() { continue }
         let key = std.text.lower(path_stem(inst.file_path))
         let .Some(group) = mesh_name_map.get_cloned_str(key) else { continue }
-        let path = std.text.lower(inst.file_path.replace("\\", "/"))
-        let identity = "${path.len()}:$path${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+        let .Some(scope) = occurrences[ni].reuse_scope else { ambiguous[group] = true; continue }
+        let identity = "$scope:${tess_part_identity(inst)}"
         if identities[group] is .Some(previous) && previous != identity { ambiguous[group] = true }
         identities[group] = .Some(move identity)
         matches.push((ni, group))

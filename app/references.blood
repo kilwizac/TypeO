@@ -204,7 +204,7 @@ priv fn embedded_streams(archive: typeo_core.ContainerArchive) -> std.SecureMap<
         let path = entry.path.clone()
         if typeo_core.str_ends_with_ascii_ci(path, "__zlb") {
             let bare: view str = path[0u64..path.len() - 5u64]
-            if archive.contains(bare.to_owned()) { path = bare.to_owned() }
+            if archive.has_decoded_alias(bare.to_owned()) { path = bare.to_owned() }
         }
         let key = std.text.lower(path)
         let value: Option<str> = if streams.contains_str(key) { .None } else { .Some(move path) }
@@ -270,6 +270,18 @@ priv fn part_archive(
     .None
 }
 
+priv fn claim_source(
+    mut resolver: PartResolver, move identity: str, raw: str, path: str, mut diag: typeo_core.DiagnosticLog,
+) -> bool {
+    let original = std.text.lower(raw.replace("\\", "/"))
+    if resolver.resolved.get_view_str(identity) is .Some(previous) && previous != original {
+        diag.error("assembly.ambiguous_reference", "different saved paths resolve to '$path'; preserve their subdirectories or use distinct embedded names")
+        return false
+    }
+    resolver.resolved.insert(move identity, move original)
+    true
+}
+
 priv fn resolve_local(
     mut resolver: PartResolver,
     raw: str,
@@ -305,12 +317,7 @@ priv fn resolve_local(
         } else {
             "path:${std.path.normalize(path)}"
         }
-        let original = std.text.lower(raw.replace("\\", "/"))
-        if resolver.resolved.get_view_str(identity) is .Some(previous) && previous != original {
-            diag.error("assembly.ambiguous_reference", "different saved paths resolve to '$path'; preserve their subdirectories")
-            return .None
-        }
-        resolver.resolved.insert(move identity, move original)
+        if !claim_source(mut resolver, move identity, raw, path, mut diag) { return .None }
     }
     source
 }
@@ -350,15 +357,21 @@ priv fn resolve_part(
             return
         }
         if embedded_part_stream(owner_parts, tree.instances[owner].virtual_component) is .Some(inside) {
-            part.owner = embedded_source(resolver.embedded, inside, mut diag)
+            let .Some(path) = embedded_source(resolver.embedded, inside, mut diag) else { return }
+            if !claim_source(mut resolver, "embedded:$path", saved, path, mut diag) { return }
+            part.owner = .Some(move path)
             part.owner_embedded = true
         } else {
             part.owner = resolve_local(mut resolver, saved, owner_parts.view_of(), mut diag)
         }
-        if part.owner is .Some(_) { part.source = .Some(move stream) }
+        if part.owner is .Some(path) {
+            let identity = "nested:${part.owner_embedded}:${path.len()}:$path${std.text.lower(stream)}"
+            if claim_source(mut resolver, move identity, inst.file_path, stream, mut diag) { part.source = .Some(move stream) }
+        }
         return
     }
-    part.source = embedded_source(resolver.embedded, stream, mut diag)
+    let .Some(path) = embedded_source(resolver.embedded, stream, mut diag) else { return }
+    if claim_source(mut resolver, "embedded:$path", inst.file_path, path, mut diag) { part.source = .Some(move path) }
 }
 
 priv struct VirtualOwner {

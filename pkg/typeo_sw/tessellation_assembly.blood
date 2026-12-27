@@ -9,11 +9,14 @@ priv const TESS_SUB_SHD_CLASS: [u8; 32] = b"\xFF\xFF\x01\x00\x1A\x00uoTempSubAss
 priv struct TessOccurrence {
     instance: u32
     visible: bool
+    reuse_scope: Option<u32>
 }
 
 priv struct TessSceneIndex {
     by_path: std.SecureMap<str, u32>
     by_component: std.SecureMap<str, u32>
+    owners: std.SecureMap<str, u32>
+    ancestors: Vec<(str, u32)>
     occurrences: Vec<TessOccurrence> = []
     visited: Vec<bool>
     visited_count: u64 = 0u64
@@ -25,6 +28,34 @@ priv fn index_tess_key(mut map: std.SecureMap<str, u32>, move key: str, node: u3
     let unique = !map.contains_str(key)
     map.insert(move key, if unique { node } else { std.u32.MAX })
     unique
+}
+
+priv fn tess_part_identity(inst: AssemblyInstance) -> str {
+    let path = std.text.lower(inst.file_path.replace("\\", "/"))
+    "${path.len()}:$path${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+}
+
+priv fn tess_reuse_scope(inst: AssemblyInstance, ancestors: [(str, u32)]) -> Option<u32> {
+    if !inst.virtual_component {
+        if !typeo_core.str_contains_ascii_ci(inst.file_path, "VC~~")
+            || !std.text.lower(inst.file_path.replace("\\", "/")).split("/").contains("vc~~") {
+            return .Some(0u32)
+        }
+    }
+    let stem = path_stem(inst.file_path)
+    let caret = stem.find("^") ?? {
+        if ancestors.len() == 1u64 && !stem.is_empty() { return .Some(1u32) }
+        return .None
+    }
+    let owner = std.text.lower(stem[caret + 1u64..])
+    if caret == 0u64 || owner.is_empty() || owner.contains("^") { return .None }
+    let scope: Option<u32> = .None
+    for i in 0..ancestors.len() {
+        if ancestors[i].0 != owner { continue }
+        if scope.is_some() || (i != 0u64 && i + 1u64 != ancestors.len()) { return .None }
+        scope = .Some(ancestors[i].1)
+    }
+    scope
 }
 
 priv fn add_assembly_scene_nodes(
@@ -60,8 +91,19 @@ priv fn add_assembly_scene_nodes(
             break
         }
         let visible = parent_visible && !inst.suppressed && !inst.hidden
+        let reuse_scope = tess_reuse_scope(inst, index.ancestors.view_of())
         let children = if !inst.children.is_empty() {
-            add_assembly_scene_nodes(tree, inst.children.view_of(), path, visible, depth + 1u64, mut index, mut scene)
+            let saved = std.text.lower(inst.file_path.replace("\\", "/"))
+            let key = "${inst.virtual_component}:$saved"
+            let owner = index.owners.get_cloned_str(key) ?? {
+                let fresh = iid + 2u32
+                index.owners.insert(move key, fresh)
+                fresh
+            }
+            index.ancestors.push((path_stem(saved), owner))
+            let nested = add_assembly_scene_nodes(tree, inst.children.view_of(), path, visible, depth + 1u64, mut index, mut scene)
+            index.ancestors.truncate(depth + 1u64)
+            nested
         } else {
             []
         }
@@ -74,7 +116,7 @@ priv fn add_assembly_scene_nodes(
             suppressed: inst.suppressed,
             hidden: inst.hidden,
         })
-        index.occurrences.push(TessOccurrence { instance: iid, visible })
+        index.occurrences.push(TessOccurrence { instance: iid, visible, reuse_scope })
         if !index_tess_key(mut index.by_path, move path, node) { index.invalid = true }
         if !inst.component_id.is_empty() && !index_tess_key(mut index.by_component, "$parent_path/${inst.component_id}", node) {
             index.invalid = true
@@ -367,8 +409,10 @@ priv fn link_inline_tessellation(
             renamed += 1u64
         }
         if !tess_check_revision(inst, component, ni, mut stale, mut wrong, mut diag) { continue }
-        let model = "${inst.model_ref.len()}:${inst.model_ref}${component.stamp}:${inst.config_name}"
-        let reusable = !inst.model_ref.is_empty() && inst.config_name == component.config
+        let scope = index.occurrences[ni].reuse_scope
+        let key = if scope == .Some(0u32) { inst.config_name.clone() } else { tess_part_identity(inst) }
+        let model = "${scope ?? 0u32}:${inst.model_ref.len()}:${inst.model_ref}${component.stamp}:$key"
+        let reusable = scope.is_some() && !inst.model_ref.is_empty() && inst.config_name == component.config
         if tess_component_mesh(bytes, rec.path, .None, material, mut unread) is .Some(mesh) {
             let mesh_id = scene.add_mesh(move mesh)
             scene.nodes[ni].mesh_indices.push(mesh_id)
@@ -402,6 +446,8 @@ priv fn build_assembly_cache(
     let index = TessSceneIndex {
         by_path: sw_secure_map(),
         by_component: sw_secure_map(),
+        owners: sw_secure_map(),
+        ancestors: [(std.text.lower(path_stem(tree.top_file_path)), 1u32)],
         visited: Vec.filled(tree.instances.len(), false),
     }
     let roots = add_assembly_scene_nodes(

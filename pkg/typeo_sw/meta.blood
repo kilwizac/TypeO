@@ -1111,15 +1111,15 @@ priv fn discover_configuration_slots(
         } else {
             []
         }
-        if !resolved.is_empty() && tree_config_name is .Some(name) && resolved == name {
-            if tree_slot.is_some() { tree_name_ambiguous = true }
-            tree_slot = .Some(idx)
-        }
         // 4. From ISolidWorksInformation.xml for config 0
         if resolved.is_empty() && idx == 0u32 && indices.len() == 1u64 {
             if info_config_name is .Some(nm) {
                 resolved = nm.clone()
             }
+        }
+        if !resolved.is_empty() && tree_config_name is .Some(name) && resolved == name {
+            if tree_slot.is_some() { tree_name_ambiguous = true }
+            tree_slot = .Some(idx)
         }
         // 5. Fallback "Config-<N>"
         if resolved.is_empty() {
