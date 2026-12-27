@@ -256,6 +256,18 @@ priv fn check_bend(
     .Some(())
 }
 
+priv fn warn_saved_revision(
+    meta: typeo_core.DocumentMeta, configuration: Option<str>, mut diag: typeo_core.DiagnosticLog,
+) {
+    if configuration == meta.active_configuration
+        && meta.model_stamp is .Some(model) && meta.display_stamp is .Some(display) && model != display {
+        diag.warn(
+            "sw.saved_revision_disagreement",
+            "display stamp $display differs from document stamp $model; saved bodies can differ from a native rebuild, verify dimensions in SOLIDWORKS",
+        )
+    }
+}
+
 priv fn decode_part(
     doc: typeo_sw.SwDocument,
     scale: f64,
@@ -276,13 +288,7 @@ priv fn decode_part(
     }
     if part.configuration is .None { part.configuration = doc.meta.active_configuration.clone() }
     if part.configuration is .None { part.configuration = .Some(doc.parasolid_blobs[0].config_name.clone()) }
-    if part.configuration == doc.meta.active_configuration
-        && doc.meta.model_stamp is .Some(model) && doc.meta.display_stamp is .Some(display) && model != display {
-        diag.warn(
-            "sw.saved_revision_disagreement",
-            "display stamp $display differs from document stamp $model; saved bodies can differ from a native rebuild, verify dimensions in SOLIDWORKS",
-        )
-    }
+    warn_saved_revision(doc.meta, part.configuration, mut diag)
     for cfg in doc.configuration_details {
         if part.configuration is .Some(name) && name == cfg.name {
             part.source_stamp = cfg.last_modified_stamp

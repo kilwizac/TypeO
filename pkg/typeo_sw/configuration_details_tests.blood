@@ -48,3 +48,18 @@ test "a drawing does not invent a part configuration from document properties" {
     assert doc.meta.configurations.is_empty() && doc.meta.active_configuration is .None
     assert doc.configuration_details.is_empty()
 }
+
+test "duplicate configuration records cannot certify a current body but retain a known rebuild requirement" {
+    let a = typeo_core.ContainerArchive.new(.ModernSw)
+    a.add_stream("Contents/CMgrHdr2", build_config_headers(2u16), false)
+    let plain = "<swConfiguration swID='0' swName='Default' swConfigurationNeedsUpdate='NO'/>"
+    let current = "<swConfiguration swID='4' swName='Länge 50' swConfigurationNeedsUpdate='NO'/>"
+    let stale = current.replace("'NO'", "'YES'")
+    for rows in ["$current$stale", "$stale$current"] {
+        let xml = "<swSolidWorks>$plain$plain$rows</swSolidWorks>"
+        a.add_stream("swXmlContents/Features", std.bytes.of_str(xml), false)
+        let doc = parse_document(a, [], "Box.SLDPRT")
+        assert doc.configuration_details[0].needs_update is .None
+        assert doc.configuration_details[1].needs_update == .Some(true)
+    }
+}

@@ -51,7 +51,7 @@ priv fn saved_body_set(
     let slot: Option<u32> = .None
     for cfg in doc.configuration_details {
         if cfg.name != name { continue }
-        if slot.is_some() || cfg.source_index.is_some() || cfg.needs_update == .Some(true)
+        if slot.is_some() || cfg.source_index.is_some() || cfg.needs_update != .Some(false)
             || cfg.parasolid_blob_count != selected.len() { return .None }
         slot = .Some(cfg.index)
     }
@@ -81,9 +81,12 @@ priv fn extract_body_set(
     doc: typeo_sw.SwDocument, dir: std.path.OsPath, selected: [u64], configuration: Option<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(saved) = saved_body_set(doc, selected, configuration) else {
-        std.sys.Stdio.eprintln("typeo extract-xt: --bodies-dir needs one saved part configuration with an empty partition and a complete directory of current binary body transmits; use --all-dir for raw records")
+        std.sys.Stdio.eprintln("typeo extract-xt: --bodies-dir needs a part configuration explicitly marked up to date, an empty partition and a complete directory of current binary body transmits; use --all-dir for raw records")
         return 1u8
     }
+    let diag = typeo_core.DiagnosticLog.new()
+    warn_saved_revision(doc.meta, .Some(saved.configuration.clone()), mut diag)
+    emit_diagnostics_stderr(diag)
     try {
         let plan = ExtractionPlan {}
         for body in saved.bodies { reserve_extraction(mut plan, body.blob_index, [body.file.clone()])? }

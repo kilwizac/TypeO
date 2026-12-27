@@ -42,13 +42,17 @@ priv fn body_directory(records: [(u32, Vec<u8>)]) -> Vec<u8> {
     w.into_vec()
 }
 
-priv fn body_set_input(primary: Vec<u8>, local: Vec<u8>) -> Vec<u8> {
+priv fn body_set_input(primary: Vec<u8>, local: Vec<u8>, status: bool = true) -> Vec<u8> {
     let w = std.bytes.Writer.new()
     w.push_bytes(e2e_build_part(["Native", "Pièce"], [
         ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.5f64)),
         ("Contents/Config-1-Partition", primary.clone()),
     ]))
     e2e_push_modern_chunk(mut w, 3u8, "Config-1-FeatureBodies/LocalBodies", local.view_of())
+    if status {
+        let features = "<swSolidWorks><swConfiguration swID='1' swName='Pièce' swConfigurationNeedsUpdate='NO'/></swSolidWorks>"
+        e2e_push_modern_chunk(mut w, 3u8, "swXmlContents/Features", std.bytes.of_str(features))
+    }
     w.into_vec()
 }
 
@@ -101,6 +105,7 @@ test "body set cannot publish a partial import, native partition, or ambiguous s
         let ok = body_directory([(0u32, body_set_box(0.0f64))])
         for data in [
             body_set_input(e2e_build_xt_box_at(2.0f64), ok),
+            body_set_input(body_set_world(), ok, false),
             body_set_input(body_set_world(), body_directory([(1u32, body_set_box(0.0f64))])),
             body_set_input(body_set_world(), body_directory([(0u32, body_set_box(0.0f64)), (0u32, trailing)])),
             body_set_input(body_set_world(), body_directory([(0u32, body_set_box(0.0f64)), (0u32, cut)])),
@@ -130,5 +135,47 @@ test "body set cannot publish a partial import, native partition, or ambiguous s
             assert dispatch_command(move cmd) == 2u8
         }
         assert !std.sys.Fs.exists("current")? && !std.sys.Fs.exists("more")?
+    }
+}
+
+test "body set rejects case aliases and conflicting rebuild evidence before writing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let local = body_directory([(0u32, body_set_box(0.0f64))])
+        let status = std.bytes.of_str("<swSolidWorks><swConfiguration swID='1' swName='Pièce' swConfigurationNeedsUpdate='YES'/></swSolidWorks>")
+        let primary = e2e_wrap_xt_blob(e2e_build_xt_box_at(0.0f64))
+        let file = std.path.OsPath.from_str("Alias.SLDPRT")
+        for (name, payload) in [
+            ("CONTENTS/CONFIG-1-PARTITION", primary),
+            ("CONFIG-1-FEATUREBODIES/LOCALBODIES", local.clone()),
+            ("swXmlContents/Features", status.clone()),
+            ("SWXMLCONTENTS/FEATURES", status),
+        ] {
+            let w = std.bytes.Writer.new()
+            w.push_bytes(body_set_input(body_set_world(), local))
+            e2e_push_modern_chunk(mut w, 3u8, name, payload.view_of())
+            std.sys.Fs.write_os(file, w.into_vec())?
+            let cmd = cli.parse<TypeoCmd>(["extract-xt", "Alias.SLDPRT", "--bodies-dir", "current"])?
+            assert dispatch_command(move cmd) == 1u8 && !std.sys.Fs.exists("current")?
+            if name.starts_with("CONFIG") || name.starts_with("CONTENTS") {
+                let report = StepReport { file_path: file.display_safe() }
+                assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+                assert has_code(report, "sw.parasolid_ambiguous_stream")
+            }
+        }
+    }
+}
+
+test "body set reports display revision differences without substituting display geometry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let local = body_directory([(0u32, body_set_box(0.0f64))])
+        let w = std.bytes.Writer.new()
+        w.push_bytes(body_set_input(body_set_world(), local))
+        e2e_push_modern_chunk(mut w, 3u8, "ModelStamps", [8u8, 7u8, 0u8, 0u8, 42u8, 0u8, 0u8, 0u8, 39u8, 0u8, 0u8, 0u8])
+        e2e_push_modern_chunk(mut w, 3u8, "_DL_VERSION_7000/DLUpdateStamp", [39u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        std.sys.Fs.write("Stamp.SLDPRT", w.into_vec())?
+        let cmd = cli.parse<TypeoCmd>(["extract-xt", "Stamp.SLDPRT", "--bodies-dir", "current"])?
+        assert dispatch_command(move cmd) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.saved_revision_disagreement")
+        assert std.sys.Fs.read("current/body-2.x_b")? == body_set_box(0.0f64)
     }
 }

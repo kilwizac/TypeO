@@ -1188,14 +1188,18 @@ pub fn run_extract_xt(
         typeo_container.StreamFilter.BRep,
         typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: true, need_scene: false },
     ) else { return 1u8 }
-    if loaded.doc.parasolid_blobs.is_empty() {
-        std.sys.Stdio.eprintln("typeo extract-xt: no embedded Parasolid XT blobs found in ${file.display_safe()}")
-        return 1u8
-    }
     let diag = typeo_core.DiagnosticLog.new()
     for d in loaded.doc.diagnostics.entries_view() {
         let checked = exact_diagnostic(d)
         if checked.severity is .Error { diag.push(move checked) }
+    }
+    if diag.has_errors() {
+        emit_diagnostics_stderr(diag)
+        return 1u8
+    }
+    if loaded.doc.parasolid_blobs.is_empty() {
+        std.sys.Stdio.eprintln("typeo extract-xt: no embedded Parasolid XT blobs found in ${file.display_safe()}")
+        return 1u8
     }
     let selected = if configuration is .None && out_opt is .None && bodies_dir is .None {
         []

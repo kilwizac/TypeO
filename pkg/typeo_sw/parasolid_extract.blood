@@ -384,6 +384,12 @@ pub fn extract_parasolid_blobs_with_limit(
             continue
         }
         let path = logical.to_owned()
+        if archive.get_entry_ci(path) is .Some(first) && first.path != path {
+            diag.push(typeo_core.Diagnostic.warn(
+                "sw.parasolid_ambiguous_stream", "multiple streams match the same body or partition path",
+            ).with_stream(move path))
+            return []
+        }
         let low = typeo_core.ascii_lower(path)
         if visited_streams.contains_str(low) { continue }
         if archive.get_bytes(path) is .Some(bs) {

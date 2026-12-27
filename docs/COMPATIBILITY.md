@@ -21,7 +21,7 @@ External part samples reported SOLIDWORKS years **2012, 2014, 2015, 2016, 2018, 
 | `bom` | Grouped JSON or CSV by saved identity and configuration, or an ungrouped JSON `tree` with component IDs, flags and placements. Assemblies require a readable saved root, even for grouped output. The grouped inventory skips envelope branches and respects each occurrence's own exclusion flag; it does not evaluate BOM templates, child display settings or the drawing's authored BOM. |
 | `table` | Literal CSV from an authored rectangular table. Irregular cells and runs stay in inspection JSON. |
 | `streams --dump`, `extract-xt --all-dir` | Decoded streams or full transmit payloads. New or empty output directory required. Use a separate path outside it for `extract-xt -o`. Generated transmit names keep their index and extension, shortening long configuration labels at a UTF-8 boundary. No delta replay. |
-| `extract-xt --bodies-dir` | Current binary body transmits for a directly saved imported part configuration, with `bodies.json` as a completion manifest. Requires a verified empty partition and a named `LocalBodies` directory. No native or hybrid part, assembly, unframed fallback, linked replacement, history, delta replay or geometry rewrite. Use separately from `-o` and `--all-dir`. |
+| `extract-xt --bodies-dir` | Current binary body transmits for a directly saved imported part configuration, with `bodies.json` as a completion manifest. Requires an explicit no-update flag, a verified empty partition and a named `LocalBodies` directory. No native or hybrid part, assembly, unframed fallback, linked replacement, history, delta replay or geometry rewrite. Use separately from `-o` and `--all-dir`. |
 
 ## Assembly and configuration policy
 
