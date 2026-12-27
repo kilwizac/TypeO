@@ -1575,6 +1575,7 @@ priv fn convert_body(
     // 1. Traverse REGION -> SHELL chains (solid 'S' and void 'V' regions).
     let seen_regions = make_visited_set()
     let cur_reg = bnode.ptr("region")
+    let sheet_candidate = kind is .Wire && bnode.ptr("shell") != 0u32 && cur_reg != 0u32
     let reg_steps: u64 = 0u64
     while cur_reg != 0u32 && reg_steps < MAX_CHAIN_STEPS {
         if seen_regions.contains(cur_reg) {
@@ -1590,6 +1591,7 @@ priv fn convert_body(
             fail typeo_core.ParseError.EntityNotFound { id: cur_reg.to_u64() }
         }
         let reg_type = rnode.byte_val("type")
+        if reg_type != 'V' { sheet_candidate = false }
         let shell_closed = default_closed && (reg_type == 'S' || reg_type == 'V' || reg_type == 0u8)
 
         let cur_sh = rnode.ptr("shell")
@@ -1633,7 +1635,7 @@ priv fn convert_body(
     let color = doc.extract_entity_color(body_idx)
     let _ = ctx.model.add_body(typeo_core.BRepBody {
         name,
-        kind,
+        kind: if sheet_candidate && cur_reg == 0u32 && !shells.is_empty() { .Sheet } else { kind },
         shells,
         color,
         transform,

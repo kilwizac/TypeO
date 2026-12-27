@@ -1298,8 +1298,8 @@ pub fn run_convert(
         return 2u8
     }
     if !(target is .Step | .Ap242 | .Ap214) {
-        if selection.require_solids || selection.match_revisions {
-            std.sys.Stdio.eprintln("typeo convert: --match-revisions and --require-solids require STEP output")
+        if selection.require_solids || selection.prefer_solids || selection.match_revisions {
+            std.sys.Stdio.eprintln("typeo convert: --match-revisions, --prefer-solids and --require-solids require STEP output")
             return 2u8
         }
         if !selection.fill_missing && (selection.no_local || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty()) {
@@ -1400,13 +1400,13 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
         .Bom { file, format, out, configuration } => run_bom(file.path, format, out, configuration),
         .Table { file, index, out } => run_table(file.path, index, out),
         .ExtractXt { file, out, all_dir, configuration } => run_extract_xt(file.path, out, all_dir, configuration),
-        .Check { file, configuration, search_dir, map_part, no_local, require_solids, match_revisions, json } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions }
+        .Check { file, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, json } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions }
             let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }
             run_step(file.path, .None, selection, opts, 1.0f64, json)
         },
-        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate, fill_missing } => {
-            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, require_solids, match_revisions, strict_mesh, tessellate, fill_missing }
+        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, strict_mesh, tessellate, fill_missing } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, strict_mesh, tessellate, fill_missing }
             run_convert(file.path, to, out, no_yup, scale, product_name, selection)
         },
     }

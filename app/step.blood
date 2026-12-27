@@ -15,6 +15,7 @@ pub struct StepPartReport {
     pub instances: u64 = 1u64
     pub bodies: u64 = 0u64
     pub solids: u64 = 0u64
+    pub omitted_sheets: u64 = 0u64
     pub faces: u64 = 0u64
     pub edges: u64 = 0u64
 }
@@ -29,6 +30,7 @@ pub struct StepReport {
     pub subassembly_instances: u64 = 0u64
     pub solid_bodies: u64 = 0u64
     pub non_solid_bodies: u64 = 0u64
+    pub omitted_sheets: u64 = 0u64
     pub suppressed: u64 = 0u64
     pub parts: Vec<StepPartReport> = []
     pub diagnostics: typeo_core.DiagnosticLog = typeo_core.DiagnosticLog.new()
@@ -186,6 +188,7 @@ priv fn decode_part(
     mut diag: typeo_core.DiagnosticLog,
     match_revisions: bool,
     overrides: [VerifiedAssemblyBody],
+    prefer_solids: bool = false,
 ) -> Option<typeo_core.BRepModel> {
     if diag.has_errors() { return .None }
     if doc.assembly is .Some(_) || doc.meta.file_kind is .Drawing | .Assembly {
@@ -272,8 +275,22 @@ priv fn decode_part(
         }
         if solid { part.solids += 1u64 }
     }
-    if part.solids < part.bodies {
-        let detail = "${part.bodies - part.solids} of ${part.bodies} bodies are not closed solids"
+    if prefer_solids && part.solids > 0u64 && part.solids < part.bodies {
+        let retained: Vec<typeo_core.BRepBody> = []
+        for body in move model.bodies {
+            if body.kind is .Sheet {
+                part.omitted_sheets += 1u64
+            } else {
+                retained.push(move body)
+            }
+        }
+        model.bodies = move retained
+        if part.omitted_sheets > 0u64 {
+            diag.warn("step.sheets_omitted", "omitted sheets by request: ${part.omitted_sheets}; retained ${part.solids} closed solid(s)")
+        }
+    }
+    if part.solids < model.bodies.len() {
+        let detail = "${model.bodies.len() - part.solids} of ${model.bodies.len()} bodies are not closed solids"
         if require_solids {
             diag.error("step.non_solid_bodies", detail)
         } else {
@@ -387,7 +404,7 @@ priv fn assembly_step(
                 diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
             }
             let strict = selection.match_revisions || part.assembly_body is .Some(_)
-            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag, strict, overrides) is .Some(model) {
+            if decode_part(child.doc, scale, selection.require_solids, mut part, mut diag, strict, overrides, selection.prefer_solids) is .Some(model) {
                 let count = model.bodies.len() + model.shells.len() + model.faces.len() + model.loops.len()
                     + model.edges.len() + model.vertices.len() + model.surfaces.len() + model.curves_3d.len()
                 for ring in model.loops { count += ring.coedges.len() }
@@ -461,7 +478,7 @@ priv fn prepare_step(
         configuration: selection.configuration.clone(),
         source: .Some(report.file_path.clone()),
     }
-    let result = decode_part(loaded.doc, scale, selection.require_solids, mut part, mut report.diagnostics, false, [])
+    let result = decode_part(loaded.doc, scale, selection.require_solids, mut part, mut report.diagnostics, false, [], selection.prefer_solids)
     report.configuration = part.configuration.clone()
     report.part_instances = 1u64
     report.parts.push(move part)
@@ -484,6 +501,7 @@ priv fn format_step_report(report: StepReport) -> str {
     if report.configuration is .Some(cfg) { out.push_str("Configuration: $cfg\n") }
     out.push_str("${report.parts.len()} part definition(s), ${report.part_instances} part instance(s), ${report.subassembly_instances} subassembly instance(s), ${report.suppressed} suppressed\n")
     out.push_str("Decoded bodies including repeats: ${report.solid_bodies} solid, ${report.non_solid_bodies} non-solid\n")
+    if report.omitted_sheets > 0u64 { out.push_str("Sheets omitted by request including repeats: ${report.omitted_sheets}\n") }
     for p in report.parts {
         let source = p.source ?? "unresolved"
         let cfg = p.configuration ?? "unspecified"
@@ -515,6 +533,7 @@ priv fn run_step(
     for part in report.parts {
         report.solid_bodies += part.instances * part.solids
         report.non_solid_bodies += part.instances * (part.bodies - part.solids)
+        report.omitted_sheets += part.instances * part.omitted_sheets
     }
     if result is .Some(step) {
         report.ready = true

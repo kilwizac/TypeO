@@ -7,6 +7,7 @@ pub struct ExchangeSelection {
     pub map_parts: Vec<str> = []
     pub no_local: bool = false
     pub require_solids: bool = false
+    pub prefer_solids: bool = false
     pub match_revisions: bool = false
     pub strict_mesh: bool = false
     pub tessellate: Option<f64> = .None

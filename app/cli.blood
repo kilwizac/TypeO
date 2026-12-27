@@ -64,7 +64,9 @@ pub enum TypeoCmd {
         map_part: Vec<str>
         @cli.Command(long: "no-local", help: "Do not search beside the assembly; use embedded files, mappings or explicit search directories")
         no_local: bool
-        @cli.Command(long: "require-solids", help: "Reject STEP exports containing non-solid bodies")
+        @cli.Command(long: "prefer-solids", help: "Omit sheet bodies only in parts that also contain closed solids (STEP)")
+        prefer_solids: bool
+        @cli.Command(long: "require-solids", help: "Reject STEP exports containing any remaining non-solid bodies")
         require_solids: bool
         @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration")
         match_revisions: bool
@@ -144,7 +146,9 @@ pub enum TypeoCmd {
         map_part: Vec<str>
         @cli.Command(long: "no-local", help: "Do not search beside the assembly; use embedded files, mappings or explicit search directories")
         no_local: bool
-        @cli.Command(long: "require-solids", help: "Reject STEP exports containing non-solid bodies")
+        @cli.Command(long: "prefer-solids", help: "Omit sheet bodies only in parts that also contain closed solids (STEP)")
+        prefer_solids: bool
+        @cli.Command(long: "require-solids", help: "Reject STEP exports containing any remaining non-solid bodies")
         require_solids: bool
         @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration (STEP)")
         match_revisions: bool
