@@ -20,7 +20,7 @@ External part samples reported SOLIDWORKS years **2012, 2014, 2015, 2016, 2018, 
 | `thumb` | Saved active-configuration or document preview, exact named drawing sheet, or zero-based model image. A different configuration's preview is not a fallback. Validated sheet and model PNGs are copied, not rerendered. No vector extraction or semantic annotation translation. |
 | `bom` | Grouped JSON or CSV by saved identity and configuration, or an ungrouped JSON `tree` with component IDs, flags and placements. Assemblies require a readable saved root, even for grouped output. The grouped inventory respects each occurrence's own exclusion flag; it does not evaluate BOM templates, child display settings or the drawing's authored BOM. |
 | `table` | Literal CSV from an authored rectangular table. Irregular cells and runs stay in inspection JSON. |
-| `streams --dump`, `extract-xt --all-dir` | Decoded streams or full transmit payloads. New or empty output directory required. No delta replay. |
+| `streams --dump`, `extract-xt --all-dir` | Decoded streams or full transmit payloads. New or empty output directory required. Use a separate path outside it for `extract-xt -o`. Generated transmit names keep their index and extension, shortening long configuration labels at a UTF-8 boundary. No delta replay. |
 
 ## Assembly and configuration policy
 

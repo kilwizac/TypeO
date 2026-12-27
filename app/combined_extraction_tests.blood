@@ -1,0 +1,66 @@
+namespace typeo
+
+test "combined extraction rejects overlapping output trees and validates before publication" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let source = std.path.OsPath.from_str("Pin.SLDPRT")
+        let folder = std.path.OsPath.from_str("xt")
+        std.sys.Fs.write_os(source, exchange_part())?
+        assert run_extract_xt(source, .Some(source.clone()), .Some(folder.clone())) == 1u8
+        assert !std.sys.Fs.exists("xt")?
+        assert std.sys.Fs.read_os(source)? == exchange_part()
+        assert run_extract_xt(source, .Some(folder.clone()), .Some(folder.join_str("nested"))) == 1u8
+        assert !std.sys.Fs.exists("xt")?
+        std.sys.Fs.make_dir_all("xt")?
+        for file in ["xt/0_Short.x_b/first.x_b", "xt/first.x_b", "xt/./sub/deeper/file.x_b", "xt"] {
+            assert run_extract_xt(source, .Some(std.path.OsPath.from_str(file)), .Some(folder.clone())) == 1u8
+            assert std.sys.Fs.list("xt")?.is_empty()
+        }
+        let outside = std.path.OsPath.from_str("xt-first.x_b")
+        assert run_extract_xt(source, .Some(outside.clone()), .Some(folder)) == 0u8
+        assert std.sys.Fs.list("xt")?.len() == 2u64
+        assert std.sys.Fs.read_os(outside)? == std.sys.Fs.read("xt/1_Long.x_b")?
+    }
+}
+
+test "extracted transmit names keep their unique prefix and extension within the UTF-8 limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let source = std.path.OsPath.from_str("Pin.SLDPRT")
+        let name = ""
+        for _ in 0..89u64 { name.push("軸") }
+        let data = e2e_build_part(["A$name", "A${name}長"], [
+            ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+            ("Contents/Config-1-Partition", e2e_build_xt_box_at(1.0f64)),
+        ])
+        std.sys.Fs.write_os(source, data)?
+        assert run_extract_xt(source, .None, .Some(std.path.OsPath.from_str("xt"))) == 0u8
+        let files = std.sys.Fs.list("xt")?
+        assert files.len() == 2u64
+        for entry in files {
+            assert entry.name.len() <= 255u64 && entry.name.ends_with(".x_b")
+            assert entry.name.starts_with("0_A軸") || entry.name.starts_with("1_A軸")
+            let x = if entry.name.starts_with("0_") { 0.0f64 } else { 1.0f64 }
+            assert std.sys.Fs.read("xt/${entry.name}")? == e2e_build_xt_box_at(x)
+        }
+    }
+}
+
+test "combined extraction detects a destination inside the same physical directory via linked parents" {
+    if std.path.host_flavor() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("typeo-dual")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let input = std.path.OsPath.from_str(tmp.join("Pin.SLDPRT")?)
+        std.sys.Fs.write_os(input, exchange_part())?
+        std.sys.Fs.make_dir_all(tmp.join("private/out")?)?
+        std.sys.Fs.symlink("private", tmp.join("alias")?)?
+        let folder = std.path.OsPath.from_str(tmp.join("private/out")?)
+        let file = std.path.OsPath.from_str(tmp.join("alias/out/sub/first.x_b")?)
+        provide { std.sys.Stdio.Null } {
+            assert run_extract_xt(input, .Some(file), .Some(folder.clone())) == 1u8
+            assert std.sys.Fs.list(folder.to_str_lossy())?.is_empty()
+            let up = std.path.OsPath.from_str("${folder.to_str_lossy()}/sub/..")
+            assert run_extract_xt(input, .None, .Some(up)) == 1u8
+            assert std.sys.Fs.list(folder.to_str_lossy())?.is_empty()
+        }
+    }
+}

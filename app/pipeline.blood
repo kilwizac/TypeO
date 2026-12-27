@@ -446,11 +446,9 @@ priv fn same_file(a: std.path.OsPath, b: std.path.OsPath) -> bool needs { std.sy
     a.is_valid_utf8() && b.is_valid_utf8() && std.path.normalize(a.to_str_lossy()) == std.path.normalize(b.to_str_lossy())
 }
 
-priv fn stage_output(
-    out_path: std.path.OsPath,
-    bytes: [u8],
-    input: std.path.OsPath,
-) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn validate_output_target(
+    out_path: std.path.OsPath, input: std.path.OsPath,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     if same_file(out_path, input) {
         fail std.sys.IoError { kind: .Invalid, path: "refusing to overwrite input ${out_path.display_safe()}" }
     }
@@ -464,6 +462,12 @@ priv fn stage_output(
             if !(kind is .NotFound) { fail std.sys.IoError { kind, path } }
         },
     }
+}
+
+priv fn stage_output(
+    out_path: std.path.OsPath, bytes: [u8], input: std.path.OsPath,
+) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    validate_output_target(out_path, input)?
     if out_path.parent() is .Some(parent_bytes) {
         if parent_bytes.len() > 0u64 {
             let parent_str = std.text.from_utf8_slice(parent_bytes) ?? ""
@@ -1148,41 +1152,21 @@ pub fn run_extract_xt(
     }
     emit_diagnostics_stderr(diag)
     if diag.has_errors() || (out_opt is .Some(_) && selected.is_empty()) { return 1u8 }
-    let plan = if all_dir_opt is .Some(root) {
-        try {
-            plan_transmits(root, loaded.doc.parasolid_blobs.view_of(), configuration, out_opt)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("typeo extract-xt: cannot prepare output (${path}): ${kind.message()}")
-                return 1u8
-            },
-        }
-    } else { ExtractionPlan {} }
+    let blobs = loaded.doc.parasolid_blobs.view_of()
+    let first_bytes: [u8] = if out_opt.is_some() { blobs[selected[0]].bytes.view_of() } else { b"" }
+    let written = try {
+        write_transmits(file, out_opt, first_bytes, all_dir_opt, blobs, configuration)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
+            return 1u8
+        },
+    }
     if out_opt is .Some(out_path) {
-        let first = selected[0]
-        let first_bytes = loaded.doc.parasolid_blobs[first].bytes.view_of()
-        try {
-            write_output_bytes(out_path, first_bytes, file)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
-                return 1u8
-            },
-        }
         std.sys.Stdio.eprintln("typeo extract-xt: wrote ${first_bytes.len()} bytes to ${out_path.display_safe()}")
     }
     if all_dir_opt is .Some(dir_path) {
-        try {
-            for (i, name) in plan.entries {
-                write_new_output(dir_path.join_str(name), loaded.doc.parasolid_blobs[i].bytes.view_of())?
-            }
-        } catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
-                return 1u8
-            },
-        }
-        std.sys.Stdio.eprintln("typeo extract-xt: extracted ${plan.entries.len()} blob(s) into ${dir_path.display_safe()}")
+        std.sys.Stdio.eprintln("typeo extract-xt: extracted $written blob(s) into ${dir_path.display_safe()}")
     }
     0u8
 }
