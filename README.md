@@ -103,6 +103,8 @@ typeo convert assembly.SLDASM --no-local --search-dir ./parts \
 
 Use the same selection and reference options on both commands. By default TypeO searches beside the assembly. It compares saved path suffixes, longest first, under the allowed roots, not arbitrary absolute paths from the file. Use `--no-local` to disable the implicit root. Tied matches, unsupported edits, unresolvable visible **or hidden** parts and missing required placements block STEP. Suppressed components are skipped. `--match-revisions` requires known matching part stamps. [Reference policy and limits](SECURITY.md)
 
+If two saved paths resolve to one file, restore their subdirectories. For `assembly.ambiguous_virtual_owner`, give the owning assemblies distinct names and resave the references. `--map-part` substitutes **every** reference with that filename; don't use it to distinguish two different parts.
+
 STEP includes sheets by default. `--prefer-solids` **omits sheet bodies in mixed parts** while retaining sheet-only parts and all solid shells, including voids. `check --json` shows the decoded counts and a separate `omitted_sheets` count. Add `--require-solids` to fail if any non-solid geometry would still be exported. Use `--require-solids` alone if no omissions are acceptable.
 
 For a tolerance-sensitive job, compare `max_source_tolerance_mm` with `step_uncertainty_mm`. The first is the largest decoded edge or vertex tolerance before scaling. The second is the value actually written to the STEP context, **not** a bound on conversion error. On `check` and STEP `convert`, `--max-source-tolerance 0.005` rejects sources above 0.005 mm rather than tightening or healing them.

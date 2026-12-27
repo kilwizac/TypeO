@@ -1,0 +1,41 @@
+namespace typeo
+
+priv fn duplicate_basename_tree() -> str {
+    unstaged_tree("37")
+        .replace("Pin.SLDPRT", "left\\Pin.SLDPRT")
+        .replace("</swHeader>", "<swFile id='d' swPath='right\\Pin.SLDPRT'/></swHeader>")
+        .replace("<swReference swName='Omitted'", "<swReference swName='Right' swID='77' swModelRef='m4' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/><swReference swName='Omitted'")
+        .replace("</swModelList>", "<swModel id='m4' swFileRef='d' swConfigurationName='Short' swLastModifiedStamp='37'/></swModelList>")
+}
+
+test "overlapping search roots cannot make different saved paths use the same local file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("left")?
+        std.sys.Fs.write("left/Pin.SLDPRT", stamped_part())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(duplicate_basename_tree()))?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let out = std.path.OsPath.from_str("existing.step")
+        std.sys.Fs.write_os(out, b"previous")?
+        let opts = typeo_export.StepOptions {}
+        for root in ["left", "./left", "left/"] {
+            let flags = ExchangeSelection { search_dirs: [root.clone()], match_revisions: true }
+            let report = StepReport { file_path: file.display_safe() }
+            assert prepare_step(file, flags, opts, 1.0f64, mut report) is .None
+            assert has_code(report, "assembly.ambiguous_reference")
+            assert run_convert(file, .Step, out, false, .None, .None, flags) == 1u8
+            assert std.sys.Fs.read_text("existing.step")? == "previous"
+        }
+        let mesh = std.path.OsPath.from_str("existing.glb")
+        std.sys.Fs.write_os(mesh, b"previous")?
+        let fill = ExchangeSelection { fill_missing: true, search_dirs: ["left"] }
+        assert run_convert(file, .Glb, mesh, false, .None, .None, fill) == 1u8
+        assert std.sys.Fs.read_text("existing.glb")? == "previous"
+        std.sys.Fs.make_dir_all("right")?
+        std.sys.Fs.write("right/Pin.SLDPRT", stamped_part())?
+        let flags = ExchangeSelection { search_dirs: ["left"], match_revisions: true }
+        let distinct = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, flags, opts, 1.0f64, mut distinct) is .Some(_)
+        assert distinct.parts.len() == 2u64 && distinct.parts[0].instances == 2u64
+        assert run_convert(file, .Glb, mesh, false, .None, .None, fill) == 0u8
+    }
+}

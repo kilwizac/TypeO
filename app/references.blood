@@ -174,15 +174,50 @@ priv fn embedded_part_stream(parts: Vec<str>, virtual_component: bool) -> Option
     .None
 }
 
-priv fn uses_parent_archive(inst: typeo_sw.AssemblyInstance, top: str, resolver: PartResolver) -> bool {
-    if !inst.file_path.contains("^") { return false }
-    let .Some(parts) = safe_reference_segments(inst.file_path) else { return false }
-    if !inst.virtual_component && !parts.contains("VC~~") { return false }
+priv fn part_archive(
+    inst: typeo_sw.AssemblyInstance,
+    parent: u64,
+    parents: [u64],
+    assembly_stems: [str],
+    resolver: PartResolver,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<u64> {
+    let root = parents.len()
+    if !inst.virtual_component && !inst.file_path.contains("VC~~") { return .Some(root) }
+    let .Some(parts) = safe_reference_segments(inst.file_path) else {
+        diag.error("assembly.invalid_reference", "missing or unsafe path for '${inst.occurrence_name()}'")
+        return .None
+    }
+    if !inst.virtual_component && !parts.contains("VC~~") { return .Some(root) }
     let base = parts[parts.len() - 1u64]
-    if resolver.aliases.contains_str(std.text.lower(base)) { return false }
+    if resolver.aliases.contains_str(std.text.lower(base)) { return .Some(root) }
     let stem = typeo_sw.path_stem(base)
-    let caret = stem.find("^") ?? return false
-    std.text.lower(stem[caret + 1u64..]) != std.text.lower(typeo_sw.path_stem(top))
+    let caret = stem.find("^") ?? {
+        if parent == root { return .Some(root) }
+        diag.error("assembly.ambiguous_virtual_owner", "nested virtual part '$base' has no saved owner suffix")
+        return .None
+    }
+    let owner = std.text.lower(stem[caret + 1u64..])
+    if caret == 0u64 || owner.is_empty() || owner.contains("^") {
+        diag.error("assembly.invalid_reference", "invalid virtual part name '$base'")
+        return .None
+    }
+    let candidate: Option<u64> = .None
+    let ancestor = parent
+    loop {
+        if assembly_stems[ancestor] == owner {
+            if candidate.is_some() {
+                diag.error("assembly.ambiguous_virtual_owner", "multiple assemblies on the occurrence path can own '$base'; give the owners distinct names")
+                return .None
+            }
+            candidate = .Some(ancestor)
+        }
+        if ancestor == root { break }
+        ancestor = parents[ancestor]
+    }
+    if candidate == .Some(root) || candidate == .Some(parent) { return candidate }
+    diag.error("assembly.virtual_owner_mismatch", "no matching root or parent assembly for '$base'")
+    .None
 }
 
 priv fn resolve_local(
@@ -211,12 +246,21 @@ priv fn resolve_local(
     if source is .None {
         diag.error("assembly.missing_reference", "could not find '$base'; supply --search-dir or --map-part")
     } else if source is .Some(path) {
-        let original = std.text.lower(raw.replace("\\", "/"))
-        if resolver.resolved.get_view_str(path) is .Some(previous) && previous != original {
-            diag.error("assembly.ambiguous_reference", "different saved paths resolve to '$path'; preserve their subdirectories or use --map-part")
+        let stat = std.sys.Fs.stat(path) ?? {
+            diag.error("assembly.blocked_reference", "cannot verify the resolved file '$path'")
             return .None
         }
-        resolver.resolved.insert(path.clone(), move original)
+        let identity = if stat.file_id() is .Some(id) {
+            "file:${id.dev}:${id.low}:${id.high}"
+        } else {
+            "path:${std.path.normalize(path)}"
+        }
+        let original = std.text.lower(raw.replace("\\", "/"))
+        if resolver.resolved.get_view_str(identity) is .Some(previous) && previous != original {
+            diag.error("assembly.ambiguous_reference", "different saved paths resolve to '$path'; preserve their subdirectories")
+            return .None
+        }
+        resolver.resolved.insert(move identity, move original)
     }
     source
 }
@@ -225,7 +269,7 @@ priv fn resolve_part(
     mut resolver: PartResolver,
     tree: typeo_sw.AssemblyTree,
     index: u64,
-    parent: u64,
+    owner: u64,
     archive: typeo_core.ContainerArchive,
     mut part: StepPartReport,
     mut diag: typeo_core.DiagnosticLog,
@@ -246,37 +290,24 @@ priv fn resolve_part(
         return
     }
     part.embedded = true
-    let stem = typeo_sw.path_stem(base)
-    let caret = stem.find("^") ?? stem.len()
-    if stream.starts_with("VirtualComp/") && caret < stem.len() {
-        let owner = std.text.lower(stem[caret + 1u64..])
-        if caret == 0u64 || owner.is_empty() || owner.contains("^") {
-            diag.error("assembly.invalid_reference", "invalid virtual part name '$base'")
+    if owner < tree.instances.len() {
+        let saved = tree.instances[owner].file_path
+        let .Some(owner_parts) = safe_reference_segments(saved) else {
+            diag.error("assembly.invalid_reference", "unsafe owner path for '$base'")
             return
         }
-        if owner != std.text.lower(typeo_sw.path_stem(tree.top_file_path)) {
-            if parent >= tree.instances.len() || owner != std.text.lower(typeo_sw.path_stem(tree.instances[parent].file_path)) {
-                diag.error("assembly.virtual_owner_mismatch", "no matching parent assembly for '$base'")
-                return
-            }
-            let saved = tree.instances[parent].file_path
-            let .Some(owner_parts) = safe_reference_segments(saved) else {
-                diag.error("assembly.invalid_reference", "unsafe owner path for '$base'")
-                return
-            }
-            if !(typeo_core.SwFileKind.from_path(saved) is .Assembly) {
-                diag.error("assembly.virtual_owner_mismatch", "expected a parent assembly for '$base'")
-                return
-            }
-            if embedded_part_stream(owner_parts, tree.instances[parent].virtual_component) is .Some(inside) {
-                part.owner = .Some(move inside)
-                part.owner_embedded = true
-            } else {
-                part.owner = resolve_local(mut resolver, saved, owner_parts.view_of(), mut diag)
-            }
-            if part.owner is .Some(_) { part.source = .Some(move stream) }
+        if !(typeo_core.SwFileKind.from_path(saved) is .Assembly) {
+            diag.error("assembly.virtual_owner_mismatch", "expected a parent assembly for '$base'")
             return
         }
+        if embedded_part_stream(owner_parts, tree.instances[owner].virtual_component) is .Some(inside) {
+            part.owner = .Some(move inside)
+            part.owner_embedded = true
+        } else {
+            part.owner = resolve_local(mut resolver, saved, owner_parts.view_of(), mut diag)
+        }
+        if part.owner is .Some(_) { part.source = .Some(move stream) }
+        return
     }
     if archive.get_entry_ci(stream) is .Some(entry) {
         part.source = .Some(entry.path.clone())

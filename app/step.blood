@@ -73,9 +73,13 @@ priv fn plan_assembly(
     let slots: Vec<Option<typeo_export.StepOccurrence>> = Vec.with_capacity(tree.instances.len())
     let groups: Vec<typeo_export.StepAssemblyGroup> = []
     let parents = Vec.filled(tree.instances.len(), tree.instances.len())
+    let assembly_stems = Vec.filled(tree.instances.len(), "")
     for i in 0..tree.instances.len() {
+        if tree.instances[i].children.is_empty() { continue }
+        assembly_stems[i] = std.text.lower(typeo_sw.path_stem(tree.instances[i].file_path))
         for child in tree.instances[i].children { parents[child.to_u64()] = i }
     }
+    assembly_stems.push(std.text.lower(typeo_sw.path_stem(tree.top_file_path)))
     for i in 0..tree.instances.len() {
         let inst = tree.instances[i]
         if inst.suppressed {
@@ -111,9 +115,12 @@ priv fn plan_assembly(
             .Assembly { index }
         } else if kind is .Part {
             report.part_instances += 1u64
+            let .Some(owner_index) = part_archive(
+                inst, parents[i], parents.view_of(), assembly_stems.view_of(), resolver, mut report.diagnostics,
+            ) else { return [] }
             let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
-            if parents[i] < tree.instances.len() && uses_parent_archive(inst, tree.top_file_path, resolver) {
-                let owner = tree.instances[parents[i]]
+            if owner_index < tree.instances.len() {
+                let owner = tree.instances[owner_index]
                 key = "owner:${owner.file_path.len()}:${owner.file_path}:${owner.virtual_component}:$key"
             }
             let stream: Option<str> = .None
@@ -144,7 +151,7 @@ priv fn plan_assembly(
                     edited_occurrence: move occurrence,
                     source: .None,
                 }
-                resolve_part(mut resolver, tree, i, parents[i], archive, mut part, mut report.diagnostics)
+                resolve_part(mut resolver, tree, i, owner_index, archive, mut part, mut report.diagnostics)
                 report.parts.push(move part)
                 part_ids.insert(move key, id)
                 id
