@@ -129,6 +129,7 @@ priv fn collect_model_references(
     models: [SwModelRecord],
     model_index: std.SecureMap<str, u64>,
     file_map: std.SecureMap<str, str>,
+    parent_visible: bool,
     mut ancestors: Vec<str>,
     mut text_budget: u64,
     mut tree: AssemblyTree,
@@ -212,13 +213,14 @@ priv fn collect_model_references(
             }
         }
 
+        let visible = parent_visible && !hidden && !suppressed
         let has_transform = false
         let xform: typeo_core.Mat4 = if rnode.attr_local_ci("swtransform") is .Some(tv) {
             if parse_sw_transform(tv.to_owned()) is .Some(m) {
                 has_transform = true
                 m
             } else {
-                if !suppressed {
+                if visible {
                     diag.push(
                         typeo_core.Diagnostic.warn("sw.bad_transform", "malformed, singular or sheared swTransform on '$inst_name'")
                             .with_stream("swXmlContents/COMPINSTANCETREE"),
@@ -252,6 +254,7 @@ priv fn collect_model_references(
                         models,
                         model_index,
                         file_map,
+                        visible,
                         mut ancestors,
                         mut text_budget,
                         mut tree,
@@ -513,6 +516,7 @@ priv fn parse_comp_instance_tree_with_display(
             models.view_of(),
             model_index,
             file_map,
+            true,
             mut ancestors,
             mut text_budget,
             mut tree,

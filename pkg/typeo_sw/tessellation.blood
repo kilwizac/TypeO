@@ -718,6 +718,15 @@ priv fn build_selected_scene(
 
     if tree_opt is .Some(tree) {
         let (child_roots, occurrences, linked) = build_assembly_cache(archive, tree, streams, mut scene, mut diag)
+        if scope is .Active { .. } {
+            let missing = 0u64
+            for occ in occurrences {
+                if occ.visible && !tree.instances[occ.instance.to_u64()].has_transform { missing += 1u64 }
+            }
+            if missing > 0u64 {
+                diag.error("sw.tess_missing_placement", "$missing visible component(s) lack a valid saved placement")
+            }
+        }
         let unplaced: Vec<u32> = []
         if !linked {
             if require_occurrence_links {

@@ -17,7 +17,11 @@ priv fn empty_strip_triangle(mesh: typeo_core.TriMesh, at: u64) -> bool {
     let ab = b.sub(a)
     let ac = c.sub(a)
     if ab.cross(ac) != typeo_core.VEC3_ZERO { return false }
-    a == b || b == c || a == c || (exact_strip_delta(a, b, ab) && exact_strip_delta(a, c, ac))
+    let same_x = a.x == b.x && a.x == c.x
+    let same_y = a.y == b.y && a.y == c.y
+    let same_z = a.z == b.z && a.z == c.z
+    let on_axis = (same_x && same_y) || (same_x && same_z) || (same_y && same_z)
+    a == b || b == c || a == c || on_axis || (exact_strip_delta(a, b, ab) && exact_strip_delta(a, c, ac))
 }
 
 priv fn trim_strip_mesh(mut mesh: typeo_core.TriMesh) -> (u64, bool) {

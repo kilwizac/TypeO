@@ -460,7 +460,7 @@ Check gaps between decoded tables for evidence of an unread face: paired vector 
        - If `(i & 1) == 0`: emit triangle `(base + i, base + i + 1, base + i + 2)`.
        - If `(i & 1) == 1`: emit triangle `(base + i, base + i + 2, base + i + 1)`.
      - `base += L`.
-   - After assigning strip parity, a scene may omit duplicate-point or exactly collinear triangles with a warning. For collinearity require reversible binary32 edge differences (their products are exact in binary64); never use an area epsilon. Compact spans without changing the surviving index order. Do not drop an entire collapsed mesh silently.
+   - After assigning strip parity, a scene may omit duplicate-point or exactly collinear triangles with a warning. Three points with two identical coordinates across all three lie on an axis-parallel line. Otherwise require reversible binary32 edge differences (their products are exact in binary64) and a zero cross product; never use an area epsilon. Compact spans without changing the surviving index order. Do not drop an entire collapsed mesh silently.
 
 ### 4.2 Classic / Pre-2023 `DisplayLists__ZLB` / `DisplayLists__Zip` / `DisplayLists`
 
