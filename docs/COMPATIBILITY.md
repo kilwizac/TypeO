@@ -70,6 +70,8 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 
 GLB, STL, OBJ and reference 3MF prefer saved display triangles. TypeO checks named/numbered occurrence bindings, configuration and stamp evidence where available. It can skip an incorrect display or warn that a preview is incomplete or stale. Exactly empty strip triangles may be removed with a warning. `--strict-mesh` rejects display-integrity and placement warnings and disables automatic preview regeneration.
 
+Assembly placements need finite, nonsingular, orthogonal basis vectors. Saved display export can retain reflection and unequal axis scales; STEP assembly exchange and `--fill-missing` require right-handed rigid placements. GLB and 3MF check matrix range and determinant at binary32 reader precision. OBJ rejects triangles that collapse after transformation in double precision; STL checks the binary32 vertices it actually writes. These checks do not guarantee the numerical precision of a downstream renderer.
+
 A valid local triangle can lose area when written far from the origin in binary STL. TypeO checks the actual rounded coordinates and refuses the export rather than dropping the facet or moving the model. For a preview, try GLB or reference 3MF, which store placement separately. For solid geometry, use STEP.
 
 - `sw.tess_document_revision_mismatch` means the saved display and document have different revisions. It does not prove a shape change. For a standalone part, TypeO tries the active configuration's saved solids at 0.02 mm if there is exactly one matching name and stamp and no rebuild flag. Otherwise it retains the cache with an explicit warning. Existing assembly displays are not regenerated.

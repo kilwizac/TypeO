@@ -1,0 +1,84 @@
+namespace typeo_export
+
+priv const SCENE_VISIT_LIMIT: u64 = 100_000u64
+priv const SCENE_INSTANCE_LIMIT: u64 = 1_000_000u64
+
+priv struct MeshInstance {
+    node: Option<u64> = .None
+    mesh_idx: u64
+    world: typeo_core.Mat4
+}
+
+priv fn checked_f32_mirror(matrix: typeo_core.Mat4) -> bool fails { typeo_core.ExportError } {
+    let rounded = matrix.clone()
+    for i in 0..16u64 { rounded.m[i] = matrix.m[i].to_f32().to_f64() }
+    let mirrored = matrix.determinant_3x3() < 0.0f64
+    let det = rounded.determinant_3x3().to_f32()
+    if !matrix.is_affine_placement() || !rounded.is_affine_placement() || !det.is_finite()
+        || det == 0.0f32 || (det < 0.0f32) != mirrored {
+        fail typeo_core.ExportError.InvalidMesh { detail: "placement must remain nonsingular and affine at binary32 reader precision" }
+    }
+    mirrored
+}
+
+priv fn collect_mesh_instances(
+    scene: typeo_core.SceneIR, index: u64, parent: typeo_core.Mat4, depth: u64,
+    glb_scale: Option<f64>, mut visited: Vec<bool>, mut visits: u64, mut instances: Vec<MeshInstance>,
+) fails { typeo_core.ExportError } {
+    if depth >= 256u64 || visits >= SCENE_VISIT_LIMIT {
+        fail typeo_core.ExportError.EncodeFailed { detail: "mesh scene traversal limit exceeded" }
+    }
+    visits += 1u64
+    if index >= scene.nodes.len() || visited[index] {
+        fail typeo_core.ExportError.InvalidMesh { detail: "invalid or cyclic mesh scene node $index" }
+    }
+    let node = scene.nodes[index]
+    if node.hidden || node.suppressed { return }
+    visited[index] = true
+    let world = parent.mul(node.transform)
+    if glb_scale is .Some(scale) {
+        if !node.transform.is_trs_placement() {
+            fail typeo_core.ExportError.InvalidMesh { detail: "glTF node $index cannot be decomposed into translation, rotation and scale" }
+        }
+        let _ = checked_f32_mirror(node.transform.scaled_translation(scale))?
+        let _ = checked_f32_mirror(world.scaled_translation(scale))?
+    } else if !node.transform.is_affine_placement() || !world.is_affine_placement() {
+        fail typeo_core.ExportError.InvalidMesh { detail: "mesh node $index requires a nonsingular affine placement" }
+    }
+    if node.mesh_indices.len() > SCENE_INSTANCE_LIMIT - instances.len() {
+        fail typeo_core.ExportError.EncodeFailed { detail: "mesh instance limit exceeded" }
+    }
+    for mi in node.mesh_indices {
+        let mesh_idx = mi.to_u64()
+        if mesh_idx >= scene.meshes.len() {
+            fail typeo_core.ExportError.InvalidMesh { detail: "mesh node $index references missing mesh $mesh_idx" }
+        }
+        instances.push(MeshInstance { node: .Some(index), mesh_idx, world: world.clone() })
+    }
+    for child in node.children {
+        collect_mesh_instances(scene, child.to_u64(), world, depth + 1u64, glb_scale, mut visited, mut visits, mut instances)?
+    }
+    visited[index] = false
+}
+
+priv fn mesh_instances(
+    scene: typeo_core.SceneIR, glb_scale: Option<f64> = .None,
+) -> Vec<MeshInstance> fails { typeo_core.ExportError } {
+    let instances: Vec<MeshInstance> = []
+    let identity = typeo_core.Mat4.identity()
+    if scene.root_nodes.is_empty() {
+        if !scene.nodes.is_empty() || scene.meshes.len() > SCENE_INSTANCE_LIMIT {
+            fail typeo_core.ExportError.InvalidMesh { detail: "invalid or oversized rootless mesh scene" }
+        }
+        for mesh_idx in 0..scene.meshes.len() {
+            instances.push(MeshInstance { mesh_idx, world: identity.clone() })
+        }
+    } else {
+        let visited = Vec.filled(scene.nodes.len(), false)
+        let visits = 0u64
+        for root in scene.root_nodes {
+            collect_mesh_instances(scene, root.to_u64(), identity, 0u64, glb_scale, mut visited, mut visits, mut instances)?
+        }
+    }
+    instances
+}

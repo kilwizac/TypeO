@@ -12,12 +12,6 @@ pub struct ObjOutput {
     pub mtl: str
 }
 
-priv struct ObjInstance {
-    priv object_name: str
-    priv mesh_idx: u64
-    priv world: typeo_core.Mat4
-}
-
 priv fn obj_normal_matrix(world: typeo_core.Mat4, flipped: bool) -> typeo_core.Mat4 {
     let x = world.transform_dir(typeo_core.VEC3_X)
     let y = world.transform_dir(typeo_core.VEC3_Y)
@@ -84,38 +78,6 @@ priv fn push_obj_f32(mut out: str, x: f32) fails { typeo_core.ExportError } {
     std.text.push_f32_shortest(mut out, x)
 }
 
-priv fn collect_obj_instances(
-    scene: typeo_core.SceneIR,
-    node_idx: u64,
-    parent_world: typeo_core.Mat4,
-    depth: u64,
-    mut visited: Vec<bool>,
-    mut out: Vec<ObjInstance>,
-) fails { typeo_core.ExportError } {
-    if node_idx >= scene.nodes.len() || depth > 256u64 { return }
-    if visited[node_idx] {
-        fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
-    }
-    if scene.nodes[node_idx].suppressed || scene.nodes[node_idx].hidden { return }
-    visited[node_idx] = true
-
-    let world = parent_world.mul(scene.nodes[node_idx].transform)
-    for mi in scene.nodes[node_idx].mesh_indices {
-        let idx = mi.to_u64()
-        if idx < scene.meshes.len() {
-            out.push(ObjInstance {
-                object_name: scene.nodes[node_idx].name.clone(),
-                mesh_idx: idx,
-                world: world.clone(),
-            })
-        }
-    }
-    for cid in scene.nodes[node_idx].children {
-        collect_obj_instances(scene, cid.to_u64(), world, depth + 1u64, mut visited, mut out)?
-    }
-    visited[node_idx] = false
-}
-
 /// Computes smooth vertex normals in local space when a mesh omits `normals`.
 priv fn obj_fallback_normals(mesh: typeo_core.TriMesh) -> Vec<f64> {
     let vcount = mesh.vertex_count()
@@ -167,19 +129,7 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         }
     }
 
-    let instances: Vec<ObjInstance> = []
-    if !scene.root_nodes.is_empty() {
-        let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
-        let id_mat = typeo_core.Mat4.identity()
-        for rid in scene.root_nodes {
-            collect_obj_instances(scene, rid.to_u64(), id_mat, 0u64, mut visited, mut instances)?
-        }
-    } else {
-        for mi in 0..scene.meshes.len() {
-            let name = if scene.meshes[mi].name.len() > 0u64 { scene.meshes[mi].name.clone() } else { "mesh_$mi" }
-            instances.push(ObjInstance { object_name: name, mesh_idx: mi, world: typeo_core.Mat4.identity() })
-        }
-    }
+    let instances = mesh_instances(scene)?
 
     let total_tris: u64 = 0u64
     let total_verts: u64 = 0u64
@@ -204,6 +154,11 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         std.text.push(mut unique, "_")
         std.text.push_u64(mut unique, i)
         let c = scene.materials[i].color_rgba
+        for channel in [c.r, c.g, c.b, c.a] {
+            if !channel.is_finite() || channel < 0.0f32 || channel > 1.0f32 {
+                fail typeo_core.ExportError.InvalidMesh { detail: "invalid OBJ color or opacity in material $i" }
+            }
+        }
         std.text.push(mut mtl, "\nnewmtl ")
         std.text.push(mut mtl, unique)
         std.text.push(mut mtl, "\nKd ")
@@ -242,7 +197,11 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         if vcount == 0u64 || icount == 0u64 { continue }
 
         std.text.push(mut obj, "\no ")
-        push_sanitized_obj_token(mut obj, instances[idx_inst].object_name, "object_", idx_inst)
+        if instances[idx_inst].node is .Some(index) {
+            push_sanitized_obj_token(mut obj, scene.nodes[index].name, "object_", idx_inst)
+        } else {
+            push_sanitized_obj_token(mut obj, scene.meshes[mi].name, "mesh_", mi)
+        }
         std.text.push(mut obj, "\ng ")
         push_sanitized_obj_token(mut obj, scene.meshes[mi].name, "mesh_", mi)
         std.text.push(mut obj, "\n")
@@ -258,45 +217,24 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
             []
         }
 
-        if is_id && scale_is_one {
-            for v in 0..vcount {
-                let b = v * 3u64
-                std.text.push(mut obj, "v ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b])?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 1u64])?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 2u64])?
-                std.text.push(mut obj, "\n")
-            }
-        } else if is_id {
-            for v in 0..vcount {
-                let b = v * 3u64
-                std.text.push(mut obj, "v ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b] * unit_scale)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 1u64] * unit_scale)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 2u64] * unit_scale)?
-                std.text.push(mut obj, "\n")
-            }
-        } else {
-            for v in 0..vcount {
-                let b = v * 3u64
-                let lp = typeo_core.Vec3.new(
-                    scene.meshes[mi].positions[b],
-                    scene.meshes[mi].positions[b + 1u64],
-                    scene.meshes[mi].positions[b + 2u64],
-                )
-                let wp = world.transform_point(lp).scale(unit_scale)
-                std.text.push(mut obj, "v ")
-                push_obj_f64(mut obj, wp.x)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, wp.y)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, wp.z)?
-                std.text.push(mut obj, "\n")
-            }
+        let points: Vec<typeo_core.Vec3> = Vec.with_capacity(vcount)
+        for v in 0..vcount {
+            let b = v * 3u64
+            let local = typeo_core.Vec3.new(
+                scene.meshes[mi].positions[b],
+                scene.meshes[mi].positions[b + 1u64],
+                scene.meshes[mi].positions[b + 2u64],
+            )
+            let p = if is_id { local } else { world.transform_point(local) }
+            let point = if scale_is_one { p } else { p.scale(unit_scale) }
+            std.text.push(mut obj, "v ")
+            push_obj_f64(mut obj, point.x)?
+            std.text.push(mut obj, " ")
+            push_obj_f64(mut obj, point.y)?
+            std.text.push(mut obj, " ")
+            push_obj_f64(mut obj, point.z)?
+            std.text.push(mut obj, "\n")
+            points.push(move point)
         }
 
         for v in 0..vcount {
@@ -325,7 +263,7 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         }
 
         for run in material_runs(scene.meshes[mi], mat_names.len())? {
-            if run.start == 0u64 || run.material != active_material {
+            if !mtl_filename.is_empty() && (run.start == 0u64 || run.material != active_material) {
                 if run.material is .Some(m) {
                     std.text.push(mut obj, "usemtl ")
                     std.text.push(mut obj, mat_names[m.to_u64()])
@@ -345,6 +283,10 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
                 let c_raw = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()
                 let b_i = if flipped { c_raw } else { b_raw }
                 let c_i = if flipped { b_raw } else { c_raw }
+                let normal = points[b_i].sub(points[a]).cross(points[c_i].sub(points[a]))
+                if !normal.is_finite() || normal == typeo_core.VEC3_ZERO {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "triangle $t in mesh $mi collapses at OBJ precision" }
+                }
                 std.text.push(mut obj, "f ")
                 std.text.push_u64(mut obj, v_offset + a)
                 std.text.push(mut obj, "//")

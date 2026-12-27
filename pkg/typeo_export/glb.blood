@@ -138,41 +138,6 @@ priv fn compute_fallback_normals(mesh: typeo_core.TriMesh) -> Vec<f64> {
     acc
 }
 
-/// Scales the translation column of a row-major `Mat4` by `unit_scale`.
-priv fn scale_mat4_translation(mat: typeo_core.Mat4, unit_scale: f64) -> typeo_core.Mat4 {
-    let m = mat.m
-    m[3] = m[3] * unit_scale
-    m[7] = m[7] * unit_scale
-    m[11] = m[11] * unit_scale
-    typeo_core.Mat4.from_array(m)
-}
-
-/// Counts active (non-suppressed) node references to each mesh across the scene graph with cycle checking.
-priv fn count_active_mesh_uses(
-    scene: typeo_core.SceneIR,
-    node_idx: u64,
-    depth: u64,
-    mut visited: Vec<bool>,
-    mut uses: Vec<u32>,
-) fails { typeo_core.ExportError } {
-    if node_idx >= scene.nodes.len() || depth > 256u64 { return }
-    if visited[node_idx] {
-        fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
-    }
-    if scene.nodes[node_idx].suppressed || scene.nodes[node_idx].hidden { return }
-    visited[node_idx] = true
-    for mi in scene.nodes[node_idx].mesh_indices {
-        let idx = mi.to_u64()
-        if idx < uses.len() {
-            uses[idx] = uses[idx] + 1u32
-        }
-    }
-    for cid in scene.nodes[node_idx].children {
-        count_active_mesh_uses(scene, cid.to_u64(), depth + 1u64, mut visited, mut uses)?
-    }
-    visited[node_idx] = false
-}
-
 /// Emits one or more batched `GlbMesh`es (splitting only on 32-bit vertex index overflow) from
 /// `mesh_ids`, coalescing all `FaceSpan`s that share the same effective material into one primitive.
 priv fn emit_glb_mesh_batch(
@@ -557,7 +522,7 @@ priv fn emit_glb_node_tree(
     }
     visited[node_idx] = false
 
-    let scaled = scale_mat4_translation(scene.nodes[node_idx].transform, options.unit_scale)
+    let scaled = scene.nodes[node_idx].transform.scaled_translation(options.unit_scale)
     let is_id = scaled == typeo_core.Mat4.identity()
     let id = out_nodes.len()
     out_nodes.push(GlbNode {
@@ -591,12 +556,10 @@ pub fn export_glb(scene: typeo_core.SceneIR, options: GlbOptions) -> Vec<u8> fai
     let glb_nodes: Vec<GlbNode> = []
     let scene_roots: Vec<u64> = []
 
+    let placements = mesh_instances(scene, .Some(options.unit_scale))?
     if !scene.root_nodes.is_empty() {
         let mesh_uses: Vec<u32> = Vec.filled(scene.meshes.len(), 0u32)
-        let visited_cnt: Vec<bool> = Vec.filled(scene.nodes.len(), false)
-        for rid in scene.root_nodes {
-            count_active_mesh_uses(scene, rid.to_u64(), 0u64, mut visited_cnt, mut mesh_uses)?
-        }
+        for placement in placements { mesh_uses[placement.mesh_idx] += 1u32 }
         let shared_mesh_map: Vec<Option<u64>> = Vec.filled(scene.meshes.len(), .None)
         let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
         for rid in scene.root_nodes {

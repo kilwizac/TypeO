@@ -183,7 +183,7 @@ pub fn parse_document_with_options(
                 if !inst.suppressed && !inst.hidden && !inst.has_transform { missing += 1u64 }
             }
             if missing > 0u64 {
-                diag.warn("sw.tess_missing_placement", "$missing unsuppressed component(s) lack a valid saved placement; using identity")
+                diag.error("sw.tess_missing_placement", "$missing unsuppressed component(s) lack a valid saved placement")
             }
         }
         let scope = DisplayScope.Active { slot: active_slot }

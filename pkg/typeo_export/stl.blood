@@ -5,40 +5,6 @@
 /// reflections by reversing triangle winding, and computes unit facet normals.
 namespace typeo_export
 
-/// One flattened mesh instance with its accumulated world-space transform.
-priv struct StlInstance {
-    priv mesh_idx: u64
-    priv world: typeo_core.Mat4
-}
-
-priv fn collect_stl_instances(
-    scene: typeo_core.SceneIR,
-    node_idx: u64,
-    parent_world: typeo_core.Mat4,
-    depth: u64,
-    mut visited: Vec<bool>,
-    mut out: Vec<StlInstance>,
-) fails { typeo_core.ExportError } {
-    if node_idx >= scene.nodes.len() || depth > 256u64 { return }
-    if visited[node_idx] {
-        fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
-    }
-    if scene.nodes[node_idx].suppressed || scene.nodes[node_idx].hidden { return }
-    visited[node_idx] = true
-
-    let world = parent_world.mul(scene.nodes[node_idx].transform)
-    for mi in scene.nodes[node_idx].mesh_indices {
-        let idx = mi.to_u64()
-        if idx < scene.meshes.len() {
-            out.push(StlInstance { mesh_idx: idx, world: world.clone() })
-        }
-    }
-    for cid in scene.nodes[node_idx].children {
-        collect_stl_instances(scene, cid.to_u64(), world, depth + 1u64, mut visited, mut out)?
-    }
-    visited[node_idx] = false
-}
-
 /// Exports a [[typeo_core.SceneIR]] to Binary STL bytes, scaling world coordinates by `unit_scale`
 /// (e.g., `1000.0` to convert SOLIDWORKS meters to millimeters, or `1.0` if already in target units).
 pub fn export_stl_binary(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8> fails { typeo_core.ExportError } {
@@ -49,18 +15,7 @@ pub fn export_stl_binary(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8> 
         fail typeo_core.ExportError.EncodeFailed { detail: "unit_scale must be positive finite" }
     }
 
-    let instances: Vec<StlInstance> = []
-    if !scene.root_nodes.is_empty() {
-        let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
-        let id_mat = typeo_core.Mat4.identity()
-        for rid in scene.root_nodes {
-            collect_stl_instances(scene, rid.to_u64(), id_mat, 0u64, mut visited, mut instances)?
-        }
-    } else {
-        for mi in 0..scene.meshes.len() {
-            instances.push(StlInstance { mesh_idx: mi, world: typeo_core.Mat4.identity() })
-        }
-    }
+    let instances = mesh_instances(scene)?
 
     let total_tris: u64 = 0u64
     for inst in instances {

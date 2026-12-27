@@ -99,7 +99,7 @@ pub fn parse_sw_transform(text: str) -> Option<typeo_core.Mat4> {
         if arr[13] != 0.0f64 || arr[14] != 0.0f64 { return .None }
         typeo_core.Mat4.from_sw_transform(arr)
     }
-    for v in mat.m { if !v.is_finite() { return .None } }
+    if !mat.is_trs_placement() { return .None }
     .Some(move mat)
 }
 
@@ -214,7 +214,7 @@ priv fn collect_model_references(
             } else {
                 if !suppressed {
                     diag.push(
-                        typeo_core.Diagnostic.warn("sw.bad_transform", "malformed swTransform on '$inst_name'; defaulting to identity")
+                        typeo_core.Diagnostic.warn("sw.bad_transform", "malformed, singular or sheared swTransform on '$inst_name'")
                             .with_stream("swXmlContents/COMPINSTANCETREE"),
                     )
                 }

@@ -31,6 +31,7 @@ Because TypeO parses untrusted binary CAD files (MS-CFB / OLE2, Modern SOLIDWORK
 | Assembly STEP | 4,096 part definitions; 1 GiB component byte budget; 512 MiB child transmit budget; 5 million topology records |
 | Directory extraction | 65,536 entries, 64 path segments, 4,096 bytes per relative path |
 | Saved images and tables | 32 MiB per validated PNG, bounded scanline expansion; 16 MiB table XML |
+| GLB, OBJ and STL scene traversal | 256 levels, 100,000 node visits, 1 million mesh instances |
 | 3MF | 128 MiB model XML, 2 million triangles, 100,000 objects |
 
 ## Reporting a Vulnerability

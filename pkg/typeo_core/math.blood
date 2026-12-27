@@ -197,13 +197,29 @@ pub fn Mat4.scaled_translation(mat: Mat4, factor: f64) -> Mat4 {
     out
 }
 
-pub fn Mat4.is_rigid_placement(mat: Mat4) -> bool {
+pub fn Mat4.is_affine_placement(mat: Mat4) -> bool {
     for v in mat.m {
         if !v.is_finite() { return false }
     }
     if mat.m[12] != 0.0f64 || mat.m[13] != 0.0f64 || mat.m[14] != 0.0f64 || mat.m[15] != 1.0f64 {
         return false
     }
+    let det = mat.determinant_3x3()
+    let volume = mat.transform_dir(VEC3_X).norm() * mat.transform_dir(VEC3_Y).norm() * mat.transform_dir(VEC3_Z).norm()
+    det.is_finite() && volume.is_finite() && det.abs() > 1.0e-12f64 * volume
+}
+
+pub fn Mat4.is_trs_placement(mat: Mat4) -> bool {
+    if !mat.is_affine_placement() { return false }
+    let x = mat.transform_dir(VEC3_X).normalize() ?? return false
+    let y = mat.transform_dir(VEC3_Y).normalize() ?? return false
+    let z = mat.transform_dir(VEC3_Z).normalize() ?? return false
+    let eps = 1.0e-8f64
+    x.dot(y).abs() <= eps && x.dot(z).abs() <= eps && y.dot(z).abs() <= eps
+}
+
+pub fn Mat4.is_rigid_placement(mat: Mat4) -> bool {
+    if !mat.is_affine_placement() { return false }
     let x = mat.transform_dir(VEC3_X)
     let y = mat.transform_dir(VEC3_Y)
     let z = mat.transform_dir(VEC3_Z)

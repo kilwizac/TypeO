@@ -123,26 +123,6 @@ priv fn mf_components(mut out: MfWriter, name: str, parts: [MfPlacement]) -> u64
     id
 }
 
-priv fn mf_mirrored(matrix: typeo_core.Mat4) -> bool fails { typeo_core.ExportError } {
-    let rounded = matrix.clone()
-    for i in 0..16u64 {
-        let v = matrix.m[i].to_f32()
-        if !v.is_finite() {
-            fail typeo_core.ExportError.InvalidMesh { detail: "3MF transform is outside finite range" }
-        }
-        rounded.m[i] = v.to_f64()
-    }
-    let det = matrix.determinant_3x3()
-    let m = matrix.m
-    let volume = matrix.transform_dir(typeo_core.VEC3_X).norm()
-        * matrix.transform_dir(typeo_core.VEC3_Y).norm() * matrix.transform_dir(typeo_core.VEC3_Z).norm()
-    if m[12] != 0.0f64 || m[13] != 0.0f64 || m[14] != 0.0f64 || m[15] != 1.0f64
-        || det.abs() <= 1.0e-12f64 * volume || det * rounded.determinant_3x3() <= 0.0f64 {
-        fail typeo_core.ExportError.InvalidMesh { detail: "3MF requires a nonsingular affine transform" }
-    }
-    det < 0.0f64
-}
-
 priv fn mf_visit(
     scene: typeo_core.SceneIR,
     index: u64,
@@ -163,10 +143,10 @@ priv fn mf_visit(
         fail typeo_core.ExportError.InvalidMesh { detail: "visible 3MF scene node $index has no saved mesh" }
     }
     out.visited[index] = true
-    let local = scale_mat4_translation(node.transform, out.scale)
-    let _ = mf_mirrored(local)?
+    let local = node.transform.scaled_translation(out.scale)
+    let _ = checked_f32_mirror(local)?
     let world = parent.mul(local)
-    let flipped = mf_mirrored(world)?
+    let flipped = checked_f32_mirror(world)?
     let parts: Vec<MfPlacement> = []
     if !node.mesh_indices.is_empty() {
         mf_add_group(scene, node.mesh_indices.view_of(), node.name, world, flipped, mut out, mut parts)?
