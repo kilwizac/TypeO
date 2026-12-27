@@ -885,6 +885,10 @@ pub fn run_streams(
     let .Some(archive) = load_archive_filtered_or_report("streams", file, filter) else { return 1u8 }
 
     if dump is .Some(dump_dir) {
+        if archive.diagnostics.has_errors() {
+            emit_diagnostics_stderr(archive.diagnostics)
+            return 1u8
+        }
         let dumped = try {
             dump_streams(dump_dir, archive)?
         } catch {
@@ -1014,6 +1018,10 @@ pub fn run_bom(
     ) else { return 1u8 }
     emit_diagnostics_stderr(loaded.doc.diagnostics)
     if loaded.doc.diagnostics.has_errors() { return 1u8 }
+    if loaded.doc.meta.file_kind is .Assembly && loaded.doc.assembly is .None {
+        std.sys.Stdio.eprintln("typeo bom: no usable saved assembly hierarchy")
+        return 1u8
+    }
     if loaded.doc.assembly is .Some(tree) && tree.truncated {
         std.sys.Stdio.eprintln("typeo bom: cannot export an incomplete or cyclic assembly hierarchy")
         return 1u8

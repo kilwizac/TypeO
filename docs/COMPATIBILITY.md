@@ -17,8 +17,8 @@ External part samples reported SOLIDWORKS years **2012, 2014, 2015, 2016, 2018, 
 | `inspect` / `convert --to json` | Summary and custom properties, materials, streams and counts, cached configuration details, sheet metadata, tables, model images and diagnostics where present. Not a full model dump. |
 | `configuration_details` | Slot, exact name, active flag, saved XT count, optional last-modified stamp, rebuild flag and saved mass properties in SI units. Missing is distinct from zero. |
 | `meta.model_stamp`, `meta.display_stamp` | Optional document and display revision markers. These are distinct from the per-configuration and assembly component stamps. |
-| `thumb` | Saved preview, exact named drawing sheet, or zero-based model image. Validated sheet and model PNGs are copied, not rerendered. No vector extraction or semantic annotation translation. |
-| `bom` | Grouped JSON or CSV by saved part identity and configuration, or an ungrouped JSON `tree` with component IDs, flags and placements. Not the drawing's authored BOM. |
+| `thumb` | Saved active-configuration or document preview, exact named drawing sheet, or zero-based model image. A different configuration's preview is not a fallback. Validated sheet and model PNGs are copied, not rerendered. No vector extraction or semantic annotation translation. |
+| `bom` | Grouped JSON or CSV by saved identity and configuration, or an ungrouped JSON `tree` with component IDs, flags and placements. Assemblies require a readable saved root, even for grouped output. The grouped inventory respects each occurrence's own exclusion flag; it does not evaluate BOM templates, child display settings or the drawing's authored BOM. |
 | `table` | Literal CSV from an authored rectangular table. Irregular cells and runs stay in inspection JSON. |
 | `streams --dump`, `extract-xt --all-dir` | Decoded streams or full transmit payloads. New or empty output directory required. No delta replay. |
 

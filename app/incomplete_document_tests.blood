@@ -1,0 +1,79 @@
+namespace typeo
+
+test "a truncated second body cannot publish the surviving geometry as a complete part" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let primary = ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64))
+        let start = e2e_build_part(["Default"], [primary.clone()]).len()
+        let full = e2e_build_part(["Default"], [
+            primary, ("Contents/Config-0-FeatureBodies/LocalBodies", e2e_build_xt_box_at(1.0f64)),
+        ])
+        let file = std.path.OsPath.from_str("pair.SLDPRT")
+        let out = std.path.OsPath.from_str("previous")
+        std.sys.Fs.write_os(file, full)?
+        let opts = typeo_export.StepOptions {}
+        let strict = ExchangeSelection { require_solids: true }
+        let ok = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, strict, opts, 1.0f64, mut ok) is .Some(_)
+        assert ok.parts[0].solids == 2u64
+        std.sys.Fs.write_os(out, b"original")?
+        for end in [start + 6u64, start + 25u64, start + 31u64, full.len() - 40u64, full.len() - 1u64] {
+            let partial = full.clone()
+            partial.truncate(end)
+            std.sys.Fs.write_os(file, partial)?
+            let report = StepReport { file_path: file.display_safe() }
+            assert prepare_step(file, strict, opts, 1.0f64, mut report) is .None
+            assert has_code(report, "modern.truncated_chunk")
+            assert run_convert(file, .Step, out, false, .None, .None, strict) == 1u8
+            let mesh = ExchangeSelection { tessellate: .Some(0.02f64), strict_mesh: true }
+            assert run_convert(file, .Stl, out, false, .None, .None, mesh) == 1u8
+            assert run_convert(file, .ThreeMfModel, out, false, .None, .None) == 1u8
+            assert run_extract_xt(file, .Some(out.clone()), .Some(std.path.OsPath.from_str("all"))) == 1u8
+            assert run_streams(file, true, .Some(std.path.OsPath.from_str("dump"))) == 1u8
+            assert !std.sys.Fs.exists("all")? && !std.sys.Fs.exists("dump")?
+            assert std.sys.Fs.read_text("previous")? == "original"
+        }
+    }
+}
+
+test "BOM preserves previous output when the assembly has no readable saved root" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let out = std.path.OsPath.from_str("saved.bom")
+        let xml = exchange_tree("Pin.SLDPRT")
+        let cut: view str = xml[0u64..xml.len() / 2u64]
+        std.sys.Fs.write_os(out, b"original")?
+        for data in [exchange_document([("Header2", b"version")]), exchange_assembly(cut.to_owned()), exchange_assembly("<swSolidWorks/>")] {
+            std.sys.Fs.write_os(file, data)?
+            for format in [BomFormat.Csv, BomFormat.Json, BomFormat.Tree] {
+                assert run_bom(file, format, .Some(out.clone())) == 1u8
+                assert std.sys.Fs.read_text("saved.bom")? == "original"
+            }
+        }
+        let empty = "<swSolidWorks><swHeader><swFile id='a' swPath='Cell.SLDASM'/></swHeader><swModelList><swModel id='m' swFileRef='a' swConfigurationName='Empty' swMostRecentConfiguration='YES'/></swModelList></swSolidWorks>"
+        std.sys.Fs.write_os(file, exchange_assembly(empty))?
+        assert run_bom(file, .Json, .Some(out)) == 0u8
+        assert std.sys.Fs.read_text("saved.bom")?.contains("Empty")
+    }
+}
+
+test "thumbnail fallback never substitutes a different saved configuration" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let out = std.path.OsPath.from_str("saved.png")
+        let w = std.bytes.Writer.new()
+        w.push_bytes(e2e_build_part(["Short", "Long"], []))
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-0-PreviewPNG", sheet_png(1u8).view_of())
+        let data = w.into_vec()
+        std.sys.Fs.write_os(file, data)?
+        std.sys.Fs.write_os(out, b"original")?
+        assert run_thumb(file, out) == 1u8
+        assert std.sys.Fs.read_text("saved.png")? == "original"
+        let extra = std.bytes.Writer.new()
+        extra.push_bytes(data.view_of())
+        let global = sheet_png(2u8)
+        e2e_push_modern_chunk(mut extra, 3u8, "PreviewPNG", global.view_of())
+        std.sys.Fs.write_os(file, extra.into_vec())?
+        assert run_thumb(file, out) == 0u8
+        assert std.sys.Fs.read("saved.png")? == global
+    }
+}

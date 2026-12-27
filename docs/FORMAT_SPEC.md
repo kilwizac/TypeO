@@ -228,6 +228,7 @@ Scan linearly from `search_pos = 0` for the 6-byte marker `MARKER = [0x14, 0x00,
 
 **Validation & Cursor Advancement Rules**:
 1. Check header bounds (`marker_pos + 0x1A <= buf.len`), `nsz in 1..=512`, `csz <= 64 MiB`, `usz <= 200 MiB`, `name_end = marker_pos + 0x1A + nsz <= buf.len`, `data_end = name_end + csz <= buf.len`.
+   A complete marker followed by an incomplete header, name, or declared payload raises `modern.truncated_chunk`. Do not present earlier surviving streams as a complete conversion. A cut **between** complete records without a following marker cannot be detected from this framing alone.
 2. Decode `name = rol_decode(buf[name_start..name_end], key)`. Verify `is_valid_stream_name(name)`.
 3. Inflate `buf[name_end..data_end]` via **raw DEFLATE** with `max_out = usz` (plus small safety margin or exact check).
 4. Verify **`decompressed.len == usz`** AND **`crc32_ieee(decompressed) == expected_crc32`**!

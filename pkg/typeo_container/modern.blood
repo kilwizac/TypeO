@@ -101,7 +101,10 @@ priv fn scan_modern_chunks_with_budget(
     while search_pos < total_len {
         let marker_pos = bytes.find(search_pos, total_len, MODERN_CHUNK_MARKER)
         if marker_pos >= total_len { break }
-        if total_len - marker_pos < MODERN_HEADER_LEN { break }
+        if total_len - marker_pos < MODERN_HEADER_LEN {
+            archive.diagnostics.error("modern.truncated_chunk", "incomplete chunk header at offset $marker_pos")
+            break
+        }
 
         // Skip non-stream cache-cell and directory-entry records cleanly.
         if is_cache_cell_record(bytes, marker_pos, shift) || is_dir_entry_record(bytes, marker_pos, shift) {
@@ -121,6 +124,7 @@ priv fn scan_modern_chunks_with_budget(
         }
         let name_start = marker_pos + MODERN_HEADER_LEN
         if name_start > total_len || total_len - name_start < nsz {
+            archive.diagnostics.error("modern.truncated_chunk", "incomplete stream name at offset $marker_pos")
             search_pos = marker_pos + 6u64
             continue
         }
@@ -131,6 +135,10 @@ priv fn scan_modern_chunks_with_budget(
 
         let data_start = name_start + nsz
         if data_start > total_len || total_len - data_start < csz {
+            archive.diagnostics.push(
+                typeo_core.Diagnostic.error("modern.truncated_chunk", "stream at offset $marker_pos extends past the end of the file")
+                    .with_stream(move name),
+            )
             search_pos = marker_pos + 6u64
             continue
         }

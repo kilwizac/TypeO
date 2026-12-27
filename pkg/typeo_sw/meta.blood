@@ -381,9 +381,10 @@ pub fn extract_thumbnail(
         }
     }
 
-    // Fallback: any stream whose name ends with PreviewPNG
     for entry in archive.entries_view() {
         if typeo_core.ascii_lower(entry.path).ends_with("previewpng") {
+            if typeo_core.str_contains_ascii_ci(entry.path, "config-")
+                && parse_config_index_from_path(entry.path) != .Some(active_config_idx) { continue }
             if archive.get_bytes(entry.path) is .Some(raw) {
                 if slice_embedded_png(raw, entry.path, mut diag) is .Some(png_bytes) {
                     return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Png, bytes: move png_bytes })

@@ -467,6 +467,10 @@ pub fn parse_comp_instance_tree(
         diag.error("sw.assembly_configuration_missing", "requested configuration is not saved on the root assembly")
         return .None
     }
+    if chosen is .None {
+        diag.warn("sw.assembly_root_missing", "no usable root model in the saved component tree")
+        return .None
+    }
     if chosen is .Some(ci) {
         if stale[ci] {
             diag.warn("sw.configuration_needs_update", "configuration '${models[ci].config_name}' needs a rebuild in SOLIDWORKS")
