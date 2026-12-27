@@ -168,7 +168,7 @@ priv fn fill_assembly_gaps(
             diag.error("mesh.unverified_reference", "cannot fill a virtual occurrence from a local part")
             return .None
         }
-        let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.last_modified_stamp}"
+        let key = part_identity(inst)
         let index = if indexed.get_cloned_str(key) is .Some(id) {
             id
         } else {
@@ -187,7 +187,7 @@ priv fn fill_assembly_gaps(
                 reference: base.clone(), configuration: .Some(inst.config_name.clone()),
                 expected_stamp: inst.last_modified_stamp, source: .None,
             }
-            resolve_part(mut resolver, tree, gap.instance, tree.instances.len(), archive, mut part, mut diag)
+            resolve_part(mut resolver, tree, gap.instance, tree.instances.len(), mut part, mut diag)
             let .Some(path) = part.source.clone() else { return .None }
             let local = typeo_core.DiagnosticLog.new()
             let .Some(child) = read_component(archive, part, mut budget.bytes, mut local, true) else {

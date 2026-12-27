@@ -80,19 +80,19 @@ priv fn is_bare_config_stream(path: str) -> bool {
 
 /// True iff the payload of stream `raw_path` should be extracted under `filter`.
 pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
+    let path = typeo_core.normalize_stream_path(raw_path)
     match filter {
         .All => true,
         .MetadataOnly => false,
-        .Tables => typeo_core.str_eq_ascii_ci(raw_path, "swXmlContents/Tables"),
-        .ResolvedImport { slot } => typeo_core.str_eq_ascii_ci(raw_path, "Contents/Config-$slot-ResolvedFeatures"),
-        .AssemblyBodies { slot } => typeo_core.str_eq_ascii_ci(raw_path, "Contents/Config-$slot-Attachment")
-            || typeo_core.str_starts_with_ascii_ci(raw_path, "Attachments/Config-${slot}_caBody")
-            || typeo_core.str_eq_ascii_ci(raw_path, "Contents/DisplayLists")
-            || typeo_core.str_starts_with_ascii_ci(raw_path, "FaceTessellations/"),
-        .VirtualParts => typeo_core.str_starts_with_ascii_ci(raw_path, "VirtualComp/")
-            || typeo_core.str_eq_ascii_ci(raw_path, "swXmlContents/COMPINSTANCETREE"),
+        .Tables => typeo_core.str_eq_ascii_ci(path, "swXmlContents/Tables"),
+        .ResolvedImport { slot } => typeo_core.str_eq_ascii_ci(path, "Contents/Config-$slot-ResolvedFeatures"),
+        .AssemblyBodies { slot } => typeo_core.str_eq_ascii_ci(path, "Contents/Config-$slot-Attachment")
+            || typeo_core.str_starts_with_ascii_ci(path, "Attachments/Config-${slot}_caBody")
+            || typeo_core.str_eq_ascii_ci(path, "Contents/DisplayLists")
+            || typeo_core.str_starts_with_ascii_ci(path, "FaceTessellations/"),
+        .VirtualParts => typeo_core.str_starts_with_ascii_ci(path, "VirtualComp/")
+            || typeo_core.str_eq_ascii_ci(path, "swXmlContents/COMPINSTANCETREE"),
         _ => {
-            let path = typeo_core.normalize_stream_path(raw_path)
             // Common small metadata, XML, OLE property, and configuration-header streams.
             if typeo_core.str_starts_with_ascii_ci(path, "docprops/")
                 || typeo_core.str_starts_with_ascii_ci(path, "swxmlcontents/")

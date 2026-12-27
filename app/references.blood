@@ -27,6 +27,7 @@ priv struct PartResolver {
     priv aliases: std.SecureMap<str, str> = reference_map()
     priv listings: std.SecureMap<str, std.SecureMap<str, Option<std.sys.DirEntry>>> = reference_map()
     priv resolved: std.SecureMap<str, str> = reference_map()
+    priv embedded: std.SecureMap<str, Option<str>> = reference_map()
     priv entries: u64 = 0u64
     priv lookups_left: u64 = 1_000_000u64
 }
@@ -48,18 +49,24 @@ priv fn new_part_resolver(
             diag.error("assembly.bad_search_dir", "expected a nonempty directory and at most 64 search roots")
             continue
         }
-        let stat = std.sys.Fs.stat(dir) ?? {
+        let root_path = std.path.OsPath.from_str(dir)
+        let stat = std.sys.Fs.stat_follow_os(root_path) ?? {
             diag.error("assembly.bad_search_dir", "cannot access search directory '$dir'")
             continue
         }
         if !(stat.kind is .Dir) {
             diag.error("assembly.bad_search_dir", "not a regular directory: '$dir'")
-        } else if !resolver.roots.contains(dir) {
-            resolver.roots.push(dir.clone())
+            continue
         }
+        let duplicate = for existing in resolver.roots {
+            if same_file(root_path, std.path.OsPath.from_str(existing)) { break true }
+        } else { false }
+        if !duplicate { resolver.roots.push(dir.clone()) }
     }
     for spec in selection.map_parts {
-        let eq = spec.find("=") ?? spec.len()
+        let eq = try { typeo_core.ascii_lower(spec).find(".sldprt=")? + 7u64 } catch {
+            std.NotFound => spec.len(),
+        }
         let prefix: view str = spec[0..eq]
         let name = prefix.to_owned()
         if eq + 1u64 >= spec.len() || !(typeo_core.SwFileKind.from_path(name) is .Part)
@@ -151,10 +158,13 @@ priv fn PartResolver.find(
                 current = move next
             }
             if current is .Some(path) {
-                if best is .Some(previous) && previous != path {
-                    fail LookupError.Ambiguous
+                if best is .Some(previous) {
+                    if !same_file(std.path.OsPath.from_str(previous), std.path.OsPath.from_str(path)) {
+                        fail LookupError.Ambiguous
+                    }
+                } else {
+                    best = move current
                 }
-                best = move current
             }
         }
         if best is .Some(_) { return best }
@@ -162,16 +172,56 @@ priv fn PartResolver.find(
     .None
 }
 
+priv fn has_reference_marker(parts: [str], marker: str) -> bool {
+    for segment in parts {
+        if typeo_core.str_eq_ascii_ci(segment, marker) { return true }
+    }
+    false
+}
+
+priv fn part_identity(inst: typeo_sw.AssemblyInstance) -> str {
+    let path = std.text.lower(inst.file_path.replace("\\", "/"))
+    "${path.len()}:$path${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+}
+
 priv fn embedded_part_stream(parts: Vec<str>, virtual_component: bool) -> Option<str> {
     let name = parts[parts.len() - 1u64].clone()
-    if virtual_component || parts.contains("VC~~") {
+    if virtual_component || has_reference_marker(parts.view_of(), "VC~~") {
         let stem = typeo_sw.path_stem(name)
         let end = stem.find("^") ?? stem.len()
         let local: view str = stem[0..end]
         return .Some("VirtualComp/$local")
     }
-    if parts.contains("IC~~") { return .Some("ImportedComp/$name") }
+    if has_reference_marker(parts.view_of(), "IC~~") { return .Some("ImportedComp/$name") }
     .None
+}
+
+priv fn embedded_streams(archive: typeo_core.ContainerArchive) -> std.SecureMap<str, Option<str>> {
+    let streams: std.SecureMap<str, Option<str>> = reference_map()
+    for entry in archive.entries_view() {
+        if !(entry.kind is .Stream) || !(typeo_core.str_starts_with_ascii_ci(entry.path, "VirtualComp/")
+            || typeo_core.str_starts_with_ascii_ci(entry.path, "ImportedComp/")) { continue }
+        let path = entry.path.clone()
+        if typeo_core.str_ends_with_ascii_ci(path, "__zlb") {
+            let bare: view str = path[0u64..path.len() - 5u64]
+            if archive.contains(bare.to_owned()) { path = bare.to_owned() }
+        }
+        let key = std.text.lower(path)
+        let value: Option<str> = if streams.contains_str(key) { .None } else { .Some(move path) }
+        streams.insert(move key, move value)
+    }
+    streams
+}
+
+priv fn embedded_source(
+    streams: std.SecureMap<str, Option<str>>, requested: str, mut diag: typeo_core.DiagnosticLog,
+) -> Option<str> {
+    let .Some(path) = streams.get_cloned_str(std.text.lower(requested)) else {
+        diag.error("assembly.missing_embedded_part", "no embedded '$requested'; supply --map-part to use a local copy")
+        return .None
+    }
+    if path.is_none() { diag.error("assembly.ambiguous_reference", "multiple embedded streams match '$requested'") }
+    path
 }
 
 priv fn part_archive(
@@ -183,12 +233,12 @@ priv fn part_archive(
     mut diag: typeo_core.DiagnosticLog,
 ) -> Option<u64> {
     let root = parents.len()
-    if !inst.virtual_component && !inst.file_path.contains("VC~~") { return .Some(root) }
+    if !inst.virtual_component && !typeo_core.str_contains_ascii_ci(inst.file_path, "VC~~") { return .Some(root) }
     let .Some(parts) = safe_reference_segments(inst.file_path) else {
         diag.error("assembly.invalid_reference", "missing or unsafe path for '${inst.occurrence_name()}'")
         return .None
     }
-    if !inst.virtual_component && !parts.contains("VC~~") { return .Some(root) }
+    if !inst.virtual_component && !has_reference_marker(parts.view_of(), "VC~~") { return .Some(root) }
     let base = parts[parts.len() - 1u64]
     if resolver.aliases.contains_str(std.text.lower(base)) { return .Some(root) }
     let stem = typeo_sw.path_stem(base)
@@ -270,7 +320,6 @@ priv fn resolve_part(
     tree: typeo_sw.AssemblyTree,
     index: u64,
     owner: u64,
-    archive: typeo_core.ContainerArchive,
     mut part: StepPartReport,
     mut diag: typeo_core.DiagnosticLog,
 ) needs { std.sys.Fs } {
@@ -301,7 +350,7 @@ priv fn resolve_part(
             return
         }
         if embedded_part_stream(owner_parts, tree.instances[owner].virtual_component) is .Some(inside) {
-            part.owner = .Some(move inside)
+            part.owner = embedded_source(resolver.embedded, inside, mut diag)
             part.owner_embedded = true
         } else {
             part.owner = resolve_local(mut resolver, saved, owner_parts.view_of(), mut diag)
@@ -309,11 +358,7 @@ priv fn resolve_part(
         if part.owner is .Some(_) { part.source = .Some(move stream) }
         return
     }
-    if archive.get_entry_ci(stream) is .Some(entry) {
-        part.source = .Some(entry.path.clone())
-    } else {
-        diag.error("assembly.missing_embedded_part", "no embedded '$stream' for '$base'; supply --map-part to use a local copy")
-    }
+    part.source = embedded_source(resolver.embedded, stream, mut diag)
 }
 
 priv struct VirtualOwner {
@@ -321,6 +366,7 @@ priv struct VirtualOwner {
     priv embedded: bool
     priv archive: typeo_core.ContainerArchive
     priv parts: std.SecureMap<str, bool>
+    priv streams: std.SecureMap<str, Option<str>>
 }
 
 priv fn virtual_owner(
@@ -330,7 +376,7 @@ priv fn virtual_owner(
     let archive = try {
         let bytes = std.bytes.Bytes.new()
         let raw: [u8] = if embedded {
-            let .Some(data) = root.get_bytes_ci(path) else {
+            let .Some(data) = root.get_bytes(path) else {
                 diag.error("assembly.missing_owner", "missing embedded assembly '$path'")
                 return .None
             }
@@ -378,5 +424,6 @@ priv fn virtual_owner(
             names.insert(move key, unique)
         }
     }
-    .Some(VirtualOwner { path: path.clone(), embedded, archive: move archive, parts: move names })
+    let streams = embedded_streams(archive)
+    .Some(VirtualOwner { path: path.clone(), embedded, archive: move archive, parts: move names, streams: move streams })
 }

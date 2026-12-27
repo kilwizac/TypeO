@@ -1,0 +1,111 @@
+namespace typeo
+
+test "equivalent trusted search roots do not make a single part ambiguous" {
+    if std.path.host_flavor() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("typeo-roots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cad")?
+        let link = tmp.join("library")?
+        let part = tmp.join("cad/Pin.SLDPRT")?
+        let other = tmp.join("other/Pin.SLDPRT")?
+        let cell = std.path.OsPath.from_str(tmp.join("cad/Cell.SLDASM")?)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(tmp.join("other")?)?
+        std.sys.Fs.symlink("cad", link)?
+        std.sys.Fs.write_os(cell, exchange_assembly(unstaged_tree("37")))?
+        std.sys.Fs.write(part, stamped_part())?
+        let opts = typeo_export.StepOptions {}
+        let cases: Vec<Vec<str>> = [["$dir/."], [link.clone()], ["$link/", dir.clone()]]
+        for roots in cases {
+            let flags = ExchangeSelection { search_dirs: roots.clone(), match_revisions: true }
+            let report = StepReport { file_path: cell.display_safe() }
+            assert prepare_step(cell, flags, opts, 1.0f64, mut report) is .Some(_)
+            assert report.parts.len() == 1u64 && report.parts[0].instances == 2u64
+        }
+        let flags = ExchangeSelection { search_dirs: [link, tmp.join("other")?], no_local: true }
+        std.sys.Fs.write(other, stamped_part())?
+        let conflict = StepReport { file_path: cell.display_safe() }
+        assert prepare_step(cell, flags, opts, 1.0f64, mut conflict) is .None
+        assert has_code(conflict, "assembly.ambiguous_reference")
+        std.sys.Fs.remove(other)?
+        std.sys.Fs.symlink(part, other)?
+        let blocked = StepReport { file_path: cell.display_safe() }
+        assert prepare_step(cell, flags, opts, 1.0f64, mut blocked) is .None
+        assert has_code(blocked, "assembly.blocked_reference")
+    }
+}
+
+test "embedded component names use unique Unicode case matches at the selected owner" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let root = std.path.OsPath.from_str("Cell.SLDASM")
+        let opts = typeo_export.StepOptions {}
+        let flags = ExchangeSelection { no_local: true }
+        for (path, stream) in [
+            ("VC~~\\écrou^Cell.SLDPRT", "VirtualComp/Écrou"),
+            ("ic~~\\écrou.sldprt", "ImportedComp/Écrou.SLDPRT"),
+        ] {
+            let tree = std.bytes.of_str(exchange_tree(path))
+            std.sys.Fs.write_os(root, exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", tree.clone()), (stream.clone(), exchange_part()),
+            ]))?
+            let ok = StepReport { file_path: root.display_safe() }
+            assert prepare_step(root, flags, opts, 1.0f64, mut ok) is .Some(_)
+            assert ok.parts[0].source == .Some(stream.clone()) && ok.parts[0].embedded
+            std.sys.Fs.write_os(root, exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", tree), (stream.clone(), exchange_part()),
+                (std.text.lower(stream), exchange_part()),
+            ]))?
+            let duplicate = StepReport { file_path: root.display_safe() }
+            assert prepare_step(root, flags, opts, 1.0f64, mut duplicate) is .None
+            assert has_code(duplicate, "assembly.ambiguous_reference")
+        }
+        let tree = exchange_tree("vc~~\\Holder\\PIÈCE4^Holder.SLDPRT")
+        std.sys.Fs.write_os(root, exchange_assembly(tree))?
+        std.sys.Fs.write("Holder.SLDASM", virtual_holder("Pièce4"))?
+        let nested = StepReport { file_path: root.display_safe() }
+        assert prepare_step(root, ExchangeSelection {}, opts, 1.0f64, mut nested) is .Some(_)
+        assert nested.parts[0].source == .Some("VirtualComp/Pièce4")
+    }
+}
+
+test "part mappings can include equals signs on both sides of the extension separator" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        std.sys.Fs.write_os(file, exchange_assembly(exchange_tree("L=25.SLDPRT")))?
+        std.sys.Fs.write("real=part.SLDPRT", exchange_part())?
+        let flags = ExchangeSelection { no_local: true, map_parts: ["L=25.sldprt=real=part.SLDPRT"] }
+        let report = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, flags, typeo_export.StepOptions {}, 1.0f64, mut report) is .Some(_)
+        assert report.parts[0].source == .Some("real=part.SLDPRT")
+    }
+}
+
+test "case and slash aliases reuse one part definition without losing either placement" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let xml = duplicate_basename_tree()
+            .replace("left\\Pin.SLDPRT", "C:\\Parts\\Écrou.SLDPRT")
+            .replace("right\\Pin.SLDPRT", "c:/parts/écrou.sldprt")
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        std.sys.Fs.write_os(file, exchange_assembly(xml))?
+        std.sys.Fs.write("Écrou.SLDPRT", stamped_part())?
+        let report = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .Some(_)
+        assert report.parts.len() == 1u64 && report.parts[0].instances == 3u64
+    }
+}
+
+test "focused stream reads normalize the same paths as inspection" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let xml = "<Tables>${authored_table()}</Tables>"
+        std.sys.Fs.write_os(file, exchange_document([("swXmlContents\\Tables", std.bytes.of_str(xml))]))?
+        let full = load_sw_from_path(file, .Inspect, typeo_sw.ParseOptions {})?
+        assert full.doc.saved_tables.len() == 1u64
+        assert run_table(file, 0u32, .Some(std.path.OsPath.from_str("table.csv"))) == 0u8
+        assert typeo_container.stream_matches_filter("/Contents\\Config-2-ResolvedFeatures", .ResolvedImport { slot: 2u32 })
+        assert typeo_container.stream_matches_filter("VirtualComp\\Pin", .VirtualParts)
+        assert typeo_container.stream_matches_filter("Contents\\Config-2-Attachment", .AssemblyBodies { slot: 2u32 })
+        assert !typeo_container.stream_matches_filter("Contents\\Config-3-Attachment", .AssemblyBodies { slot: 2u32 })
+    }
+}

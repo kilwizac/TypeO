@@ -68,6 +68,7 @@ priv fn plan_assembly(
     mut report: StepReport,
 ) -> Vec<typeo_export.StepAssemblyGroup> needs { std.sys.Fs } {
     let resolver = new_part_resolver(file, selection, mut report.diagnostics)
+    resolver.embedded = embedded_streams(archive)
     let part_ids: std.SecureMap<str, u64> = reference_map()
     let group_ids: std.SecureMap<str, u64> = reference_map()
     let slots: Vec<Option<typeo_export.StepOccurrence>> = Vec.with_capacity(tree.instances.len())
@@ -118,10 +119,11 @@ priv fn plan_assembly(
             let .Some(owner_index) = part_archive(
                 inst, parents[i], parents.view_of(), assembly_stems.view_of(), resolver, mut report.diagnostics,
             ) else { return [] }
-            let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+            let key = part_identity(inst)
             if owner_index < tree.instances.len() {
                 let owner = tree.instances[owner_index]
-                key = "owner:${owner.file_path.len()}:${owner.file_path}:${owner.virtual_component}:$key"
+                let path = std.text.lower(owner.file_path.replace("\\", "/"))
+                key = "owner:${path.len()}:$path:${owner.virtual_component}:$key"
             }
             let stream: Option<str> = .None
             let occurrence: Option<str> = .None
@@ -151,7 +153,7 @@ priv fn plan_assembly(
                     edited_occurrence: move occurrence,
                     source: .None,
                 }
-                resolve_part(mut resolver, tree, i, owner_index, archive, mut part, mut report.diagnostics)
+                resolve_part(mut resolver, tree, i, owner_index, mut part, mut report.diagnostics)
                 report.parts.push(move part)
                 part_ids.insert(move key, id)
                 id
@@ -182,7 +184,7 @@ priv fn exact_diagnostic(d: typeo_core.Diagnostic) -> typeo_core.Diagnostic {
         copy.severity = .Error
     } else if (d.code.starts_with("modern.") || d.code == "cfb.invalid_zlb" || d.code == "cfb.duplicate_zlb")
         && d.stream_path is .Some(stream) {
-        let full = typeo_core.ascii_lower(stream)
+        let full = typeo_core.ascii_lower(typeo_core.normalize_stream_path(stream))
         let end = if full.ends_with("__zlb") { full.len() - 5u64 } else { full.len() }
         let path: view str = full[0u64..end]
         if path.contains("config-") || path.ends_with("localbodies") || path.ends_with("cmgrhdr2")
@@ -350,7 +352,7 @@ priv fn read_component(
     try {
         let bytes = std.bytes.Bytes.new()
         let data: [u8] = if part.embedded {
-            let .Some(raw) = archive.get_bytes_ci(path) else {
+            let .Some(raw) = archive.get_bytes(path) else {
                 diag.error("assembly.missing_payload", "could not extract '$path'")
                 return .None
             }
@@ -382,7 +384,7 @@ priv fn read_component(
 
 priv fn load_component(
     archive: typeo_core.ContainerArchive,
-    part: StepPartReport,
+    mut part: StepPartReport,
     mut last_owner: Option<VirtualOwner>,
     mut remaining: u64,
     mut diag: typeo_core.DiagnosticLog,
@@ -396,6 +398,8 @@ priv fn load_component(
         diag.error("assembly.virtual_owner_mismatch", "'$path' does not list a unique '${part.reference}'")
         return .None
     }
+    let .Some(requested) = part.source else { return .None }
+    part.source = embedded_source(owner.streams, requested, mut diag)
     read_component(owner.archive, part, mut remaining, mut diag)
 }
 
@@ -426,7 +430,7 @@ priv fn assembly_step(
     let parts: Vec<typeo_export.StepAssemblyPart> = Vec.with_capacity(report.parts.len())
     for part in mut report.parts {
         let diag = typeo_core.DiagnosticLog.new()
-        if load_component(loaded.archive, part, mut last_owner, mut remaining, mut diag) is .Some(child) {
+        if load_component(loaded.archive, mut part, mut last_owner, mut remaining, mut diag) is .Some(child) {
             for blob in child.doc.parasolid_blobs {
                 if blob.bytes.len() > xt_left {
                     report.diagnostics.error("assembly.transmit_limit", "combined component Parasolid payloads exceed 512 MiB")
