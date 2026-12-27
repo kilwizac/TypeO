@@ -650,8 +650,9 @@ priv fn emit_surface(
     body_gen: u32,
     mut surf_step: Vec<u64>,
     mut surf_gen: Vec<u32>,
+    datum: Option<typeo_core.Vec3>,
 ) -> u64 fails { typeo_core.ExportError } {
-    emit_surface_depth(mut w, model, m, is_id, scale, uniform_scale, reflected, surf_id, 0u64, body_gen, mut surf_step, mut surf_gen)?
+    emit_surface_depth(mut w, model, m, is_id, scale, uniform_scale, reflected, surf_id, 0u64, body_gen, mut surf_step, mut surf_gen, datum)?
 }
 
 priv fn emit_surface_depth(
@@ -667,6 +668,7 @@ priv fn emit_surface_depth(
     body_gen: u32,
     mut surf_step: Vec<u64>,
     mut surf_gen: Vec<u32>,
+    datum: Option<typeo_core.Vec3> = .None,
 ) -> u64 fails { typeo_core.ExportError } {
     if depth >= MAX_SURFACE_CHAIN_DEPTH {
         fail typeo_core.ExportError.InvalidTopology { detail: "cyclic or overly deep offset surface chain" }
@@ -705,7 +707,9 @@ priv fn emit_surface_depth(
             if !r_val.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
-            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+            let placement = frame.clone()
+            if datum is .Some(direction) { placement.ref_direction = direction }
+            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, placement)?
             let id = w.begin_entity("CYLINDRICAL_SURFACE('',")
             w.push_ref(ax)
             w.buf.push_byte(',')
@@ -1597,9 +1601,15 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
     let edge_gen: Vec<u32> = Vec.filled(model.edges.len(), 0u32)
     let surf_step: Vec<u64> = Vec.filled(model.surfaces.len(), 0u64)
     let surf_gen: Vec<u32> = Vec.filled(model.surfaces.len(), 0u32)
+    let surface_uses = Vec.filled(model.surfaces.len(), 0u8)
+    for face in model.faces {
+        let si = face.surface.to_u64()
+        if surface_uses[si] < 2u8 { surface_uses[si] += 1u8 }
+    }
 
     for bi in 0..model.bodies.len() {
         let body_gen = (bi + 1u64).to_u32()
+        let sheet = model.bodies[bi].kind is .Sheet
         let body_is_id = is_identity_mat4(model.bodies[bi].transform)
         let body_mat = model.bodies[bi].transform.clone()
         let (uniform_scale, body_reflected) = body_mat_check(body_mat, body_is_id)?
@@ -1612,10 +1622,15 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
             let face_step_ids: Vec<u64> = Vec.with_capacity(model.shells[si].faces.len())
             for fid in model.shells[si].faces {
                 let fi = fid.to_u64()
+                let surface = model.faces[fi].surface
+                let datum: Option<typeo_core.Vec3> = if sheet && surface_uses[surface.to_u64()] == 1u8 {
+                    sheet_cylinder_datum(model, model.faces[fi])
+                } else { .None }
                 let surf_id_step = emit_surface(
                     mut w, model, body_mat, body_is_id, scale, uniform_scale, body_reflected,
-                    model.faces[fi].surface, body_gen, mut surf_step, mut surf_gen,
+                    surface, body_gen, mut surf_step, mut surf_gen, datum,
                 )?
+                let distinguish_outer = !sheet || model.faces[fi].loops.len() == 1u64 || model.surfaces[surface.to_u64()] is .Plane
                 let bound_ids: Vec<u64> = Vec.with_capacity(model.faces[fi].loops.len() + 1u64)
                 for lid in model.faces[fi].loops {
                     let li = lid.to_u64()
@@ -1673,7 +1688,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                     w.push_ref_list(oe_ids.view_of())
                     w.buf.push_byte(')')
                     w.end_entity()
-                    let bound_id = if model.loops[li].outer {
+                    let bound_id = if distinguish_outer && model.loops[li].outer {
                         let id = w.begin_entity("FACE_OUTER_BOUND('',")
                         w.push_ref(el_id)
                         w.buf.push_str(",.T.)")

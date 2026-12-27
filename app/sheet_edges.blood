@@ -1,0 +1,61 @@
+namespace typeo
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SheetEdges {
+    pub boundary: u64 = 0u64
+    pub paired: u64 = 0u64
+    pub conflicting: u64 = 0u64
+    pub shells_with_boundary: u64 = 0u64
+    pub shortest_chord_mm: Option<f64> = .None
+}
+
+priv fn sheet_edges(model: typeo_core.BRepModel) -> Option<SheetEdges> {
+    let found = false
+    let stats = SheetEdges {}
+    let uses = Vec.filled(model.edges.len(), 0u8)
+    let touched: Vec<u32> = []
+    let scale = if model.units_mm { 1.0f64 } else { 1000.0f64 }
+    for body in model.bodies {
+        if !(body.kind is .Sheet) { continue }
+        found = true
+        for sid in body.shells {
+            let shell = model.shells.get_view(sid.to_u64())?
+            for fid in shell.faces {
+                let face = model.faces.get_view(fid.to_u64())?
+                for lid in face.loops {
+                    let ring = model.loops.get_view(lid.to_u64())?
+                    for co in ring.coedges {
+                        let i = co.edge.to_u64()
+                        if i >= uses.len() { return .None }
+                        let direction = if co.forward { 1u8 } else { 2u8 }
+                        if uses[i] == 0u8 {
+                            touched.push(co.edge.index)
+                            uses[i] = direction
+                        } else if uses[i] == 3u8 - direction {
+                            uses[i] = 3u8
+                        } else { uses[i] = 4u8 }
+                    }
+                }
+            }
+            let before = stats.boundary
+            for index in touched {
+                let i = index.to_u64()
+                if uses[i] <= 2u8 { stats.boundary += 1u64 }
+                else if uses[i] == 3u8 { stats.paired += 1u64 }
+                else { stats.conflicting += 1u64 }
+                uses[i] = 0u8
+                let e = model.edges[i]
+                if e.start_vertex == e.end_vertex { continue }
+                let a = model.vertices.get_view(e.start_vertex.to_u64())?
+                let b = model.vertices.get_view(e.end_vertex.to_u64())?
+                let span = a.point.dist(b.point) * scale
+                if span.is_finite() && span > 0.0f64 && span < (stats.shortest_chord_mm ?? std.f64.MAX) {
+                    stats.shortest_chord_mm = .Some(span)
+                }
+            }
+            if stats.boundary > before { stats.shells_with_boundary += 1u64 }
+            touched.clear()
+        }
+    }
+    if found { .Some(stats) } else { .None }
+}

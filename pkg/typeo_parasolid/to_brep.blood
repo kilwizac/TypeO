@@ -1588,6 +1588,14 @@ priv fn convert_shell(
         visited.insert(cur_face, ())
         steps += 1u64
         if convert_face(doc, cur_face, mut ctx)? is .Some(fid) {
+            if !closed && crossing_sheet_trim(ctx.model, fid) {
+                ctx.model.diagnostics.push(
+                    typeo_core.Diagnostic.warn(
+                        "parasolid.crossing_sheet_trim",
+                        "decoded planar sheet trims cross; a receiver may drop the face or fail to mesh it",
+                    ).with_entity(cur_face.to_u64()),
+                )
+            }
             faces.push(fid)
         }
         let .Some(fnode) = doc.node_view(cur_face) else { break }

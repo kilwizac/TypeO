@@ -1,0 +1,88 @@
+namespace typeo_parasolid
+
+priv fn trim_sections(
+    curve: typeo_core.Curve3D, a: typeo_core.Vertex, b: typeo_core.Vertex,
+    x: typeo_core.Vec3, y: typeo_core.Vec3, length: f64, eps: f64,
+) -> Option<[f64; 15]> {
+    let .BSplineCurve { degree: 3u32, control_points, knots, mults, closed: false, rational: false, .. } = curve else {
+        return .None
+    }
+    let n = control_points.len()
+    let k = knots.len()
+    if n < 4u64 || n > 512u64 || k < 2u64 || k > n || k != mults.len()
+        || mults[0] != 4u32 || mults[k - 1u64] != 4u32 { return .None }
+    for i in 1u64..k {
+        if knots[i] <= knots[i - 1u64] || (i + 1u64 < k && mults[i] > 3u32) { return .None }
+    }
+    let flat = expand_flat_knots(knots.view_of(), mults.view_of())?
+    if flat.len() != n + 4u64 { return .None }
+    let forward = control_points[n - 1u64].sub(control_points[0]).dot(x) > 0.0f64
+    let start = if forward { a } else { b }
+    let end = if forward { b } else { a }
+    if control_points[0].dist(start.point) > std.f64.min(length / 32.0f64, start.tolerance + eps)
+        || control_points[n - 1u64].dist(end.point) > std.f64.min(length / 32.0f64, end.tolerance + eps) { return .None }
+    let normal = x.cross(y)
+    for i in 0..n {
+        let p = control_points[i]
+        if !p.is_finite() || p.sub(a.point).dot(normal).abs() > eps { return .None }
+        if i == 0u64 { continue }
+        let delta = p.sub(control_points[i - 1u64])
+        let dx = delta.dot(x)
+        if (dx > 0.0f64) != forward || dx.abs() <= eps || delta.dot(y).abs() > 32.0f64 * dx.abs() { return .None }
+    }
+    let cuts = [0.0f64; 15]
+    for i in 0..15u64 {
+        let at = length * (i + 1u64).to_f64() / 16.0f64
+        let lo = knots[0]
+        let hi = knots[k - 1u64]
+        cuts[i] = for _ in 0..44u64 {
+            let t = 0.5f64 * (lo + hi)
+            if !t.is_finite() { return .None }
+            let p = eval_cubic_bspline(flat.view_of(), control_points.view_of(), t).sub(a.point)
+            if !p.is_finite() { return .None }
+            let gap = p.dot(x) - at
+            if gap.abs() <= eps / 128.0f64 { break p.dot(y) }
+            if (gap < 0.0f64) == forward { lo = t } else { hi = t }
+        } else { return .None }
+    }
+    .Some(cuts)
+}
+
+priv fn sheet_loop_crosses(
+    model: typeo_core.BRepModel, ring: typeo_core.Loop, frame: typeo_core.Axis2Placement3D,
+) -> Option<bool> {
+    if ring.coedges.len() != 2u64 || ring.coedges[0].edge == ring.coedges[1].edge { return .None }
+    let p = model.edges.get_view(ring.coedges[0].edge.to_u64())?
+    let q = model.edges.get_view(ring.coedges[1].edge.to_u64())?
+    let reversed = ring.coedges[0].forward == ring.coedges[1].forward
+    if p.start_vertex != (if reversed { q.end_vertex } else { q.start_vertex })
+        || p.end_vertex != (if reversed { q.start_vertex } else { q.end_vertex }) { return .None }
+    let a = model.vertices.get_view(p.start_vertex.to_u64())?
+    let b = model.vertices.get_view(p.end_vertex.to_u64())?
+    let chord = b.point.sub(a.point)
+    let length = chord.norm()
+    let eps = 1.0e-7f64 * std.f64.max(1.0f64, length) + 1.0e-13f64 * a.point.norm()
+    let normal = frame.axis.normalize()?
+    if !frame.origin.is_finite() || a.point.sub(frame.origin).dot(normal).abs() > eps
+        || chord.dot(normal).abs() > eps { return .None }
+    let x = chord.normalize()?
+    let y = normal.cross(x).normalize()?
+    let c = trim_sections(model.curves_3d.get_view(p.curve?.to_u64())?, a, b, x, y, length, eps)?
+    let d = trim_sections(model.curves_3d.get_view(q.curve?.to_u64())?, a, b, x, y, length, eps)?
+    let below = false
+    let above = false
+    for i in 0..15u64 {
+        if c[i] < d[i] - eps { below = true }
+        if c[i] > d[i] + eps { above = true }
+    }
+    .Some(above && below)
+}
+
+priv fn crossing_sheet_trim(model: typeo_core.BRepModel, fid: typeo_core.FaceId) -> bool {
+    let face = model.faces[fid.to_u64()]
+    let .Plane { frame } = model.surfaces[face.surface.to_u64()] else { return false }
+    for lid in face.loops {
+        if sheet_loop_crosses(model, model.loops[lid.to_u64()], frame) == .Some(true) { return true }
+    }
+    false
+}

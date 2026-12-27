@@ -107,7 +107,7 @@ If two saved paths resolve to one file, restore their subdirectories. For `assem
 
 STEP includes sheets by default. `--prefer-solids` **omits sheet bodies in mixed parts** while retaining sheet-only parts and all solid shells, including voids. `check --json` shows the decoded counts and a separate `omitted_sheets` count. Add `--require-solids` to fail if any non-solid geometry would still be exported. Use `--require-solids` alone if no omissions are acceptable.
 
-On import, SOLIDWORKS can sew separate sheets into solids or drop faces. For surface-heavy models, [compare the imported bodies and faces with the original](docs/VALIDATION.md#independent-solidworks-readback) before using the result. A valid STEP file alone does not establish that the geometry survived.
+On import, SOLIDWORKS can sew separate sheets into solids or drop faces. `check --json` reports `sheet_boundary_edges` including repeated occurrences and `parts[].sheet_edges` for retained sheets. A free edge can be intentional. Zero free edges does not prove a solid. `parasolid.crossing_sheet_trim` means two decoded trims cross and the face may not mesh. TypeO does not silently reshape it. For surface-heavy models, [compare the imported bodies and faces with the original](docs/VALIDATION.md#independent-solidworks-readback) before using the result.
 
 Reference envelopes are not purchased parts. The grouped BOM skips them and their children. `bom --format tree` keeps the full hierarchy and marks `envelope` on the reference itself. STEP keeps the geometry, **not** the envelope status. If `assembly.envelope_geometry` appears, do not use the imported assembly for quantities or mass properties without checking those references.
 

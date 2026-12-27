@@ -1,0 +1,127 @@
+namespace typeo_export
+
+@derive(Copy)
+priv struct SheetTrim {
+    start: f64
+    turn: f64
+    middle: f64
+    width: f64
+    conic: bool
+}
+
+priv fn sheet_trim(
+    model: typeo_core.BRepModel, use: typeo_core.CoEdge, origin: typeo_core.Vec3,
+    axis: typeo_core.Vec3, x: typeo_core.Vec3, y: typeo_core.Vec3, radius: f64,
+) -> Option<SheetTrim> {
+    if use.pcurve.is_some() { return .None }
+    let edge = model.edges[use.edge.to_u64()]
+    let start = if use.forward { edge.start_vertex } else { edge.end_vertex }
+    let end = if use.forward { edge.end_vertex } else { edge.start_vertex }
+    let a = model.vertices[start.to_u64()].point.sub(origin)
+    let b = model.vertices[end.to_u64()].point.sub(origin)
+    let tol = 1.0e-7f64 * std.f64.max(1.0f64, radius)
+    if !a.is_finite() || !b.is_finite() || (a.cross(axis).norm() - radius).abs() > tol
+        || (b.cross(axis).norm() - radius).abs() > tol { return .None }
+    let angle = std.f64.atan2(a.dot(y), a.dot(x))
+    let turn = wrap_delta_pi(std.f64.atan2(b.dot(y), b.dot(x)) - angle)
+    let idx = peek_curve3d_index(model, edge.curve?.to_u64())?
+    let conic = false
+    let low = std.f64.min(0.0f64, turn)
+    let high = std.f64.max(0.0f64, turn)
+    match model.curves_3d[idx] {
+        .Line { .. } => {
+            if turn.abs() > 1.0e-8f64 { return .None }
+        },
+        .Circle { frame, .. } | .Ellipse { frame, .. } => {
+            let dot = frame.axis.dot(axis)
+            if !dot.is_finite() || dot.abs() < 1.0e-8f64 || !frame.origin.is_finite()
+                || frame.origin.sub(origin).cross(axis).norm() > tol { return .None }
+            let positive = (dot > 0.0f64) == (use.forward == edge.same_sense)
+            if start == end { turn = if positive { std.f64.TAU } else { -std.f64.TAU } }
+            else if turn.abs() < 1.0e-10f64 { return .None }
+            else if positive && turn < 0.0f64 { turn += std.f64.TAU }
+            else if !positive && turn > 0.0f64 { turn -= std.f64.TAU }
+            low = std.f64.min(0.0f64, turn)
+            high = std.f64.max(0.0f64, turn)
+            conic = true
+        },
+        .BSplineCurve { control_points, weights, rational, .. } => {
+            if control_points.is_empty() || control_points.len() > 256u64
+                || (rational && weights.len() != control_points.len()) { return .None }
+            for i in 0..control_points.len() {
+                let p = control_points[i].sub(origin)
+                if !p.is_finite() || p.cross(axis).norm() <= tol
+                    || (rational && (!weights[i].is_finite() || weights[i] <= 0.0f64)) { return .None }
+                let offset = wrap_delta_pi(std.f64.atan2(p.dot(y), p.dot(x)) - angle)
+                low = std.f64.min(low, offset)
+                high = std.f64.max(high, offset)
+            }
+            if high - low >= std.f64.PI - 1.0e-8f64 { return .None }
+        },
+        _ => return .None,
+    }
+    .Some(SheetTrim { start: angle, turn, middle: angle + 0.5f64 * (low + high), width: 0.5f64 * (high - low), conic })
+}
+
+priv fn sheet_seam_clearance(trims: [SheetTrim], split: u64, i: u64) -> Option<f64> {
+    let prev = if i == 0u64 { split - 1u64 } else if i == split { trims.len() - 1u64 } else { i - 1u64 }
+    if !trims[i].conic || !trims[prev].conic || trims[i].turn * trims[prev].turn <= 0.0f64 { return .None }
+    let angle = trims[i].start
+    let crossed = false
+    let clearance = std.f64.PI
+    for j in 0..trims.len() {
+        if i == j || j == prev { continue }
+        let d = wrap_delta_pi(angle - trims[j].middle).abs() - trims[j].width
+        if d.abs() < 1.0e-8f64 { return .None }
+        if d < 0.0f64 {
+            if (i < split) == (j < split) || crossed || !trims[j].conic { return .None }
+            crossed = true
+        }
+        clearance = std.f64.min(clearance, d.abs())
+    }
+    if crossed { .Some(clearance) } else { .None }
+}
+
+priv fn sheet_cylinder_datum(model: typeo_core.BRepModel, face: typeo_core.Face) -> Option<typeo_core.Vec3> {
+    if face.loops.len() != 2u64 { return .None }
+    let .Cylinder { frame, radius } = model.surfaces[face.surface.to_u64()] else { return .None }
+    if !radius.is_finite() || radius <= 0.0f64 { return .None }
+    let axis = frame.axis.normalize()?
+    let y = frame.y_axis()?
+    let x = y.cross(axis)
+    let trims: Vec<SheetTrim> = []
+    let split = 0u64
+    let closest = std.f64.TAU
+    let parallel = std.f64.TAU
+    let folds = false
+    let total = 0.0f64
+    for lid in face.loops {
+        let ring = model.loops[lid.to_u64()]
+        if ring.coedges.is_empty() || trims.len() + ring.coedges.len() > 128u64 { return .None }
+        let turn = 0.0f64
+        let travel = 0.0f64
+        for co in ring.coedges {
+            let t = sheet_trim(model, co, frame.origin, axis, x, y, radius)?
+            turn += t.turn
+            travel += t.turn.abs()
+            closest = std.f64.min(closest, t.start.abs())
+            if t.width <= 1.0e-8f64 { parallel = std.f64.min(parallel, t.start.abs()) }
+            trims.push(t)
+        }
+        if (turn.abs() - std.f64.TAU).abs() > 1.0e-7f64 { return .None }
+        if travel > std.f64.TAU + 1.0e-7f64 { folds = true }
+        total += turn
+        if split == 0u64 { split = trims.len() }
+    }
+    if total.abs() > 1.0e-7f64 || !folds || parallel > closest + 1.0e-8f64 { return .None }
+    let best = 0.0f64
+    let direction: Option<typeo_core.Vec3> = .None
+    for i in 0..trims.len() {
+        let .Some(gap) = sheet_seam_clearance(trims.view_of(), split, i) else { continue }
+        if gap <= best { continue }
+        best = gap
+        let (s, c) = trims[i].start.sin_cos()
+        direction = .Some(x.scale(c).add(y.scale(s)))
+    }
+    direction
+}

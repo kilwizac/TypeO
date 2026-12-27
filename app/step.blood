@@ -18,6 +18,7 @@ pub struct StepPartReport {
     pub omitted_sheets: u64 = 0u64
     pub faces: u64 = 0u64
     pub edges: u64 = 0u64
+    pub sheet_edges: Option<SheetEdges> = .None
     pub max_source_tolerance_mm: Option<f64> = .None
     pub bend: Option<typeo_sw.BendLengths> = .None
 }
@@ -37,6 +38,7 @@ pub struct StepReport {
     pub omitted_sheets: u64 = 0u64
     pub verified_bend_instances: u64 = 0u64
     pub adjusted_bend_instances: u64 = 0u64
+    pub sheet_boundary_edges: u64 = 0u64
     pub suppressed: u64 = 0u64
     pub parts: Vec<StepPartReport> = []
     pub diagnostics: typeo_core.DiagnosticLog = typeo_core.DiagnosticLog.new()
@@ -383,6 +385,15 @@ priv fn decode_part(
         }
     }
     if part.solids < model.bodies.len() {
+        part.sheet_edges = sheet_edges(model)
+        if part.sheet_edges is .Some(edges) {
+            if edges.boundary > 0u64 {
+                diag.warn("step.sheet_boundaries", "${edges.boundary} free edges across ${edges.shells_with_boundary} sheet shells; receivers may sew surfaces or alter trims")
+            }
+            if edges.conflicting > 0u64 {
+                diag.warn("step.sheet_incidence", "${edges.conflicting} sheet edges have repeated or inconsistent uses; check the imported faces")
+            }
+        }
         let detail = "${model.bodies.len() - part.solids} of ${model.bodies.len()} bodies are not closed solids"
         if selection.require_solids {
             diag.error("step.non_solid_bodies", detail)
@@ -607,6 +618,9 @@ priv fn format_step_report(report: StepReport) -> str {
     if report.max_source_tolerance_mm is .Some(peak) { out.push_str("Largest decoded edge or vertex tolerance: $peak mm\n") }
     if report.step_uncertainty_mm is .Some(u) { out.push_str("STEP context uncertainty: $u mm\n") }
     if report.omitted_sheets > 0u64 { out.push_str("Sheets omitted by request including repeats: ${report.omitted_sheets}\n") }
+    if report.sheet_boundary_edges > 0u64 {
+        out.push_str("Free sheet edges including repeats: ${report.sheet_boundary_edges}\n")
+    }
     if report.verified_bend_instances > 0u64 {
         out.push_str("Return bends including repeats: ${report.verified_bend_instances} verified, ${report.adjusted_bend_instances} adjusted\n")
     }
@@ -622,6 +636,7 @@ priv fn format_step_report(report: StepReport) -> str {
             out.push_str(" [assembly edit $label: $stream]")
         }
         if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
+        if p.sheet_edges is .Some(edges) { out.push_str(" [${edges.boundary} free sheet edges]") }
         if p.max_source_tolerance_mm is .Some(peak) { out.push_str(" [tolerance $peak mm]") }
         if p.bend is .Some(b) {
             out.push_str(" [${b.target}: saved ${bend_mm(b.saved_mm)}, evaluated ${bend_mm(b.evaluated_mm)}, applied delta ${bend_mm(b.applied_delta_mm)} mm]")
@@ -647,6 +662,9 @@ priv fn run_step(
     let report = StepReport { file_path: file.display_safe() }
     let result = prepare_step(file, selection, opts, scale, mut report)
     for part in report.parts {
+        if part.sheet_edges is .Some(edges) {
+            report.sheet_boundary_edges += part.instances * edges.boundary
+        }
         if part.bend is .Some(b) {
             if b.corroborated { report.verified_bend_instances += part.instances }
             if b.applied_delta_mm != 0.0f64 { report.adjusted_bend_instances += part.instances }

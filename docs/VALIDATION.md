@@ -87,7 +87,7 @@ The additional receiver check used SOLIDWORKS Professional 2025 SP5.0 (revision 
 
 ### Measured receiver results
 
-The default AP242 comparison covered 675 public part paths and 38 assemblies (704 distinct input hashes). It combined targeted cases, NIST, and 480 parts selected by path hash after removing duplicate content and priority cases. These are not independent random designs. Thirteen native documents failed their forced rebuild; the figures below use the opened state. The additional configuration, control and alternate-policy trials are not part of the 713 pairs.
+The default AP242 comparison at [5eb7983](https://github.com/kilwizac/TypeO/commit/5eb798368a421a0f71c6ace5b20e5da6e7ab322f) covered 675 public part paths and 38 assemblies (704 distinct input hashes). It predates the sheet writer changes and opt-in bend correction below. It combined targeted cases, NIST, and 480 parts selected by path hash after removing duplicate content and priority cases. These are not independent random designs. Thirteen native documents failed their forced rebuild; the figures below use the opened state. The additional configuration, control and alternate-policy trials are not part of the 713 pairs.
 
 | Native input | Paths | Observed after STEP reimport |
 |---|---:|---|
@@ -104,6 +104,14 @@ For the 639 solid-only parts, the 95th percentile absolute volume difference was
 - **ARIG 2022 full robot:** all 329 active part placements matched the opened assembly. The native rebuild failed. Both STEP policies reimported with zero solid faults but 91 sheet faults. The board alone went from 314 sheets to 123 solids and 61 sheets, even on a SOLIDWORKS-to-STEP-to-SOLIDWORKS control. This implicates receiver behavior; it does not establish equivalent surface geometry.
 
 Separately, eight named part configurations and ten selectable assembly configurations retained their solid counts without new faults. Four requested flexible poses were not selectable and are not counted. Six imported-body controls retained the intended current bodies. Sixteen generated native controls passed both AP242 and AP214 body and face counts without reported faults.
+
+### Sheet transfer checks
+
+The 31 sheet-only paths above contained 5,653 sheets and 51,049 faces. The original AP242 output had the same number of surface models and `ADVANCED_FACE` records. SOLIDWORKS returned 48,818 faces and 163 solids on reimport. All seven sheet-only controls exported by SOLIDWORKS itself also returned with faults. This does not identify which import operation caused each change.
+
+Check each STEP shell against its own face list, not just the total. Walk oriented edge uses, verify adjacent endpoints and compare incidence counts with `parts[].sheet_edges`. In OCCT bind each transferred face back to the original STEP face and account for splits via its shell. Preserve unbound fragments in area and bounds calculations. A reader split one cylindrical face, giving 7,250 faces for a 7,249-face part. Changing the cylinder reference direction restored the exact count, with all faces meshed and less than 0.000000001 mm² change in the affected shell's area. This is an OCCT result, not a new SOLIDWORKS trial.
+
+The two part paths and four assemblies with missing triangulations contain the same fitting. Its original sheet already failed the native self-intersection check. Independently evaluating the saved quadratic trims on their plane located ten interior crossings; the emitted splines also crossed ten times. The crossing warning identified all six paths and no other default path with retained non-solid bodies. `--prefer-solids` removes that sheet from the mixed part; it does not repair it.
 
 ### Opt-in bend check
 
