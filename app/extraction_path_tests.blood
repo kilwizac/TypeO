@@ -1,0 +1,29 @@
+namespace typeo
+
+test "directory extraction accepts linked parents but not a linked output directory" {
+    if std.path.host_flavor() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("typeo-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = std.path.OsPath.from_str(tmp.join("part.SLDPRT")?)
+        std.sys.Fs.write_os(source, exchange_part())?
+        std.sys.Fs.make_dir_all(tmp.join("private/empty")?)?
+        std.sys.Fs.symlink("private", tmp.join("linked")?)?
+        std.sys.Fs.symlink("empty", tmp.join("private/out")?)?
+        let dump = std.path.OsPath.from_str(tmp.join("linked/nested/dump")?)
+        let xt = std.path.OsPath.from_str(tmp.join("linked/xt")?)
+        provide { std.sys.Stdio.Null } {
+            assert run_streams(source, false, .Some(dump)) == 0u8
+            assert run_extract_xt(source, .None, .Some(xt)) == 0u8
+            assert std.sys.Fs.exists(tmp.join("private/nested/dump/Contents/Config-0-Partition")?)?
+            assert std.sys.Fs.read(tmp.join("private/xt/0_Short.x_b")?)? == e2e_build_xt_box_at(0.0f64)
+            let link = tmp.join("linked/out")?
+            for path in [link.clone(), "$link/", "$link/.", "$link//././"] {
+                let root = std.path.OsPath.from_str(path)
+                assert run_streams(source, false, .Some(root.clone())) == 1u8
+                assert run_extract_xt(source, .None, .Some(root)) == 1u8
+            }
+        }
+        assert std.sys.Fs.list(tmp.join("private/empty")?)?.is_empty()
+    }
+}

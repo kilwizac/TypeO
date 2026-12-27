@@ -44,6 +44,10 @@ Expect four part instances and four revision mismatches. The fourth component, `
 
 For a preview example, inspect `2024_robot/CHC.SLDPRT` from the ARIG snapshot below. The active `Vis CHC M3x10` has stamp 330 but the display has stamp 300. With `--no-yup`, the old mesh spans roughly −170 to +36 mm in Y. Default GLB regeneration should give −10 to +3 mm, matching the saved solid. `--strict-mesh` should reject the mismatched cache; explicit `--tessellate 0.02` should reproduce the regenerated mesh.
 
+For a renamed occurrence, use Panthera `1_sw2024/v3.1/FollowArm_Link1.SLDASM`. The two indexed records saved under earlier names have stamps 1417 and 936; the tree requests 1450 and 1063. Expect 15 of 17 visible placements by default and all 17 with `--fill-missing`. Compare the two added meshes with the matching standalone parts. In `FollowArm_Link6.SLDASM`, the right connector's assembly display, standalone display and requested model have stamps 112, 114 and 116 respectively. The saved solids have an unsupported toroidal trim. Expect `--fill-missing` to fail without replacing an existing output.
+
+For a storage precision check, use `FollowArm_Link2.SLDASM` in the same directory. Its placed mesh includes triangles that collapse at binary STL precision even though the local geometry is valid. Expect STL to fail without replacing the destination, with or without `--fill-missing`. For successful binary STL files, verify the byte count (`84 + 50 × facets`), read the three stored binary32 vertices per facet and recompute their oriented unit normal in double precision. Reject zero area, nonfinite values and normals differing by more than `1e-6`.
+
 ### Check a mixed revision package
 
 The separate [NIST box dataset](https://doi.org/10.18434/T4/1503154) contains a useful control under `CAD/`. The Rev-A and Rev-B directories contain **byte-identical assemblies**, but Rev-B lacks the referenced Rev-A box. From `CAD/`, try:

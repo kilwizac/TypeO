@@ -1,0 +1,30 @@
+namespace typeo_export
+
+test "binary STL refuses a facet that collapses only at the stored world precision" {
+    for mode in 0..3u64 {
+        let scene = mesh_export_fixture()
+        let scale = 1.0f64
+        if mode == 0u64 {
+            scene.nodes[0].transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(1.0e8f64, 0.0f64, 0.0f64))
+        } else if mode == 1u64 {
+            scene.meshes[0].positions[4] = 1.0f64
+            scene.meshes[0].positions[6] = 2.0f64
+            scene.meshes[0].positions[7] = 2.00000001f64
+        } else {
+            scale = 1.0e-50f64
+        }
+        let refused = try {
+            let _ = export_stl_binary(scene, scale)?
+            false
+        } catch {
+            typeo_core.ExportError.InvalidMesh { detail } => detail.contains("binary STL precision"),
+            typeo_core.ExportError.EmptyModel
+            | typeo_core.ExportError.UnsupportedGeometry { .. }
+            | typeo_core.ExportError.InvalidTopology { .. }
+            | typeo_core.ExportError.EncodeFailed { .. } => false,
+        }
+        assert refused
+    }
+    let tiny = export_stl_binary(mesh_export_fixture(), 1.0e-30f64)?
+    assert tiny.len() == 134u64
+}

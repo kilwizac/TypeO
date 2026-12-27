@@ -32,23 +32,30 @@ pub struct ConfigInfo {
     pub parasolid_blob_count: u64 = 0u64
 }
 
+priv fn logical_stream_path(entry: typeo_core.StreamEntry, kind: typeo_core.ContainerKind) -> view str {
+    if !(kind is .ModernSw) && typeo_core.str_ends_with_ascii_ci(entry.path, "__zlb") {
+        return entry.path[0u64..entry.path.len() - 5u64]
+    }
+    entry.path
+}
+
 priv fn document_stamps(
     archive: typeo_core.ContainerArchive, mut meta: typeo_core.DocumentMeta, mut diag: typeo_core.DiagnosticLog,
 ) {
     let models = 0u64
     let displays = 0u64
-    for i in 0..archive.len() {
-        let entry = archive.entries_view()[i]
+    for entry in archive.entries_view() {
         if !(entry.kind is .Stream) { continue }
-        if typeo_core.str_eq_ascii_ci(entry.path, "ModelStamps") {
+        let path = logical_stream_path(entry, archive.kind)
+        if typeo_core.str_eq_ascii_ci(path, "ModelStamps") {
             models += 1u64
-            if archive.payload_at(i) is .Some(bytes) && bytes.len() == 12u64 {
+            if archive.get_bytes(path) is .Some(bytes) && bytes.len() == 12u64 {
                 let stamp = std.bytes.load_u32_le(bytes, 4u64)
                 if stamp != 0u32 { meta.model_stamp = .Some(stamp) }
             }
-        } else if typeo_core.is_display_stamp_path(entry.path) {
+        } else if typeo_core.is_display_stamp_path(path) {
             displays += 1u64
-            if archive.payload_at(i) is .Some(bytes) && bytes.len() == 6u64 && std.bytes.load_u16_le(bytes, 4u64) == 0u16 {
+            if archive.get_bytes(path) is .Some(bytes) && bytes.len() == 6u64 && std.bytes.load_u16_le(bytes, 4u64) == 0u16 {
                 let stamp = std.bytes.load_u32_le(bytes, 0u64)
                 if stamp != 0u32 { meta.display_stamp = .Some(stamp) }
             }

@@ -163,7 +163,7 @@ priv fn link_indexed_tessellation(
         return
     }
     decode_tess_chunks(archive, dir.chunks.view_of(), mut dir.entries, mut scene, mut diag)
-    let by_display = tess_display_index(records)
+    let (by_display, by_component) = tess_display_index(records)
     let missing: u64 = 0u64
     let unplaced: u64 = 0u64
     let renamed: u64 = 0u64
@@ -177,7 +177,7 @@ priv fn link_indexed_tessellation(
             if entry.source != 0u64 { missing += 1u64 }
             continue
         }
-        let .Some((node, renamed_key)) = indexed_tess_node(entry, records, by_display, tree, index) else {
+        let .Some((node, renamed_key)) = indexed_tess_node(entry, records, by_display, by_component, tree, index) else {
             unplaced += 1u64
             continue
         }
@@ -205,7 +205,7 @@ priv fn link_indexed_tessellation(
         diag.warn("sw.tess_alias_invalid", "omitted $missing cache references without a matching direct geometry record")
     }
     if unplaced > 0u64 {
-        diag.warn("sw.tess_unmatched_occurrence", "omitted $unplaced indexed display record(s) without a unique assembly occurrence")
+        diag.warn("sw.tess_unmatched_occurrence", "omitted $unplaced indexed display record(s) without a unique occurrence matching the saved identity, configuration and revision")
     }
     tess_report_revision(stale, wrong, renamed, mut diag)
 }
@@ -214,6 +214,7 @@ priv fn indexed_tess_node(
     entry: TessDirectoryEntry,
     records: [TessDisplayRecord],
     by_display: std.SecureMap<str, u32>,
+    by_component: std.SecureMap<str, u32>,
     tree: AssemblyTree,
     index: TessSceneIndex,
 ) -> Option<(u64, bool)> {
@@ -231,8 +232,11 @@ priv fn indexed_tess_node(
     }
     let .Some(i) = pos else { return .None }
     let .Some(component) = records[i.to_u64()].component else { return .None }
-    if component.stamp != entry.stamp { return .None }
-    let ni = index.by_component.get_cloned_str(tess_component_key(entry.path, component.id))?.to_u64()
+    let key = tess_component_key(entry.path, component.id)
+    if by_component.get_cloned_str(key) != .Some(i) { return .None }
+    let ni = index.by_component.get_cloned_str(key)?.to_u64()
     if ni >= index.occurrences.len() || !index.occurrences[ni].visible { return .None }
+    let inst = tree.instances[index.occurrences[ni].instance.to_u64()]
+    if !tess_rename_matches(inst, component, .Some(entry.stamp)) { return .None }
     .Some((ni, true))
 }

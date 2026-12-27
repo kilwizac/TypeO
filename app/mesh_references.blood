@@ -72,8 +72,11 @@ priv fn matching_part_mesh(
         if !(d.severity is .Info) { diag.push(exact_diagnostic(d)) }
     }
     if diag.has_errors() { return .None }
+    let verified_display = doc.meta.model_stamp == part.expected_stamp && doc.meta.display_stamp == part.expected_stamp
     if doc.configuration_details.len() == 1u64 && doc.meta.active_configuration == part.configuration
-        && !doc.scene.meshes.is_empty() && mesh_diagnostics_ok(diag, true, true) {
+        && (doc.meta.model_stamp.is_none() || doc.meta.model_stamp == part.expected_stamp)
+        && (doc.meta.display_stamp.is_none() || doc.meta.display_stamp == part.expected_stamp)
+        && !doc.scene.meshes.is_empty() && mesh_diagnostics_ok(diag, true, true, verified_display) {
         diag.info("mesh.matched_display", "using the saved display of the only configuration '$cfg'")
         return .Some(move doc.scene)
     }
@@ -161,15 +164,19 @@ priv fn fill_assembly_gaps(
     if diag.has_errors() { return .None }
     for gap in gaps {
         let inst = tree.instances[gap.instance]
+        if inst.virtual_component {
+            diag.error("mesh.unverified_reference", "cannot fill a virtual occurrence from a local part")
+            return .None
+        }
         let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.last_modified_stamp}"
         let index = if indexed.get_cloned_str(key) is .Some(id) {
             id
         } else {
             let base = typeo_sw.path_basename(inst.file_path)
             let segments = safe_reference_segments(inst.file_path)
-            if segments is .None || inst.virtual_component || inst.config_name.is_empty() || inst.last_modified_stamp.is_none()
+            if segments is .None || inst.config_name.is_empty() || inst.last_modified_stamp.is_none()
                 || indexed.len() >= 4096u64 {
-                diag.error("mesh.unverified_reference", "missing, virtual, over-limit or unverified mesh reference '$base'")
+                diag.error("mesh.unverified_reference", "missing, over-limit or unverified mesh reference '$base'")
                 return .None
             }
             if segments is .Some(parts) && embedded_part_stream(parts, false).is_some() {

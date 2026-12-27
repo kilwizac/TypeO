@@ -112,6 +112,10 @@ priv fn plan_assembly(
         } else if kind is .Part {
             report.part_instances += 1u64
             let key = "${inst.file_path.len()}:${inst.file_path}${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+            if parents[i] < tree.instances.len() && uses_parent_archive(inst, tree.top_file_path, resolver) {
+                let owner = tree.instances[parents[i]]
+                key = "owner:${owner.file_path.len()}:${owner.file_path}:${owner.virtual_component}:$key"
+            }
             let stream: Option<str> = .None
             let occurrence: Option<str> = .None
             for body in overrides {

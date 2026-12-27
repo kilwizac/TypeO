@@ -60,7 +60,7 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 |---|---|---|
 | `step`, `ap242`, `ap214` | Saved part or assembly B-Rep in millimeters, shared definitions, placements and supported face/body colors | Unsupported geometry can stop the whole export. Procedural fits and imported topology need receiving-kernel checks. No editable feature history or semantic PMI. |
 | `glb` | glTF 2.0 scene in meters, Y up unless `--no-yup`, shared meshes, node transforms and compatible material swatches | No promise of original textures, decals, lighting or rendered appearance. |
-| `stl`, `obj` | Visible world-space triangles, millimeters by default; binary STL or OBJ with companion MTL | Flattened hierarchy; STL does not carry units or material semantics. |
+| `stl`, `obj` | Visible world-space triangles, millimeters by default; binary STL or OBJ with companion MTL | Flattened hierarchy; STL does not carry units or material semantics. STL rejects facets that collapse at binary32 precision after placement. |
 | `3mf` | Millimeter OPC package with placed **surface** resources | Reference geometry, not a manufacturing solid. Rejects incomplete placement or invalid triangles. |
 | `3mf-model` | Regenerated **part solids**, one connected oriented skin per body, exact position welding and topology checks | Rejects disconnected skins, including separate cavity shells. Does not check all possible self-intersections, union overlapping bodies or certify printability. |
 | `x_b` | First selected binary transmit; no geometry rewrite | Other payloads need `extract-xt --all-dir`. No combined assembly Parasolid writer. |
@@ -69,8 +69,11 @@ TypeO decodes **BIG-ENDIAN Parasolid Neutral Binary (`PS\0\0`)** streams using a
 
 GLB, STL, OBJ and reference 3MF prefer saved display triangles. TypeO checks named/numbered occurrence bindings, configuration and stamp evidence where available. It can skip an incorrect display or warn that a preview is incomplete or stale. Exactly empty strip triangles may be removed with a warning. `--strict-mesh` rejects display-integrity and placement warnings and disables automatic preview regeneration.
 
+A valid local triangle can lose area when written far from the origin in binary STL. TypeO checks the actual rounded coordinates and refuses the export rather than dropping the facet or moving the model. For a preview, try GLB or reference 3MF, which store placement separately. For solid geometry, use STEP.
+
 - `sw.tess_document_revision_mismatch` means the saved display and document have different revisions. It does not prove a shape change. For a standalone part, TypeO tries the active configuration's saved solids at 0.02 mm if there is exactly one matching name and stamp and no rebuild flag. Otherwise it retains the cache with an explicit warning. Existing assembly displays are not regenerated.
-- `--fill-missing` opts into external assembly mesh lookup. It requires an exact configuration and matching saved stamp for each missing visible leaf. It does **not** rewrite existing stale displays. It is unavailable for virtual/embedded substitutions or unresolved assembly edits.
+- TypeO omits a renamed display occurrence when its component ID is ambiguous, its configuration cannot be matched or its revision conflicts with the tree. An unchanged occurrence name with a stale stamp can still produce a warning-only preview. See [occurrence binding](FORMAT_SPEC.md#44-occurrence-binding).
+- `--fill-missing` opts into external assembly mesh lookup. It requires an exact configuration and matching saved stamp for each missing visible leaf. It does **not** rewrite existing stale displays. It is unavailable for virtual/embedded substitutions or unresolved assembly edits. If even one gap cannot be verified, the command does not write a partial result.
 - When no part cache is present, a supported part can fall back to the B-Rep at 0.02 mm. `--tessellate MM` explicitly uses this path even when a cache exists. `3mf-model` always regenerates rather than reclassifying a saved display.
 - The bounded tessellator handles planar profiles with holes, supported analytic trims, sampled spline edges and a single simple trim on certain open clamped degree 1–3 spline surfaces. It verifies sharing, winding and positive body volume. Unsupported projections, folds, trims, invalid shell incidence or exhausted limits fail rather than producing a partial part. Chord deflection is **not** a certified Hausdorff, volume or manufacturing tolerance.
 - A preview is not a model rebuild. There is no mate solver, sketch/feature evaluator, native SOLIDWORKS writer, IGES writer or DXF/SVG drawing export.
@@ -89,14 +92,20 @@ Tests used 1,875 paths, including repeated files across project snapshots. **Do 
 | `--prefer-solids --require-solids` preflight | 1,556 | 141 |
 | `--max-source-tolerance 0.005` preflight | 1,515 | 130 |
 | GLB produced, no validator errors or warnings | 1,587 | 182 |
-| Reference 3MF opened by strict lib3mf | 1,587 | 180 |
-| With `--fill-missing`, complete visible GLB and reference 3MF | — | 183 |
+| GLB with every expected visible part placed | — | 175 |
+| Binary STL written, no zero-area facets | 1,587 | 169 |
+| Reference 3MF opened by strict lib3mf | 1,587 | 175 |
+| With `--fill-missing`, complete visible GLB and reference 3MF | — | 182 |
 | Forced GLB regeneration at 0.02 mm | 1,044 | — |
 | Verified model 3MF at 0.02 mm | 1,042 | — |
 
 One part was sketch-only. Of the 15 blocked assemblies, nine lacked required references under the default roots, five lacked verifiable edit bindings, and one referenced a part with no exportable body. Revision matching was stricter: 149 assemblies passed. Seven default XCAF imports expose extra representation children **below** mixed part leaves. The six incomplete STEP files all contain the same crossing sheet trim in two versions of a pneumatic fitting. Removing sheets explicitly is a different product, not a repair of that trim.
 
-Of 1,551 parts with saved display meshes, 137 had differing document/display stamps. TypeO regenerated 95 and warned on the 42 retained previews. Another 36 parts without a display were generated. Among assemblies, 91 cached scenes carried a document-level revision warning. A complete scene here means all expected visible placements were present, **not** that the cached shapes were current.
+Of 1,551 parts with saved display meshes, 137 had differing document/display stamps. TypeO regenerated 95 and warned on the 42 retained previews. Another 36 parts without a display were generated.
+
+Default assembly GLBs placed 8,107 of 8,124 expected visible parts. Seven outputs had gaps and one assembly had no usable default mesh. With `--fill-missing`, 182 assemblies contained all 8,040 of their expected placements. The remaining 84-placement assembly, `FollowArm_Link6.SLDASM` in Panthera v3.1, had six gaps and no verifiable replacement for the right gripper connector. The command refused that entire output. Of the 182 complete previews, 90 still had document-level revision warnings. Complete placement does **not** imply current geometry.
+
+Of the 182 assemblies with default display output, 13 failed the additional binary STL precision check. Rounding their world coordinates would have collapsed 1,055 facets. Six of the 169 written assembly STLs used incomplete previews. A valid facet is not evidence of complete placement or a closed solid.
 
 The 89 drawing paths provided 90 named sheet PNGs and 262 saved model-view references. Separately, parts and assemblies supplied 51 embedded model-view PNGs. A saved image is not semantic PMI.
 

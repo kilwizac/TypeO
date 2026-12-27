@@ -305,10 +305,7 @@ pub fn extract_parasolid_blobs_with_limit(
     // Final sweep: any remaining non-ghost Partition or LocalBodies stream not covered above
     for entry in archive.entries_view() {
         if typeo_core.str_contains_ascii_ci(entry.path, "ghostpartition") { continue }
-        let end = if !(archive.kind is .ModernSw) && typeo_core.str_ends_with_ascii_ci(entry.path, "__zlb") {
-            entry.path.len() - 5u64
-        } else { entry.path.len() }
-        let logical: view str = entry.path[0u64..end]
+        let logical = logical_stream_path(entry, archive.kind)
         if !typeo_core.str_ends_with_ascii_ci(logical, "-partition")
             && !typeo_core.str_ends_with_ascii_ci(logical, "/localbodies")
             && !typeo_core.str_eq_ascii_ci(logical, "localbodies") {

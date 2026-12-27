@@ -159,7 +159,7 @@ typeo extract-xt part.SLDPRT --configuration Short --all-dir ./short_xt
 | STEP AP242 | `step` or `ap242` | Opening parts and assemblies in other CAD tools |
 | STEP AP214 | `ap214` | Older CAD tools |
 | GLB (glTF 2.0) | `glb` | Web viewers and rendering |
-| Binary STL | `stl` | Flattened, unitless triangle interchange |
+| Binary STL | `stl` | Flattened, unitless triangles. Rejects facets that collapse at binary32 precision after placement; try GLB or reference 3MF instead. |
 | OBJ + MTL | `obj` | 3D modeling tools |
 | 3MF reference surfaces | `3mf` | Placed meshes for visualization or reference, **not** model solids |
 | 3MF model | `3mf-model` | Regenerated part solids with closed, oriented mesh checks |

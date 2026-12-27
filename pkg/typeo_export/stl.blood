@@ -125,7 +125,9 @@ pub fn export_stl_binary(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8> 
             let p0 = typeo_core.Vec3.new(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
             let p1 = typeo_core.Vec3.new(b[0].to_f64(), b[1].to_f64(), b[2].to_f64())
             let p2 = typeo_core.Vec3.new(c[0].to_f64(), c[1].to_f64(), c[2].to_f64())
-            let nrm = p1.sub(p0).cross(p2.sub(p0)).normalize() ?? typeo_core.VEC3_ZERO
+            let .Some(nrm) = p1.sub(p0).cross(p2.sub(p0)).normalize() else {
+                fail typeo_core.ExportError.InvalidMesh { detail: "facet $t in mesh $mi has zero area at binary STL precision" }
+            }
 
             w.push_u32_le(nrm.x.to_f32().to_bits())
             w.push_u32_le(nrm.y.to_f32().to_bits())

@@ -1177,11 +1177,14 @@ pub fn run_extract_xt(
     0u8
 }
 
-priv fn mesh_diagnostics_ok(log: typeo_core.DiagnosticLog, strict: bool, surface: bool) -> bool {
+priv fn mesh_diagnostics_ok(
+    log: typeo_core.DiagnosticLog, strict: bool, surface: bool, allow_empty_strip_cleanup: bool = false,
+) -> bool {
     if log.has_errors() { return false }
     if !strict && !surface { return true }
     for d in log.entries_view() {
         if !(d.severity is .Warning) { continue }
+        if allow_empty_strip_cleanup && d.code == "sw.tess_zero_area" { continue }
         if d.code == "sw.bad_transform" || d.code == "sw.comp_tree_xml_invalid" || d.code == "sw.tess_missing_placement"
             || d.code == "sw.tess_unplaced" || d.code == "sw.tess_missing_component"
             || d.code == "sw.tess_occurrence_tree_invalid" || d.code == "sw.tess_configuration_mismatch"
