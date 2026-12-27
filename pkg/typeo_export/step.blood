@@ -715,7 +715,8 @@ priv fn emit_surface_depth(
             id
         },
         .Cone { frame, radius, semi_angle_rad } => {
-            if radius < 0.0f64 || !radius.is_finite() || !semi_angle_rad.is_finite() {
+            if radius < 0.0f64 || !radius.is_finite() || !semi_angle_rad.is_finite()
+                || semi_angle_rad == 0.0f64 || semi_angle_rad.abs() >= 0.5f64 * std.f64.PI {
                 fail typeo_core.ExportError.InvalidTopology { detail: "cone radius/angle invalid" }
             }
             let (rad_scale, out_angle) = match uniform_scale {
@@ -737,13 +738,18 @@ priv fn emit_surface_depth(
             if !r_val.is_finite() || !out_angle.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
-            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+            if out_angle == 0.0f64 || out_angle.abs() >= 0.5f64 * std.f64.PI {
+                fail typeo_core.ExportError.InvalidTopology { detail: "degenerate transformed cone angle" }
+            }
+            let placement = frame.clone()
+            if out_angle < 0.0f64 { placement.axis = placement.axis.neg() }
+            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, placement)?
             let id = w.begin_entity("CONICAL_SURFACE('',")
             w.push_ref(ax)
             w.buf.push_byte(',')
             push_step_real(mut w.buf, r_val)?
             w.buf.push_byte(',')
-            push_step_real(mut w.buf, out_angle)?
+            push_step_real(mut w.buf, out_angle.abs())?
             w.buf.push_byte(')')
             w.end_entity()
             id
@@ -1174,17 +1180,32 @@ priv fn emit_curve_3d(
 priv const MAX_UNCERTAINTY_MM: f64 = 5.0e-3f64
 priv const MIN_UNCERTAINTY_MM: f64 = 1.0e-5f64
 
-/// Computes the geometric tolerance in millimeters across a model, from `1e-5` to `MAX_UNCERTAINTY_MM`.
-priv fn compute_uncertainty_mm(model: typeo_core.BRepModel) -> f64 {
+priv fn emitted_step_loops(model: typeo_core.BRepModel) -> Vec<bool> {
+    let used = Vec.filled(model.loops.len(), false)
+    for body in model.bodies {
+        for shell in body.shells {
+            for face in model.shells[shell.to_u64()].faces {
+                for ring in model.faces[face.to_u64()].loops { used[ring.to_u64()] = true }
+            }
+        }
+    }
+    used
+}
+
+priv fn compute_uncertainty_mm(model: typeo_core.BRepModel, used: [bool]) -> f64 {
     let scale = if model.units_mm { 1.0f64 } else { 1000.0f64 }
     let tol = MIN_UNCERTAINTY_MM
-    for v in model.vertices {
-        let vt = v.tolerance * scale
-        if vt.is_finite() && vt > tol && vt <= 1.0f64 { tol = vt }
-    }
-    for e in model.edges {
-        let et = e.tolerance * scale
-        if et.is_finite() && et > tol && et <= 1.0f64 { tol = et }
+    for i in 0..model.loops.len() {
+        if !used[i] { continue }
+        for coedge in model.loops[i].coedges {
+            let e = model.edges[coedge.edge.to_u64()]
+            let a = model.vertices[e.start_vertex.to_u64()]
+            let b = model.vertices[e.end_vertex.to_u64()]
+            for t in [e.tolerance, a.tolerance, b.tolerance] {
+                let mm = t * scale
+                if mm.is_finite() && mm > tol && mm <= 1.0f64 { tol = mm }
+            }
+        }
     }
     std.f64.min(tol, MAX_UNCERTAINTY_MM)
 }
@@ -1208,10 +1229,12 @@ priv fn spline_within_chord(
     curved
 }
 
-priv fn has_subtolerance_lens(model: typeo_core.BRepModel, uncertainty_mm: f64) -> bool {
+priv fn has_subtolerance_lens(model: typeo_core.BRepModel, used: [bool], uncertainty_mm: f64) -> bool {
     if uncertainty_mm <= MIN_UNCERTAINTY_MM { return false }
     let tol = if model.units_mm { uncertainty_mm } else { uncertainty_mm * 0.001f64 }
-    for ring in model.loops {
+    for i in 0..model.loops.len() {
+        if !used[i] { continue }
+        let ring = model.loops[i]
         if !ring.outer || ring.coedges.len() != 2u64 { continue }
         let a = model.edges[ring.coedges[0].edge.to_u64()]
         let b = model.edges[ring.coedges[1].edge.to_u64()]
@@ -1975,8 +1998,9 @@ pub fn export_step_with_uncertainty(
     validate_brep_for_step(model)?
     let w = StepWriter.new(estimate_step_cap(model))
     emit_step_header(mut w.buf, options)
-    let uncertainty = compute_uncertainty_mm(model)
-    if has_subtolerance_lens(model, uncertainty) { uncertainty = MIN_UNCERTAINTY_MM }
+    let used = emitted_step_loops(model)
+    let uncertainty = compute_uncertainty_mm(model, used.view_of())
+    if has_subtolerance_lens(model, used.view_of(), uncertainty) { uncertainty = MIN_UNCERTAINTY_MM }
     let ctx = emit_shared_context(mut w, options.schema, uncertainty)?
     let (prod, _, pds) = emit_product(mut w, options.product_name, ctx)
     let _cat = w.emit("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$prod))")
@@ -2092,6 +2116,7 @@ pub fn export_step_hierarchy_with_uncertainty(
 ) -> (str, f64) fails { typeo_core.ExportError } {
     validate_hierarchy(parts.len(), groups)?
     let max_unc = MIN_UNCERTAINTY_MM
+    let used: Vec<Vec<bool>> = Vec.with_capacity(parts.len())
     let est_cap: u64 = 8192u64
     for i in 0..parts.len() {
         try {
@@ -2099,13 +2124,14 @@ pub fn export_step_hierarchy_with_uncertainty(
         } catch {
             e => fail part_export_error(parts[i].name, move e),
         }
-        let u = compute_uncertainty_mm(parts[i].model)
+        used.push(emitted_step_loops(parts[i].model))
+        let u = compute_uncertainty_mm(parts[i].model, used[i].view_of())
         if u > max_unc { max_unc = u }
         est_cap = std.num.min<u64>(est_cap + estimate_step_cap(parts[i].model), 64u64 * 1024u64 * 1024u64)
     }
 
-    for part in parts {
-        if has_subtolerance_lens(part.model, max_unc) {
+    for i in 0..parts.len() {
+        if has_subtolerance_lens(parts[i].model, used[i].view_of(), max_unc) {
             max_unc = MIN_UNCERTAINTY_MM
             break
         }

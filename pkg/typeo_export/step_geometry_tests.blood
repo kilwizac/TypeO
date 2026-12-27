@@ -1,0 +1,64 @@
+namespace typeo_export
+
+priv fn tapered_step_cone(angle: f64, reverse: bool) -> typeo_core.BRepModel {
+    let m = make_cylinder_r20_h60()
+    m.faces[0].loops = [typeo_core.LoopId { index: 0u32 }]
+    m.shells[0].faces = [typeo_core.FaceId { index: 0u32 }, typeo_core.FaceId { index: 2u32 }]
+    let axis = if reverse { typeo_core.VEC3_Z.neg() } else { typeo_core.VEC3_Z }
+    m.surfaces[0] = .Cone { frame: typeo_core.Axis2Placement3D { axis }, radius: 20.0f64, semi_angle_rad: angle }
+    m
+}
+
+test "STEP maps a narrowing cone to the equivalent positive angle and reversed axis" {
+    let angle = std.f64.atan2(20.0f64, 60.0f64)
+    let narrowing = tapered_step_cone(-angle, false)
+    let canonical = tapered_step_cone(angle, true)
+    for stretch in [1.0f64, 2.0f64] {
+        let transform = typeo_core.Mat4.scale_xyz(1.0f64, 1.0f64, stretch)
+        narrowing.bodies[0].transform = transform.clone()
+        canonical.bodies[0].transform = move transform
+        let step = export_step(narrowing, StepOptions {})?
+        assert step.contains("CONICAL_SURFACE") && !step.contains(",20.0,-0.")
+        assert step == export_step(canonical, StepOptions {})?
+    }
+}
+
+test "STEP rejects degenerate and nonacute cone semi-angles" {
+    for angle in [0.0f64, std.f64.PI * 0.5f64, -std.f64.PI * 0.5f64, 2.0f64] {
+        let model = tapered_step_cone(angle, false)
+        let rejected = try {
+            let _ = export_step(model, StepOptions {})?
+            false
+        } catch {
+            typeo_core.ExportError.InvalidTopology { .. } => true,
+            e => fail e,
+        }
+        assert rejected
+    }
+}
+
+test "STEP ignores unused topology in the emitted precision but not edges of a retained face" {
+    let m = make_box_100x50x25()
+    m.edges[0].tolerance = 0.001f64
+    let body = export_step(m, StepOptions {})?
+    let loose = m.add_vertex(typeo_core.Vertex { point: typeo_core.VEC3_ZERO, tolerance: 0.4f64 })
+    let _ = m.add_edge(typeo_core.Edge { start_vertex: loose, end_vertex: loose, tolerance: 0.05f64 })
+    assert export_step(m, StepOptions {})? == body
+    let parts = [StepAssemblyPart { name: "Kept", model: move m }]
+    assert export_step_assembly(parts, StepOptions {})?.contains("LENGTH_MEASURE(0.001)")
+}
+
+test "an omitted spline lens does not tighten the STEP context of the surviving face" {
+    let m = spline_lens(0.0005f64, true)
+    let broad = spline_lens(0.01f64, true)
+    let ring = broad.loops[0].clone()
+    for i in 0..2u64 {
+        let curve = m.add_curve_3d(broad.curves_3d[i].clone())
+        let edge = broad.edges[i]
+        edge.curve = .Some(curve)
+        ring.coedges[i].edge = m.add_edge(edge)
+    }
+    let keep = m.add_loop(move ring)
+    m.faces[0].loops = [keep]
+    assert export_step(m, StepOptions {})?.contains("LENGTH_MEASURE(0.002)")
+}

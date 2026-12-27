@@ -685,7 +685,9 @@ Common geometry prefix `_common` (7 fields):
 
 ### 6.1 ISO 10303-21 STEP (AP214 & AP242)
 
-`check --json` reports `max_source_tolerance_mm` per source and overall, and `step_uncertainty_mm` on successful encoding. Source limits are applied to decoded vertex and edge tolerances before export scaling and sheet selection. A missing native tolerance may use the decoder's 0.001 mm default. The STEP context value is shared across the file and capped at 0.005 mm; a very narrow lens can require the lower limit to avoid losing a face on import. Comparing the scaled peak with the actual context detects a discrepancy, not a measured surface error. `--max-source-tolerance MM` rejects rather than changing the input.
+`check --json` reports `max_source_tolerance_mm` per source and overall, and `step_uncertainty_mm` on successful encoding. Source limits are applied to decoded vertex and edge tolerances before export scaling and sheet selection. A missing native tolerance may use the decoder's 0.001 mm default. The STEP context value is shared across the file and capped at 0.005 mm. Only topology reachable from retained bodies determines that value, including the narrow-lens check that can require the lower limit to avoid losing a face on import. Comparing the scaled peak with the actual context detects a discrepancy, not a measured surface error. `--max-source-tolerance MM` rejects rather than changing the input.
+
+For `CONICAL_SURFACE`, emit an acute, positive semi-angle. A negative source slope means the radius decreases along the source Z axis. Reverse the placement axis and keep the origin, X direction and reference radius. Both parameter directions reverse together, so face sense is unchanged. A zero or nonacute semi-angle is not a valid STEP cone.
 
 - **File Skeleton**:
   ```step
