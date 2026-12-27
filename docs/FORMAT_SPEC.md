@@ -296,7 +296,7 @@ Parse from **both** modern XML streams (SW 2015+) and classic `[MS-OLEPS]` strea
 ### 3.3 Preview Thumbnail Extraction (`PreviewPNG` / `Preview`)
 
 - **Lookup order**:
-  - Parts/Assemblies: `Config-<N>-PreviewPNG` → `PreviewPNG` → `Preview` (legacy BMP/WMF).
+  - Parts/assemblies: prefer the selected slot's `Config-<N>-PreviewPNG` or nested `Config-<N>/PreviewPNG` over a document-wide `PreviewPNG`. Never borrow a different slot's preview. A requested assembly configuration that is not confirmed active cannot use a shared preview.
   - Drawings (`.SLDDRW`): match sheet name index from `SheetPreviews/SheetNames` → `Images/Sheet_<idx>`, fallback `PreviewPNG`.
 - **Critical Parsing Rule**: SOLIDWORKS sometimes prepends binary wrapper bytes before the PNG header!
   - Scan the stream for the 8-byte PNG signature: `89 50 4E 47 0D 0A 1A 0A`.
@@ -350,7 +350,7 @@ Root element: `<swSolidWorks>` (namespace `http://www.solidworks.com/sw2003/sche
     - `[15]`: `1`.
   - Transpose it to get a column-vector matrix.
   - This is not the `IMathTransform.ArrayData` layout (3×3 basis rows, translation at `[9..12]`, scale at `[12]`, zeros after). The parser accepts that one too, because it always has `arr[15] == 0`.
-  - Compose nested sub-assemblies via `T_world = T_parent * T_local`.
+  - Require nonsingular, mutually orthogonal basis columns after conversion. Preserve mirrors and axis scales in saved-display exports. Compose nested sub-assemblies via `T_world = T_parent * T_local`; composing rotation and nonuniform scale can give a non-orthogonal world matrix even when each local placement is valid.
 
 #### `swXmlContents/MATERIALTREE` (Materials & Appearances)
 
@@ -485,7 +485,8 @@ Only use a single recognized, nonzero value of each kind. For classic compound f
 
 ### 4.4 Occurrence binding
 
-- When loading a document, select numbered displays by the saved tree slot or configuration manager, then by a unique saved name or a single available slot. Do not pick the first of several when the active choice is unknown. Prefer a matching numbered display over unscoped streams and warn if both exist. The low-level `build_scene` API retains its all-stream behavior for callers supplying their own archive.
+- When loading a document, distinguish a missing assembly slot from a declared zero. Use the root declaration, or the model's ID if no slot was declared. Without numeric evidence, match the selected tree name to a unique saved slot. Reject contradictory name and slot evidence. Do not pick the first of several when the active choice is unknown.
+- Choose the display scope before resolving occurrence links. Prefer a matching numbered display over unscoped streams and warn if both exist. For a numbered assembly cache, require one inline stream with reliable links; do not mix its records with an unscoped index. An explicit non-active assembly configuration must not inherit shared display data. The low-level `build_scene` API retains its all-stream behavior for callers supplying their own archive.
 - For legacy filename labels, match only a unique saved path, configuration, virtual flag and revision identity. Repeated placements may share that identity. Report any visible leaf without a mesh, including unexpanded subassemblies. Without an assembly hierarchy, local coordinates are not a verified placement.
 - For an unchanged indexed occurrence, compare the directory stamp to the display's, or directly to the component tree when no display record is available. A conflict is a stale-display warning even if the other two stamps agree.
 - `uoTempAssemblySHDData_c` records carry MFC paths such as `Holder-1@Cell/Pin-4@Holder` and can include component ID, configuration and stamp. Normalize occurrence paths, not basenames. A renamed part needs a unique ID within the same parent in both the display and the tree, an exact nonempty configuration and matching revision evidence. The directory stamp, when present, must agree with the display. Reject any conflicting tree stamp. If the tree lacks a stamp, only an indexed record with an unchanged saved file path and matching directory and display stamps can recover the renamed occurrence. Omit wrong-configuration data and diagnose stale or unmatched records.

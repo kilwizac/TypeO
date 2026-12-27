@@ -553,12 +553,44 @@ priv fn collect_mesh_stream(
 @derive(Copy)
 priv enum DisplayScope {
     All
-    Active { slot: Option<u32> }
+    Active { slot: Option<u32>, allow_shared: bool }
+}
+
+priv struct DisplayStreams {
+    shared: Vec<u64> = []
+    slotted: Vec<u64> = []
+    omitted: bool = false
+    allow_shared: bool = true
+}
+
+priv fn is_face_cache_child(path: str) -> bool {
+    typeo_core.str_starts_with_ascii_ci(path, "facetessellations/")
+        || typeo_core.str_contains_ascii_ci(path, "/facetessellations/")
+}
+
+priv fn display_streams(archive: typeo_core.ContainerArchive, scope: DisplayScope) -> DisplayStreams {
+    let streams = DisplayStreams {}
+    if scope is .Active { allow_shared, .. } { streams.allow_shared = allow_shared }
+    let entries = archive.entries_view()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if !(entry.kind is .Stream) { continue }
+        if !(is_face_cache_child(entry.path)
+            || typeo_core.str_ends_with_ascii_ci(entry.path, "facetessellations")
+            || typeo_core.str_contains_ascii_ci(entry.path, "displaylists")
+            || typeo_core.str_ends_with_ascii_ci(entry.path, "tessellation")) { continue }
+        if scope is .Active { slot, .. } && parse_config_index_from_path(entry.path) is .Some(index) {
+            if slot == .Some(index) { streams.slotted.push(i) } else { streams.omitted = true }
+        } else {
+            streams.shared.push(i)
+        }
+    }
+    streams
 }
 
 priv fn collect_mesh_streams(
     archive: typeo_core.ContainerArchive,
-    scope: DisplayScope,
+    streams: DisplayStreams,
     mut scene: typeo_core.SceneIR,
     mut diag: typeo_core.DiagnosticLog,
 ) {
@@ -577,48 +609,19 @@ priv fn collect_mesh_streams(
         "DisplayLists",
     ]
 
-    // Also sweep config-prefixed DisplayLists / Tessellation streams and headerless SW 2024
-    // `FaceTessellations/*` streams (excluding `FaceTessellations/Directory`).
-    let omitted = false
-    let shared: Vec<u64> = []
-    let slotted: Vec<u64> = []
+    if streams.slotted.is_empty() && !streams.allow_shared { return }
     let entries = archive.entries_view()
-    for i in 0..entries.len() {
-        let entry = entries[i]
-        let is_face_tess_child = (typeo_core.str_starts_with_ascii_ci(entry.path, "facetessellations/")
-            || typeo_core.str_contains_ascii_ci(entry.path, "/facetessellations/"))
-            && !typeo_core.str_ends_with_ascii_ci(entry.path, "/directory")
-        if !(is_face_tess_child
-            || typeo_core.str_ends_with_ascii_ci(entry.path, "facetessellations")
-            || typeo_core.str_contains_ascii_ci(entry.path, "displaylists")
-            || typeo_core.str_ends_with_ascii_ci(entry.path, "tessellation")) {
-            continue
-        }
-        if scope is .Active { slot } && parse_config_index_from_path(entry.path) is .Some(index) {
-            if slot != .Some(index) {
-                omitted = true
-                continue
-            }
-            slotted.push(i)
-        } else {
-            shared.push(i)
-        }
-    }
-    if slotted.is_empty() {
+    if streams.slotted.is_empty() {
         for p in priority_paths {
             collect_mesh_stream(archive, p, mut visited_streams, mut scratch, mut scene, mut diag)
         }
-    } else if !shared.is_empty() {
-        diag.warn("sw.tess_mixed_displays", "using the active configuration's display without potentially overlapping shared streams")
     }
-    let selected = if slotted.is_empty() { move shared } else { move slotted }
+    let selected = if streams.slotted.is_empty() { streams.shared.view_of() } else { streams.slotted.view_of() }
     for i in selected {
-        collect_mesh_stream(archive, entries[i].path, mut visited_streams, mut scratch, mut scene, mut diag)
-    }
-    if omitted && scope is .Active { slot: .None } {
-        diag.warn("sw.tess_configuration_mismatch", "omitted configuration-specific displays because the active slot is unknown")
-    } else if omitted && scene.meshes.is_empty() {
-        diag.warn("sw.tess_configuration_omitted", "only inactive configurations had saved displays")
+        let path = entries[i].path
+        if !(is_face_cache_child(path) && typeo_core.str_ends_with_ascii_ci(path, "/directory")) {
+            collect_mesh_stream(archive, path, mut visited_streams, mut scratch, mut scene, mut diag)
+        }
     }
 }
 
@@ -685,7 +688,8 @@ pub fn build_scene(
     mut diag: typeo_core.DiagnosticLog,
     require_occurrence_links: bool = false,
 ) -> typeo_core.SceneIR {
-    build_selected_scene(archive, materials, tree_opt, root_name, mut diag, require_occurrence_links, .All)
+    build_selected_scene(archive, materials, tree_opt, root_name, mut diag, require_occurrence_links, .All,
+        typeo_core.SwFileKind.from_path(root_name))
 }
 
 priv fn build_selected_scene(
@@ -696,24 +700,38 @@ priv fn build_selected_scene(
     mut diag: typeo_core.DiagnosticLog,
     require_occurrence_links: bool,
     scope: DisplayScope,
+    file_kind: typeo_core.SwFileKind,
 ) -> typeo_core.SceneIR {
     let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
     for mat in materials {
         let _ = scene.add_material(mat.clone())
     }
 
+    let streams = display_streams(archive, scope)
+    if !streams.slotted.is_empty() && !streams.shared.is_empty() {
+        diag.warn("sw.tess_mixed_displays", "omitted potentially overlapping shared streams in favor of the selected configuration's display")
+    } else if streams.omitted && scope is .Active { slot: .None, .. } {
+        diag.warn("sw.tess_configuration_mismatch", "omitted configuration-specific displays because the active slot is unknown")
+    } else if streams.slotted.is_empty() && !streams.allow_shared && !streams.shared.is_empty() {
+        diag.warn("sw.tess_configuration_mismatch", "shared display is not verified for the requested configuration")
+    }
+
     if tree_opt is .Some(tree) {
-        let (child_roots, occurrences, linked) = build_assembly_cache(archive, tree, mut scene, mut diag)
+        let (child_roots, occurrences, linked) = build_assembly_cache(archive, tree, streams, mut scene, mut diag)
         let unplaced: Vec<u32> = []
         if !linked {
             if require_occurrence_links {
                 diag.error("sw.tess_occurrence_links_required", "no numbered occurrence links in the display cache")
                 return scene
             }
-            collect_mesh_streams(archive, scope, mut scene, mut diag)
-            unplaced = attach_named_meshes(tree, occurrences.view_of(), mut scene, mut diag)
-            if !unplaced.is_empty() {
-                diag.warn("sw.tess_unplaced", "${unplaced.len()} cached mesh(es) have no component association; retaining local coordinates on the assembly root")
+            if !streams.slotted.is_empty() {
+                diag.warn("sw.tess_unplaced", "omitted the selected assembly display without reliable occurrence links")
+            } else {
+                collect_mesh_streams(archive, streams, mut scene, mut diag)
+                unplaced = attach_named_meshes(tree, occurrences.view_of(), mut scene, mut diag)
+                if !unplaced.is_empty() {
+                    diag.warn("sw.tess_unplaced", "${unplaced.len()} cached mesh(es) have no component association; retaining local coordinates on the assembly root")
+                }
             }
         }
         if linked || !scene.meshes.is_empty() { report_missing_displays(tree, occurrences.view_of(), scene, mut diag) }
@@ -726,11 +744,14 @@ priv fn build_selected_scene(
         let top_id = scene.add_node(move top)
         scene.add_root(top_id)
     } else {
-        collect_mesh_streams(archive, scope, mut scene, mut diag)
+        collect_mesh_streams(archive, streams, mut scene, mut diag)
+    }
+    if streams.omitted && streams.slotted.is_empty() && scene.meshes.is_empty() && scope is .Active { slot: .Some(_), .. } {
+        diag.warn("sw.tess_configuration_omitted", "only inactive configurations had saved displays")
     }
     if tree_opt is .None && !scene.meshes.is_empty() {
         let display = archive.get_bytes_ci("Contents/DisplayLists") ?? b""
-        if typeo_core.SwFileKind.from_path(root_name) is .Assembly || archive.contains_ci("FaceTessellations/Directory")
+        if file_kind is .Assembly || archive.contains_ci("FaceTessellations/Directory")
             || display.find(0u64, display.len(), TESS_SHD_CLASS) < display.len() {
             diag.warn("sw.tess_unplaced", "cached assembly lacks an occurrence hierarchy; retaining local coordinates only")
         }

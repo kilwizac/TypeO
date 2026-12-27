@@ -971,6 +971,10 @@ pub fn run_thumb(
         typeo_container.StreamFilter.Thumbnail,
         typeo_sw.ParseOptions { need_thumbnail: true, need_bom: false, need_parasolid: false, need_scene: false },
     ) else { return 1u8 }
+    if loaded.doc.diagnostics.has_errors() {
+        emit_diagnostics_stderr(loaded.doc.diagnostics)
+        return 1u8
+    }
     let thumb = if model_view is .Some(index) {
         let .Some(chosen) = typeo_sw.model_view_thumbnail(loaded.archive, loaded.doc.model_views.view_of(), index) else {
             std.sys.Stdio.eprintln("typeo thumb: no valid saved PNG for model view $index; use inspect to list available views")

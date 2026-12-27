@@ -372,13 +372,28 @@ pub fn extract_thumbnail(
 
 priv fn extract_selected_thumbnail(
     archive: typeo_core.ContainerArchive, slot: Option<u32>, mut diag: typeo_core.DiagnosticLog, allow_sheet_fallback: bool,
+    allow_document_fallback: bool = true,
 ) -> Option<typeo_core.Thumbnail> {
-    let candidates: Vec<str> = []
     if slot is .Some(index) {
-        candidates.push("Config-${index}-PreviewPNG")
-        candidates.push("Contents/Config-${index}-PreviewPNG")
+        for path in ["Config-${index}-PreviewPNG", "Contents/Config-${index}-PreviewPNG"] {
+            if archive.get_bytes_ci(path) is .Some(raw) {
+                if slice_embedded_png(raw, path, mut diag) is .Some(png_bytes) {
+                    return .Some(typeo_core.Thumbnail { format: .Png, bytes: move png_bytes })
+                }
+            }
+        }
+        for entry in archive.entries_view() {
+            if !typeo_core.str_ends_with_ascii_ci(entry.path, "previewpng")
+                || parse_config_index_from_path(entry.path) != slot { continue }
+            if archive.get_bytes(entry.path) is .Some(raw) {
+                if slice_embedded_png(raw, entry.path, mut diag) is .Some(png_bytes) {
+                    return .Some(typeo_core.Thumbnail { format: .Png, bytes: move png_bytes })
+                }
+            }
+        }
     }
-    candidates.push("PreviewPNG")
+    if !allow_document_fallback { return .None }
+    let candidates: Vec<str> = ["PreviewPNG"]
     if allow_sheet_fallback { candidates.push("Images/Sheet_0") }
     for path in candidates {
         if archive.get_bytes_ci(path) is .Some(raw) {
@@ -389,9 +404,8 @@ priv fn extract_selected_thumbnail(
     }
 
     for entry in archive.entries_view() {
-        if typeo_core.ascii_lower(entry.path).ends_with("previewpng") {
-            if typeo_core.str_contains_ascii_ci(entry.path, "config-")
-                && (slot.is_none() || parse_config_index_from_path(entry.path) != slot) { continue }
+        if typeo_core.str_ends_with_ascii_ci(entry.path, "previewpng") {
+            if typeo_core.str_contains_ascii_ci(entry.path, "config-") { continue }
             if archive.get_bytes(entry.path) is .Some(raw) {
                 if slice_embedded_png(raw, entry.path, mut diag) is .Some(png_bytes) {
                     return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Png, bytes: move png_bytes })
@@ -1025,6 +1039,7 @@ priv fn discover_configuration_slots(
     comp_configs: [(u32, str)],
     info_config_name: Option<str>,
     mut diag: typeo_core.DiagnosticLog,
+    tree_config_name: Option<str> = .None,
 ) -> (Vec<ConfigInfo>, Vec<typeo_core.CustomProperty>, Option<str>, Option<u32>) {
     let indices: Vec<u32> = []
     let names: std.SecureMap<u32, str> = config_slot_map()
@@ -1063,6 +1078,8 @@ priv fn discover_configuration_slots(
     let configs: Vec<ConfigInfo> = []
     let all_cfg_props: Vec<typeo_core.CustomProperty> = []
     let cfg_text_left = 33_554_432u64
+    let tree_slot: Option<u32> = .None
+    let tree_name_ambiguous = false
 
     for idx in indices {
         let resolved = names.get_cloned(idx) ?? ""
@@ -1094,6 +1111,10 @@ priv fn discover_configuration_slots(
         } else {
             []
         }
+        if !resolved.is_empty() && tree_config_name is .Some(name) && resolved == name {
+            if tree_slot.is_some() { tree_name_ambiguous = true }
+            tree_slot = .Some(idx)
+        }
         // 4. From ISolidWorksInformation.xml for config 0
         if resolved.is_empty() && idx == 0u32 && indices.len() == 1u64 {
             if info_config_name is .Some(nm) {
@@ -1123,6 +1144,9 @@ priv fn discover_configuration_slots(
         configs.push(ConfigInfo { index: idx, name: move resolved, source_index: src_idx })
     }
 
+    if tree_config_name is .Some(name) {
+        return (move configs, move all_cfg_props, .Some(name.clone()), if tree_name_ambiguous { .None } else { tree_slot })
+    }
     for h in headers {
         if h.active {
             return (move configs, move all_cfg_props, .Some(h.name.clone()), .Some(h.index))

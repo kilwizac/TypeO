@@ -107,12 +107,18 @@ priv struct SwModelRecord {
     id: str
     node_id: u32
     file_ref: str
-    config_id: u32
+    config_id: Option<u32>
     config_name: str
     last_modified_stamp: Option<u32>
     most_recent: bool
     has_refs: bool
     has_assembly_features: bool
+}
+
+@derive(Copy)
+priv struct AssemblyDisplaySelection {
+    slot: Option<u32> = .None
+    saved_active: bool = false
 }
 
 /// Recursively expands `<swReference>` children of `model_node_id` into `tree.instances`,
@@ -294,6 +300,14 @@ pub fn parse_comp_instance_tree(
     mut diag: typeo_core.DiagnosticLog,
     config_name: Option<str> = .None,
 ) -> Option<AssemblyTree> {
+    let display = AssemblyDisplaySelection {}
+    parse_comp_instance_tree_with_display(bytes, config_index, mut diag, config_name, mut display)
+}
+
+priv fn parse_comp_instance_tree_with_display(
+    bytes: [u8], config_index: Option<u32>, mut diag: typeo_core.DiagnosticLog,
+    config_name: Option<str>, mut display: AssemblyDisplaySelection,
+) -> Option<AssemblyTree> {
     let doc: XmlDoc = try {
         parse_xml("swXmlContents/COMPINSTANCETREE", bytes)?
     } catch {
@@ -339,13 +353,10 @@ pub fn parse_comp_instance_tree(
         let .Some(mnode) = doc.node_view(mid) else { continue }
         let id = if mnode.attr_local_ci("id") is .Some(v) { v.to_owned() } else { "" }
         let file_ref = if mnode.attr_local_ci("swfileref") is .Some(v) { v.to_owned() } else { "" }
-        let cfg_id: u32 = if mnode.attr_local_ci("swconfigurationid") is .Some(v) {
-            try { std.num.parse_u32(v.to_owned())? } catch {
-                std.Malformed { .. } => 0u32,
-                std.Overflow => 0u32,
-            }
+        let cfg_id: Option<u32> = if mnode.attr_local_ci("swconfigurationid") is .Some(v) {
+            try { .Some(std.num.parse_u32(v)?) } catch { std.Malformed { .. } | std.Overflow => .None }
         } else {
-            0u32
+            .None
         }
         let cfg_name = if mnode.attr_local_ci("swconfigurationname") is .Some(v) { v.to_owned() } else { "" }
         let stamp: Option<u32> = if mnode.attr_local_ci("swlastmodifiedstamp") is .Some(v) {
@@ -380,6 +391,8 @@ pub fn parse_comp_instance_tree(
     }
 
     let chosen: Option<u64> = .None
+    let saved_active: Option<u64> = .None
+    let active_count = 0u64
     let explicit = config_index is .Some(_) || config_name is .Some(_)
     let declarations = doc.find_all_local_ci("swconfiguration")
     let declared = Vec.filled(models.len(), false)
@@ -392,15 +405,17 @@ pub fn parse_comp_instance_tree(
         let name = if cnode.attr_local_ci("swname") is .Some(v) && !v.is_empty() {
             v.to_owned()
         } else if index is .Some(i) { models[i].config_name.clone() } else { "" }
-        let slot: Option<u32> = if cnode.attr_local_ci("swid") is .Some(v) {
+        let explicit_slot = cnode.attr_local_ci("swid")
+        let slot: Option<u32> = if explicit_slot is .Some(v) {
             try { .Some(std.num.parse_u32(v)?) } catch { std.Malformed { .. } | std.Overflow => .None }
-        } else if index is .Some(i) { .Some(models[i].config_id) } else { .None }
+        } else if index is .Some(i) { models[i].config_id } else { .None }
+        let most_recent = cnode.attr_local_ci("swmostrecentconfiguration") is .Some(v) && parse_sw_bool(v)
         let selected = if config_name is .Some(wanted) {
             !wanted.is_empty() && wanted == name
         } else if config_index is .Some(wanted) {
             slot == .Some(wanted)
         } else {
-            cnode.attr_local_ci("swmostrecentconfiguration") is .Some(v) && parse_sw_bool(v)
+            most_recent
         }
         let .Some(idx) = index else {
             if !selected { continue }
@@ -412,7 +427,7 @@ pub fn parse_comp_instance_tree(
             diag.error("sw.ambiguous_configuration", "the selected configuration is not a root assembly model")
             return .None
         }
-        let .Some(id) = slot else {
+        if explicit_slot.is_some() && slot.is_none() {
             diag.error("sw.assembly_configuration_missing", "invalid root configuration ID")
             return .None
         }
@@ -421,10 +436,14 @@ pub fn parse_comp_instance_tree(
             return .None
         }
         declared[idx] = true
+        if most_recent {
+            saved_active = .Some(idx)
+            active_count += 1u64
+        }
         stale[idx] = cnode.attr_local_ci("swconfigurationneedsupdate") is .Some(v) && parse_sw_bool(v)
-        if !name.is_empty() { tree.top_configs.push((id, name.clone())) }
+        if slot is .Some(id) && !name.is_empty() { tree.top_configs.push((id, name.clone())) }
         models[idx].config_name = move name
-        models[idx].config_id = id
+        models[idx].config_id = slot
         if selected { chosen = .Some(idx) }
     }
     if chosen is .None && (!explicit || declarations.is_empty()) {
@@ -432,14 +451,18 @@ pub fn parse_comp_instance_tree(
         let several = false
         for i in 0..models.len() {
             if !top_file_id.is_empty() && models[i].file_ref != top_file_id { continue }
-            if declarations.is_empty() && !models[i].config_name.is_empty() {
-                tree.top_configs.push((models[i].config_id, models[i].config_name.clone()))
+            if declarations.is_empty() && models[i].most_recent {
+                saved_active = .Some(i)
+                active_count += 1u64
+            }
+            if declarations.is_empty() && !models[i].config_name.is_empty() && models[i].config_id is .Some(id) {
+                tree.top_configs.push((id, models[i].config_name.clone()))
             }
             if !declarations.is_empty() && !declared[i] { continue }
             let selected = if config_name is .Some(name) {
                 !name.is_empty() && models[i].config_name == name
             } else if config_index is .Some(idx) {
-                models[i].config_id == idx
+                models[i].config_id == .Some(idx)
             } else {
                 models[i].most_recent
             }
@@ -478,7 +501,9 @@ pub fn parse_comp_instance_tree(
         if models[ci].has_assembly_features {
             diag.warn("sw.assembly_features", "assembly-level features are not present in referenced part files")
         }
-        tree.active_config_id = models[ci].config_id
+        tree.active_config_id = models[ci].config_id ?? 0u32
+        display.slot = models[ci].config_id
+        display.saved_active = active_count == 1u64 && saved_active == .Some(ci)
         tree.active_config_name = models[ci].config_name.clone()
         let ancestors: Vec<str> = [models[ci].id.clone()]
         let text_budget = MAX_ASSEMBLY_TEXT

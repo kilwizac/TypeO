@@ -395,6 +395,7 @@ priv fn link_inline_tessellation(
 priv fn build_assembly_cache(
     archive: typeo_core.ContainerArchive,
     tree: AssemblyTree,
+    streams: DisplayStreams,
     mut scene: typeo_core.SceneIR,
     mut diag: typeo_core.DiagnosticLog,
 ) -> (Vec<u32>, Vec<TessOccurrence>, bool) {
@@ -410,9 +411,17 @@ priv fn build_assembly_cache(
     if index.invalid {
         diag.warn("sw.tess_occurrence_tree_invalid", "duplicate, cyclic, missing or over-limit assembly occurrences cannot be placed uniquely")
     }
-    let display = archive.get_bytes_ci("Contents/DisplayLists") ?? b""
+    let scoped = !streams.slotted.is_empty()
+    let display_path = if scoped {
+        if streams.slotted.len() != 1u64 { return (move roots, move index.occurrences, false) }
+        archive.entries_view()[streams.slotted[0]].path.clone()
+    } else {
+        if !streams.allow_shared { return (move roots, move index.occurrences, false) }
+        "Contents/DisplayLists"
+    }
+    let display = archive.get_bytes_ci(display_path) ?? b""
     let records = tess_display_records(display, mut diag)
-    let linked = if archive.get_bytes_ci("FaceTessellations/Directory") is .Some(dir) {
+    let linked = if !scoped && archive.get_bytes_ci("FaceTessellations/Directory") is .Some(dir) {
         if dir.len() >= 4u64 && std.bytes.load_u32_le(dir, 0u64) == 2u32 {
             link_indexed_tessellation(archive, dir, records.view_of(), tree, index, mut scene, mut diag)
             true

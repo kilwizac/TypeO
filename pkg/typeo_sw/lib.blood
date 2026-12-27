@@ -78,11 +78,14 @@ pub fn parse_document_with_options(
     }
 
     // 2. Parse assembly hierarchy (`swXmlContents/COMPINSTANCETREE`) if present
+    let display = AssemblyDisplaySelection {}
     let tree_opt: Option<AssemblyTree> = if archive.get_bytes_ci("swXmlContents/COMPINSTANCETREE") is .Some(comp_bytes) {
-        parse_comp_instance_tree(comp_bytes, .None, mut diag, options.assembly_configuration)
+        parse_comp_instance_tree_with_display(comp_bytes, .None, mut diag, options.assembly_configuration, mut display)
     } else {
         .None
     }
+    let display_selection_failed = file_kind is .Assembly && options.assembly_configuration.is_some() && tree_opt.is_none()
+    let allow_shared_display = options.assembly_configuration.is_none() || display.saved_active
 
     // 3. Discover configurations & merge config-level XML + OLE properties
     let comp_configs: Vec<(u32, str)> = if tree_opt is .Some(tree) {
@@ -90,21 +93,27 @@ pub fn parse_document_with_options(
     } else {
         []
     }
+    let tree_config_name: Option<str> = if tree_opt is .Some(tree) && !tree.active_config_name.is_empty() {
+        .Some(tree.active_config_name.clone())
+    } else { .None }
     let (configs, cfg_props, active_cfg, active_slot): (Vec<ConfigInfo>, Vec<typeo_core.CustomProperty>, Option<str>, Option<u32>) = if file_kind is .Drawing {
         ([], [], .None, .Some(0u32))
     } else {
-        discover_configuration_slots(archive, comp_configs.view_of(), info_cfg_name, mut diag)
+        discover_configuration_slots(archive, comp_configs.view_of(), info_cfg_name, mut diag, tree_config_name)
     }
     for cfg in configs {
         meta.configurations.push(cfg.name.clone())
-    }
-    meta.active_configuration = active_cfg
-    if tree_opt is .Some(tree) {
-        active_slot = .Some(tree.active_config_id)
-        if !tree.active_config_name.is_empty() {
-            meta.active_configuration = .Some(tree.active_config_name.clone())
+        if display.slot == .Some(cfg.index) {
+            if tree_config_name is .Some(name) && name != cfg.name {
+                diag.error("sw.configuration_conflict", "assembly configuration '$name' uses slot ${cfg.index} assigned to '${cfg.name}'")
+                display_selection_failed = true
+            } else {
+                active_cfg = .Some(cfg.name.clone())
+            }
         }
     }
+    meta.active_configuration = active_cfg
+    if display.slot.is_some() { active_slot = display.slot }
     for p in move cfg_props {
         meta.custom_properties.push(move p)
     }
@@ -131,11 +140,11 @@ pub fn parse_document_with_options(
     } else { [] }
 
     // 4. Extract preview thumbnail (with wrapper-byte PNG scan)
-    let thumbnail: Option<typeo_core.Thumbnail> = if options.need_thumbnail {
+    let thumbnail: Option<typeo_core.Thumbnail> = if options.need_thumbnail && !display_selection_failed {
         let thumb_opt: Option<typeo_core.Thumbnail> = if drawing_thumbnail(archive, sheets.view_of(), .None) is .Some(preview) {
             .Some(move preview)
         } else {
-            extract_selected_thumbnail(archive, active_slot, mut diag, !(file_kind is .Drawing))
+            extract_selected_thumbnail(archive, active_slot, mut diag, !(file_kind is .Drawing), allow_shared_display)
         }
         if thumb_opt is .Some(thumb) {
             meta.has_thumbnail = true
@@ -176,7 +185,7 @@ pub fn parse_document_with_options(
     }
 
     // 7. Decode cached tessellations & assemble SceneIR
-    let scene: typeo_core.SceneIR = if options.need_scene && !(file_kind is .Drawing) {
+    let scene: typeo_core.SceneIR = if options.need_scene && !display_selection_failed && !(file_kind is .Drawing) {
         if tree_view is .Some(tree) {
             let missing = 0u64
             for inst in tree.instances {
@@ -186,11 +195,11 @@ pub fn parse_document_with_options(
                 diag.error("sw.tess_missing_placement", "$missing unsuppressed component(s) lack a valid saved placement")
             }
         }
-        let scope = DisplayScope.Active { slot: active_slot }
+        let scope = DisplayScope.Active { slot: active_slot, allow_shared: allow_shared_display }
         if meta.active_material_index is .Some(i) {
-            build_selected_scene(archive, meta.materials.view_of()[i..i + 1u64], tree_view, doc_name, mut diag, false, scope)
+            build_selected_scene(archive, meta.materials.view_of()[i..i + 1u64], tree_view, doc_name, mut diag, false, scope, file_kind)
         } else {
-            build_selected_scene(archive, [], tree_view, doc_name, mut diag, false, scope)
+            build_selected_scene(archive, [], tree_view, doc_name, mut diag, false, scope, file_kind)
         }
     } else {
         typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
