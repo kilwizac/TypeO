@@ -1,0 +1,76 @@
+namespace typeo
+
+priv fn loose_pin() -> Vec<u8> {
+    let xt = e2e_build_xt_box_at(0.0f64)
+    let before = std.bytes.Writer.new()
+    before.push_u64_be(1.0e-7f64.to_bits())
+    let old = before.into_vec()
+    let pos = xt.view_of().find(e2e_xt_new().w.len(), xt.len(), old.view_of())
+    assert pos < xt.len()
+    let after = std.bytes.Writer.new()
+    after.push_u64_be(0.000125f64.to_bits())
+    let changed = after.into_vec()
+    for i in 0..8u64 { xt[pos + i] = changed[i] }
+    e2e_build_part(["Short"], [("Contents/Config-0-Partition", move xt)])
+}
+
+test "STEP preflight distinguishes the decoded source peak from the uncertainty actually encoded" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", loose_pin())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        let cmd = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--max-source-tolerance", "0.125", "--json"])?
+        assert dispatch_command(move cmd) == 0u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.ready && report.parts.len() == 1u64 && report.part_instances == 2u64
+        assert report.max_source_tolerance_mm == .Some(0.125f64)
+        assert report.parts[0].max_source_tolerance_mm == report.max_source_tolerance_mm
+        assert report.step_uncertainty_mm == .Some(0.005f64)
+        assert has_code(report, "step.loose_topology")
+        let run = cli.parse<TypeoCmd>(["convert", "Cell.SLDASM", "--to", "step", "-o", "out.step"])?
+        assert dispatch_command(move run) == 0u8
+        let text = std.sys.Fs.read_text("out.step")?
+        assert text.len() == report.step_bytes && text.contains("LENGTH_MEASURE(0.005)")
+    }
+}
+
+test "the source tolerance limit blocks loose parts before scaling and preserves existing output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", loose_pin())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        let check = cli.parse<TypeoCmd>(["check", "Pin.SLDPRT", "--max-source-tolerance", "0.01", "--json"])?
+        assert dispatch_command(move check) == 1u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !report.ready && report.step_bytes == 0u64 && report.step_uncertainty_mm is .None
+        assert report.max_source_tolerance_mm == .Some(0.125f64)
+        assert has_code(report, "step.source_tolerance_exceeded")
+        std.sys.Fs.write("out.step", b"prior")?
+        for name in ["Pin.SLDPRT", "Cell.SLDASM"] {
+            let cmd = cli.parse<TypeoCmd>(["convert", name.clone(), "--to", "ap214", "--max-source-tolerance", "0.01", "--scale", "0.001", "-o", "out.step"])?
+            assert dispatch_command(move cmd) == 1u8
+            assert std.sys.Fs.read_text("out.step")? == "prior"
+        }
+        let invalid = cli.parse<TypeoCmd>(["check", "Pin.SLDPRT", "--max-source-tolerance", "0"])?
+        assert dispatch_command(move invalid) == 2u8
+        let unrelated = cli.parse<TypeoCmd>(["convert", "Pin.SLDPRT", "--to", "glb", "-o", "scene.glb", "--max-source-tolerance", "0.1"])?
+        assert dispatch_command(move unrelated) == 2u8
+        assert !std.sys.Fs.exists("scene.glb")?
+    }
+}
+
+test "decoded tolerance units and small feature uncertainty are independent of STEP encoding scale" {
+    let model = typeo_core.BRepModel.new(false)
+    let _ = model.add_vertex(typeo_core.Vertex { point: typeo_core.VEC3_ZERO, tolerance: 0.000125f64 })
+    assert max_topology_tolerance_mm(model) == .Some(0.125f64)
+    model.vertices[0].tolerance = -1.0f64
+    assert max_topology_tolerance_mm(model) is .None
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", loose_pin())?
+        let path = std.path.OsPath.from_str("Pin.SLDPRT")
+        let report = StepReport { file_path: "Pin.SLDPRT" }
+        let opts = ExchangeSelection { max_source_tolerance: .Some(0.125f64) }
+        let result = prepare_step(path, opts, typeo_export.StepOptions {}, 0.01f64, mut report)
+        assert result is .Some(text) && text.contains("LENGTH_MEASURE(0.00125)")
+        assert report.parts[0].max_source_tolerance_mm == .Some(0.125f64)
+        assert report.step_uncertainty_mm == .Some(0.00125f64)
+    }
+}

@@ -1,0 +1,221 @@
+namespace typeo_sw
+
+priv struct BendPlanes {
+    normals: Vec<typeo_core.Vec3> = []
+    external: u64 = std.u64.MAX
+}
+
+priv fn bend_planes(data: [u8], end: u64, port: typeo_core.Vec3, axis: typeo_core.Vec3) -> Option<BendPlanes> {
+    let begin = mfc_class_body(data, b"sgExtEnt_c")?
+    let edge = mfc_class_body(data, b"moCompEdge_c")?
+    let face = mfc_class_body(data, b"moCompFace_c")?
+    if begin >= edge || edge >= face || face >= end || end - begin > 131072u64 { return .None }
+    let result = BendPlanes {}
+    let at = edge
+    while at < end {
+        let name = data.find(at, end, b"\x00\x01\xff\xfe\xff")
+        if name >= end { break }
+        if name < at + 136u64 || result.normals.len() >= 32u64 { return .None }
+        let r = std.bytes.Reader.new(data[name - 136u64..end])
+        let origin = bend_vector(mut r)?.scale(1000.0f64)
+        let x = bend_vector(mut r)?
+        let y = bend_vector(mut r)?
+        if (x.norm() - 1.0f64).abs() > 1.0e-10f64 || (y.norm() - 1.0f64).abs() > 1.0e-10f64
+            || x.dot(y).abs() > 1.0e-10f64 { return .None }
+        let normal = x.cross(y).normalize()?
+        r.skip(66u64)?
+        if read_mfc_string(mut r)?.is_empty() || r.u64_le()? != 0u64 { return .None }
+        let external = r.u8()?
+        if external == 1u8 {
+            if result.external != std.u64.MAX || face <= at || face > name - 136u64
+                || normal.cross(axis).norm() > 1.0e-10f64 || port.sub(origin).dot(normal).abs() > BEND_EPS_MM
+                || !bend_vector(mut r)?.scale(1000.0f64).approx_eq(port, BEND_EPS_MM) { return .None }
+            result.external = result.normals.len()
+        } else if external != 0u8 || origin.norm() > BEND_EPS_MM { return .None }
+        result.normals.push(normal)
+        at = name - 136u64 + r.pos()
+    }
+    if result.external == std.u64.MAX { return .None }
+    .Some(move result)
+}
+
+priv struct BendDimension {
+    name: str
+    value: f64
+    reference: bool
+    driven: bool
+    inactive: bool
+}
+
+priv fn bend_dimension(
+    mut r: std.bytes.Reader, mut parameter: u16, relation: LengthRelation, kind: u32,
+) -> Option<BendDimension> {
+    if r.u32_le()? != 0u32 { return .None }
+    let tag = r.u16_le()?
+    if parameter == 0u16 {
+        if tag < 0x8001u16 || tag == 0xFFFFu16 { return .None }
+        parameter = tag
+    }
+    let reference = tag != parameter
+    let (name, value) = if reference {
+        if tag != (parameter & 0x7FFFu16) + 1u16 { return .None }
+        r.skip(20u64)?
+        (relation.target.clone(), relation.saved)
+    } else {
+        let pair = length_parameter(mut r)?
+        r.skip(21u64)?
+        move pair
+    }
+    let driven = r.u16_le()?
+    if driven > 1u16 || r.u32_le()? != kind { return .None }
+    let role = r.u16_le()?
+    let inactive = r.u16_le()?
+    if inactive > 1u16 || role < 2u16 || role > 3u16 || (inactive == 0u16 && role != 2u16 + driven)
+        || (reference && (inactive != 0u16 || driven != 0u16)) || r.u16_le()? != 0u16 { return .None }
+    let transform = r.u16_le()?
+    if transform == 1u16 {
+        if kind == 1u32 && inactive == 0u16 { return .None }
+        r.skip(120u64)?
+    } else if transform != 0u16 { return .None }
+    .Some(BendDimension { name: move name, value, reference, driven: driven == 1u16, inactive: inactive == 1u16 })
+}
+
+priv fn bend_radii(
+    mut r: std.bytes.Reader, mut parameter: u16, relation: LengthRelation, ids: BendHandles, bend: SavedBend,
+    doc: XmlDoc, sketch: u32,
+) -> Option<u64> {
+    let count = r.u16_le()?.to_u64()
+    if count == 0u64 || count > 64u64 { return .None }
+    let active = 0u64
+    for i in 0..count {
+        if i == 0u64 { read_mfc_class(mut r, b"sgCircleDim")? }
+        else if r.u16_le()? < 0x8001u16 { return .None }
+        let d = bend_dimension(mut r, mut parameter, relation, 3u32)?
+        if d.reference || point_handle(mut r, ids.arc_tag)? != ids.arc { return .None }
+        if i == 0u64 { read_mfc_class(mut r, b"sgEntHandle")? }
+        else if r.u16_le()? < 0x8001u16 { return .None }
+        r.skip(46u64)?
+        if d.inactive { continue }
+        if !d.driven || active != 0u64 || (d.value - bend.fixed_join.sub(bend.center).norm()).abs() > BEND_EPS_MM
+            || (d.value - sketch_dimension(doc, sketch, d.name, true)?).abs() > bend.rounding_mm { return .None }
+        active += 1u64
+    }
+    .Some(active)
+}
+
+priv fn bend_constraint(mut r: std.bytes.Reader, kind: u32) -> Option<()> {
+    if r.u32_le()? != kind || r.u16_le()? != 2u16 || r.u32_le()? != 0u32 || r.u32_le()? != 0xFFFEu32 {
+        return .None
+    }
+    .Some(())
+}
+
+priv fn bend_anchors(
+    mut r: std.bytes.Reader, ids: BendHandles, axis: typeo_core.Vec3, plane_tag: u16, external: u64,
+) -> Option<()> {
+    if r.u32_le()? != 0u32 || r.u16_le()? != 2u16 || r.u64_le()? != 0u64 || r.u32_le()? != std.u32.MAX
+        || r.u64_le()? != 0u64 || r.u64_le()? != 0u64 { return .None }
+    let along = if axis.cross(typeo_core.VEC3_X).norm() < 1.0e-10f64 { 64u32 }
+        else if axis.cross(typeo_core.VEC3_Y).norm() < 1.0e-10f64 { 65u32 }
+        else if axis.cross(typeo_core.VEC3_Z).norm() < 1.0e-10f64 { 50u32 }
+        else { return .None }
+    for line in [ids.fixed_line, ids.measured_line] {
+        bend_constraint(mut r, along)?
+        if point_handle(mut r, ids.line_tag)? != line { return .None }
+        r.skip(if line == ids.fixed_line { 28u64 } else { 30u64 })?
+    }
+    for line in [ids.fixed_line, ids.measured_line] {
+        bend_constraint(mut r, 6u32)?
+        if point_handle(mut r, ids.arc_tag)? != ids.arc || point_handle(mut r, ids.line_tag)? != line { return .None }
+        r.skip(68u64)?
+    }
+    bend_constraint(mut r, 9u32)?
+    if point_handle(mut r, plane_tag)? != external || point_handle(mut r, ids.point_tag)? != ids.port { return .None }
+    r.skip(68u64)?
+    bend_constraint(mut r, 10u32)?
+    if point_handle(mut r, ids.arc_tag)? != 1u64 - ids.arc || point_handle(mut r, ids.point_tag)? != ids.port { return .None }
+    r.skip(52u64)?
+    .Some(())
+}
+
+priv fn constrained_bend_input(
+    data: [u8], ids: BendHandles, bend: SavedBend, relation: LengthRelation, doc: XmlDoc, sketch: u32,
+) -> Option<f64> {
+    let start = mfc_class_body(data, b"sgCircleDim")?
+    let end = mfc_class_body(data, b"moDisplayDistanceDim_c")?
+    let first_plane = mfc_class_body(data, b"sgPoint3DPlaneDist")?
+    let prefix = 8u64 + b"sgCircleDim".len()
+    if start < prefix || first_plane <= start || end <= first_plane || end - start > 131072u64 { return .None }
+    let axis = bend.measured_join.sub(bend.measured_port).normalize()?
+    let planes = bend_planes(data, start - prefix, bend.measured_port, axis)?
+    let raw = data[start - prefix..end]
+    let r = std.bytes.Reader.new(raw)
+    let parameter = 0u16
+    let radii = bend_radii(mut r, mut parameter, relation, ids, bend, doc, sketch)?
+    let count = r.u16_le()?.to_u64()
+    if count < 5u64 || count > 256u64 { return .None }
+    let names: Vec<str> = []
+    let fixed: Vec<typeo_core.Vec3> = []
+    let plane_tag = 0u16
+    let target = false
+    let input: Option<f64> = .None
+    for i in 0..count {
+        if r.remaining() < 2u64 { return .None }
+        let inline_plane = r.pos() + start - prefix + 6u64 + b"sgPoint3DPlaneDist".len() == first_plane
+        if i == 0u64 { read_mfc_class(mut r, b"sgPntPntDist")? }
+        else if inline_plane { read_mfc_class(mut r, b"sgPoint3DPlaneDist")? }
+        else if std.bytes.load_u16_le(raw, r.pos()) == 0xFFFFu16 { read_mfc_class(mut r, b"sgPntLineDist")? }
+        else if r.u16_le()? < 0x8001u16 { return .None }
+        let d = bend_dimension(mut r, mut parameter, relation, 1u32)?
+        let first = if i == 0u64 {
+            read_mfc_class(mut r, b"sgPointHandle")?
+            ids.point_tag
+        } else { r.u16_le()? }
+        let point = handle_index(mut r)?
+        let second = if inline_plane {
+            read_mfc_class(mut r, b"sg3DPlaneHandle")?
+            0u16
+        } else { r.u16_le()? }
+        let index = handle_index(mut r)?
+        if r.u16_le()? != 1u16 { return .None }
+        let subtype = r.u16_le()?
+        if subtype < 1u16 || subtype > 3u16 || r.u16_le()? != 1u16 { return .None }
+        r.skip(28u64)?
+        if d.inactive { continue }
+        if d.value <= BEND_EPS_MM || first != ids.point_tag || names.contains(d.name) || names.len() >= 5u64
+            || (sketch_dimension(doc, sketch, d.name)? - d.value).abs() > bend.rounding_mm { return .None }
+        names.push(d.name.clone())
+        if d.reference {
+            if target || point != ids.joint || second != ids.point_tag || index != ids.port || subtype != 1u16 { return .None }
+            target = true
+            continue
+        }
+        if second < 0x8001u16 || second == 0xFFFFu16 || second == ids.point_tag || second == ids.arc_tag
+            || second == ids.line_tag || index >= planes.normals.len() || index == planes.external || subtype == 1u16 {
+            return .None
+        }
+        if plane_tag == 0u16 { plane_tag = second }
+        if second != plane_tag { return .None }
+        let normal = planes.normals[index]
+        if d.driven {
+            if input.is_some() || d.name != relation.input || point != ids.port || normal.cross(axis).norm() > 1.0e-10f64
+                || (bend.measured_port.dot(normal).abs() - d.value).abs() > BEND_EPS_MM { return .None }
+            input = .Some(d.value)
+        } else {
+            if point != ids.fixed || fixed.len() >= 3u64 || (bend.fixed_port.dot(normal).abs() - d.value).abs() > BEND_EPS_MM {
+                return .None
+            }
+            for other in fixed { if normal.dot(other).abs() > 1.0e-10f64 { return .None } }
+            fixed.push(normal)
+        }
+    }
+    if !target || fixed.len() != 3u64 || names.len() != 5u64 || doc.children_named(sketch, "Dimension").len() != 5u64 + radii {
+        return .None
+    }
+    bend_anchors(mut r, ids, axis, plane_tag, planes.external)?
+    read_mfc_class(mut r, b"suObList")?
+    if r.u16_le()?.to_u64() != 5u64 + radii { return .None }
+    read_mfc_class(mut r, b"moDisplayDistanceDim_c")?
+    if r.remaining() != 0u64 { return .None }
+    input
+}

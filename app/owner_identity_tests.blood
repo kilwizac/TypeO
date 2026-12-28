@@ -1,0 +1,87 @@
+namespace typeo
+
+test "a virtual occurrence cannot reuse a gap fill from an identically named disk part" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let xml = unstaged_tree("37").replace("<swReference swName='Omitted'",
+            "<swReference swName='Virtual' swID='77' swModelRef='m2' swIsVirtualComponent='YES' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/><swReference swName='Omitted'")
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(xml))?
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let out = std.path.OsPath.from_str("test.glb")
+        assert run_convert(file, .Glb, out, false, .None, .None, ExchangeSelection { fill_missing: true }) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("mesh.unverified_reference")
+        assert !std.sys.Fs.exists("test.glb")?
+    }
+}
+
+test "same-name nested assemblies resolve their own virtual parts before reusing STEP definitions" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let cell = std.path.OsPath.from_str("cad/Cell.SLDASM")
+        let name = "VC~~\\Holder\\Pièce4^Holder.SLDPRT"
+        let xml = exchange_tree(name)
+            .replace("Holder.SLDASM", "left\\Holder.SLDASM")
+            .replace("</swHeader>", "<swFile id='d' swPath='right\\Holder.SLDASM'/></swHeader>")
+            .replace("swReferenceNumber='2' swModelRef='m1'", "swReferenceNumber='2' swModelRef='m4'")
+            .replace("</swModelList>", "<swModel id='m4' swFileRef='d' swConfigurationName='Default'><swReference swName='Pin' swReferenceNumber='4' swID='61' swModelRef='m2' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/></swModel></swModelList>")
+        std.sys.Fs.make_dir_all("cad/left")?
+        std.sys.Fs.make_dir_all("cad/right")?
+        std.sys.Fs.write_os(cell, exchange_assembly(xml))?
+        std.sys.Fs.write("cad/left/Holder.SLDASM", virtual_holder("Pièce4"))?
+        let opts = typeo_export.StepOptions {}
+        let missing = StepReport { file_path: cell.display_safe() }
+        assert prepare_step(cell, ExchangeSelection {}, opts, 1.0f64, mut missing) is .None
+        assert has_code(missing, "assembly.missing_reference")
+        let right = exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(exchange_tree(name))),
+            ("VirtualComp/Pièce4", e2e_build_part(["Short"], [("Contents/Config-0-Partition", e2e_build_xt_box_at(2.0f64))])),
+        ])
+        std.sys.Fs.write("cad/right/Holder.SLDASM", right)?
+        let report = StepReport { file_path: cell.display_safe() }
+        let .Some(step) = prepare_step(cell, ExchangeSelection {}, opts, 1.0f64, mut report) else { assert false; return }
+        assert report.parts.len() == 2u64
+        assert report.parts[0].owner == .Some("cad/left/Holder.SLDASM")
+        assert report.parts[1].owner == .Some("cad/right/Holder.SLDASM")
+        assert step.split("MANIFOLD_SOLID_BREP(").len() == 3u64
+        let top = exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml.replace("Holder\\Pièce4^Holder", "Cell\\Pièce4^Cell"))),
+            ("VirtualComp/Pièce4", exchange_part()),
+        ])
+        std.sys.Fs.write_os(cell, top)?
+        let shared = StepReport { file_path: cell.display_safe() }
+        assert prepare_step(cell, ExchangeSelection { no_local: true }, opts, 1.0f64, mut shared) is .Some(_)
+        assert shared.parts.len() == 1u64 && shared.parts[0].instances == 2u64
+        assert shared.parts[0].owner.is_none()
+    }
+}
+
+priv fn cleaned_display_part(stamp: u8) -> Vec<u8> {
+    let bytes = std.bytes.Writer.new()
+    bytes.push_bytes(e2e_build_part(["Short"], []))
+    let xml = "<data>$REVISION_CONFIG$REVISION_MODEL</data>"
+    e2e_push_modern_chunk(mut bytes, 3u8, "swXmlContents/Features", std.bytes.of_str(xml))
+    let mesh = e2e_build_face_tess("Pin.SLDPRT")
+    let start = mesh.view_of().find(0u64, mesh.len(), b"uoTempFaceTessData_c") + 64u64
+    for i in 0..12u64 { mesh[start + 12u64 + i] = mesh[start + i] }
+    e2e_push_modern_chunk(mut bytes, 3u8, "Contents/DisplayLists", mesh.view_of())
+    e2e_push_modern_chunk(mut bytes, 3u8, "ModelStamps", [8u8, 7u8, 0u8, 0u8, stamp, 0u8, 0u8, 0u8, 39u8, 0u8, 0u8, 0u8])
+    e2e_push_modern_chunk(mut bytes, 3u8, "_DL_VERSION_7000/DLUpdateStamp", [stamp, 0u8, 0u8, 0u8, 0u8, 0u8])
+    bytes.into_vec()
+}
+
+test "gap filling permits exact empty-strip cleanup with matching stamps and preserves the strict warning" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(unstaged_tree("37")))?
+        std.sys.Fs.write("Pin.SLDPRT", cleaned_display_part(37u8))?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("test.stl")
+        let opt = ExchangeSelection { fill_missing: true }
+        assert run_convert(file, .Stl, dest, false, .None, .None, opt) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.tess_zero_area")
+        let data = std.sys.Fs.read("test.stl")?
+        assert std.bytes.load_u32_le(data.view_of(), 80u64) == 4u32
+        assert run_convert(file, .Stl, dest, false, .None, .None, ExchangeSelection { fill_missing: true, strict_mesh: true }) == 1u8
+        std.sys.Fs.write("Pin.SLDPRT", cleaned_display_part(36u8))?
+        assert run_convert(file, .Stl, dest, false, .None, .None, opt) == 1u8
+        assert std.sys.Fs.read("test.stl")? == data
+    }
+}

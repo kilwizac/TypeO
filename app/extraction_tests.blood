@@ -1,0 +1,67 @@
+namespace typeo
+
+test "stream dumps reject aliased, conflicting and nonportable leaf names before creating any output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let source = std.path.OsPath.from_str("sample.SLDPRT")
+        let dest = std.path.OsPath.from_str("streams")
+        for (a, b) in [
+            ("a?b", "a*b"), ("x", "x/data"), ("A/data", "a/other"), ("a/b", "a/../b"),
+            ("one", "NUL.txt"), ("one", "LPT2"), ("one", "trailing."), ("one", "two "),
+        ] {
+            std.sys.Fs.write("sample.SLDPRT", exchange_document([(a.clone(), [1u8]), (b.clone(), [2u8])]))?
+            assert run_streams(source, true, .Some(dest.clone())) == 1u8
+            assert !std.sys.Fs.exists("streams")?
+        }
+    }
+}
+
+test "multi-file extraction does not replace existing files or a colliding single output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let source = std.path.OsPath.from_str("Pin.SLDPRT")
+        std.sys.Fs.write("Pin.SLDPRT", exchange_part())?
+        std.sys.Fs.make_dir_all("saved")?
+        std.sys.Fs.write("saved/0_Short.x_b", b"keep")?
+        std.sys.Fs.write("other.x_b", b"untouched")?
+        let folder = std.path.OsPath.from_str("saved")
+        assert run_streams(source, false, .Some(folder.clone())) == 1u8
+        assert run_extract_xt(source, .Some(std.path.OsPath.from_str("other.x_b")), .Some(folder.clone())) == 1u8
+        assert std.sys.Fs.read_text("other.x_b")? == "untouched"
+        assert std.sys.Fs.read_text("saved/0_Short.x_b")? == "keep"
+        assert std.sys.Fs.list("saved")?.len() == 1u64
+        let new_dir = std.path.OsPath.from_str("new")
+        assert run_extract_xt(source, .Some(std.path.OsPath.from_str("new/0_Short.x_b")), .Some(new_dir.clone())) == 1u8
+        assert std.sys.Fs.list("new")?.is_empty()
+        assert run_extract_xt(source, .None, .Some(new_dir.clone())) == 0u8
+        assert std.sys.Fs.list("new")?.len() == 2u64
+        assert std.sys.Fs.read("new/0_Short.x_b")? == e2e_build_xt_box_at(0.0f64)
+        assert std.sys.Fs.read("new/1_Long.x_b")? == e2e_build_xt_box_at(1.0f64)
+    }
+}
+
+test "extraction fails before publishing a partial set when another transmit is damaged" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let valid = e2e_wrap_xt_blob(e2e_build_xt_box_100x50x25())
+        let broken = valid.clone()
+        broken[broken.len() - 1u64] ^= 1u8
+        let data = exchange_document([
+            ("Contents/Config-0-Partition", move valid),
+            ("Contents/Config-0-FeatureBodies/LocalBodies", move broken),
+        ])
+        std.sys.Fs.write("bad.SLDPRT", data)?
+        let source = std.path.OsPath.from_str("bad.SLDPRT")
+        assert run_extract_xt(source, .Some(std.path.OsPath.from_str("part.x_b")), .Some(std.path.OsPath.from_str("set"))) == 1u8
+        assert !std.sys.Fs.exists("part.x_b")? && !std.sys.Fs.exists("set")?
+    }
+}
+
+test "binary conversion refuses to relabel a text transmit but raw extraction preserves its bytes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let text = "**ABCDEFGHIJKLMNOPQRSTUVWXYZ**END_OF_HEADER"
+        std.sys.Fs.write("text.SLDPRT", e2e_build_part(["Base"], [("Contents/Config-0-Partition", std.bytes.of_str(text))]))?
+        let source = std.path.OsPath.from_str("text.SLDPRT")
+        assert run_convert(source, .Xb, std.path.OsPath.from_str("wrong.x_b"), false, .None, .None) == 1u8
+        assert !std.sys.Fs.exists("wrong.x_b")?
+        assert run_extract_xt(source, .None, .Some(std.path.OsPath.from_str("raw"))) == 0u8
+        assert std.sys.Fs.read_text("raw/0_Base.x_t")? == text
+    }
+}

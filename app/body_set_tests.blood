@@ -1,0 +1,181 @@
+namespace typeo
+
+priv fn body_set_world() -> Vec<u8> {
+    let b = e2e_xt_new()
+    e2e_xt_begin(mut b, typeo_parasolid.NT_WORLD, .None, 1u32)
+    for _ in 0..7u64 { e2e_xt_ptr(mut b, 0u32) }
+    b.w.push_u8(1u8)
+    e2e_xt_ptr(mut b, 0u32)
+    b.w.push_u32_be(0u32)
+    b.w.push_u32_be(0u32)
+    b.w.push_u16_be(typeo_parasolid.NT_TERMINATOR)
+    b.w.push_u16_be(1u16)
+    b.w.into_vec()
+}
+
+priv fn body_set_box(dx: f64) -> Vec<u8> {
+    let partition = e2e_build_xt_box_at(dx)
+    let size = std.bytes.load_u16_be(partition.view_of(), 4u64).to_u64()
+    let w = std.bytes.Writer.new()
+    let label = "TRANSMIT FILE created by modeller version 3600000"
+    w.push_bytes(b"PS\x00\x00")
+    w.push_u16_be(label.len().to_u16())
+    w.push_bytes(label)
+    w.push_bytes(partition.view_of()[6u64 + size..])
+    w.into_vec()
+}
+
+priv fn body_directory(records: [(u32, Vec<u8>)]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(1u32)
+    edit_mfc(mut w, "Imported")
+    w.push_u32_le(0u32)
+    w.push_u32_le(records.len().to_u32())
+    for (inactive, data) in records {
+        let blob = e2e_wrap_xt_blob(data.view_of())
+        w.push_u32_le(inactive)
+        w.push_u8(0u8)
+        w.push_u32_le(blob.len().to_u32() + 1u32)
+        w.push_u8(0u8)
+        w.push_bytes(blob.view_of())
+    }
+    w.into_vec()
+}
+
+priv fn body_set_input(primary: Vec<u8>, local: Vec<u8>, status: bool = true) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(e2e_build_part(["Native", "Pièce"], [
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.5f64)),
+        ("Contents/Config-1-Partition", primary.clone()),
+    ]))
+    e2e_push_modern_chunk(mut w, 3u8, "Config-1-FeatureBodies/LocalBodies", local.view_of())
+    if status {
+        let features = "<swSolidWorks><swConfiguration swID='1' swName='Pièce' swConfigurationNeedsUpdate='NO'/></swSolidWorks>"
+        e2e_push_modern_chunk(mut w, 3u8, "swXmlContents/Features", std.bytes.of_str(features))
+    }
+    w.into_vec()
+}
+
+test "body set copies only active part transmits, keeping duplicates and original blob indices" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let data = body_set_input(body_set_world(), body_directory([
+            (0u32, body_set_box(1.0f64)), (1u32, body_set_box(3.0f64)), (0u32, body_set_box(1.0f64)),
+        ]))
+        std.sys.Fs.write("Part.SLDPRT", data)?
+        let cmd = cli.parse<TypeoCmd>(["extract-xt", "Part.SLDPRT", "--bodies-dir", "current"])?
+        assert dispatch_command(move cmd) == 0u8
+        assert std.sys.Fs.list("current")?.len() == 3u64
+        let manifest = std.json.decode<BodySet>(std.sys.Fs.read_text("current/bodies.json")?)?
+        assert manifest.configuration == "Pièce" && manifest.partition_index == 1u64
+        assert manifest.inactive_indices.len() == 1u64 && manifest.inactive_indices[0] == 3u64
+        assert manifest.bodies.len() == 2u64
+        for j in 0..2u64 {
+            let body = manifest.bodies[j]
+            let i = 2u64 + j * 2u64
+            assert body.file == "body-${i}.x_b" && body.blob_index == i && body.faces == 6u64
+            let bytes = std.sys.Fs.read("current/${body.file}")?
+            assert bytes.len() == body.bytes && bytes == body_set_box(1.0f64)
+        }
+        let same = cli.parse<TypeoCmd>(["extract-xt", "Part.SLDPRT", "--configuration", "Pièce", "--bodies-dir", "current"])?
+        assert dispatch_command(move same) == 1u8
+        let raw = cli.parse<TypeoCmd>(["extract-xt", "Part.SLDPRT", "--all-dir", "raw"])?
+        assert dispatch_command(move raw) == 0u8
+        assert std.sys.Fs.list("raw")?.len() == 5u64 && std.sys.Fs.read("raw/3_Pièce.x_b")? == body_set_box(3.0f64)
+        assert std.sys.Fs.read("Part.SLDPRT")? == data
+    }
+}
+
+test "body set is distinct from an unmodified raw modelling partition" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = body_set_input(body_set_world(), body_directory([(0u32, body_set_box(1.0f64))]))
+        std.sys.Fs.write("Part.SLDPRT", data)?
+        let raw = cli.parse<TypeoCmd>(["convert", "Part.SLDPRT", "--to", "x_b", "-o", "first.x_b"])?
+        assert dispatch_command(move raw) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("parasolid.raw_partition")
+        assert std.sys.Fs.read("first.x_b")? == body_set_world()
+    }
+}
+
+test "body set cannot publish a partial import, native partition, or ambiguous selection" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let trailing = body_set_box(0.0f64)
+        trailing.push(0u8)
+        let cut = body_set_box(0.0f64)
+        let _ = cut.pop()?
+        let ok = body_directory([(0u32, body_set_box(0.0f64))])
+        for data in [
+            body_set_input(e2e_build_xt_box_at(2.0f64), ok),
+            body_set_input(body_set_world(), ok, false),
+            body_set_input(body_set_world(), body_directory([(1u32, body_set_box(0.0f64))])),
+            body_set_input(body_set_world(), body_directory([(0u32, body_set_box(0.0f64)), (0u32, trailing)])),
+            body_set_input(body_set_world(), body_directory([(0u32, body_set_box(0.0f64)), (0u32, cut)])),
+            body_set_input(body_set_world(), body_directory([(0u32, e2e_build_xt_box_at(0.0f64))])),
+            body_set_input(body_set_world(), e2e_wrap_xt_blob(body_set_box(0.0f64).view_of())),
+        ] {
+            std.sys.Fs.write("Part.SLDPRT", data)?
+            let cmd = cli.parse<TypeoCmd>(["extract-xt", "Part.SLDPRT", "--bodies-dir", "current"])?
+            assert dispatch_command(move cmd) == 1u8
+            assert !std.sys.Fs.exists("current")?
+        }
+        let good = body_set_input(body_set_world(), ok)
+        std.sys.Fs.write("Part.SLDPRT", good)?
+        let loaded = load_sw_from_bytes(good.view_of(), "Part.SLDPRT")?
+        assert saved_body_set(loaded.doc, [1u64, 2u64], .Some("Pièce")).is_some()
+        loaded.doc.configuration_details[1].needs_update = .Some(true)
+        assert saved_body_set(loaded.doc, [1u64, 2u64], .Some("Pièce")).is_none()
+        loaded.doc.configuration_details[1].needs_update = .Some(false)
+        loaded.doc.configuration_details[0].name = "Pièce"
+        assert saved_body_set(loaded.doc, [1u64, 2u64], .Some("Pièce")).is_none()
+        for name in ["Native", "missing"] {
+            let cmd = cli.parse<TypeoCmd>(["extract-xt", "Part.SLDPRT", "--configuration", name.clone(), "--bodies-dir", "current"])?
+            assert dispatch_command(move cmd) == 1u8
+        }
+        for other in ["--all-dir", "-o"] {
+            let cmd = cli.parse<TypeoCmd>(["extract-xt", "Part.SLDPRT", "--bodies-dir", "current", other.clone(), "more"])?
+            assert dispatch_command(move cmd) == 2u8
+        }
+        assert !std.sys.Fs.exists("current")? && !std.sys.Fs.exists("more")?
+    }
+}
+
+test "body set rejects case aliases and conflicting rebuild evidence before writing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let local = body_directory([(0u32, body_set_box(0.0f64))])
+        let status = std.bytes.of_str("<swSolidWorks><swConfiguration swID='1' swName='Pièce' swConfigurationNeedsUpdate='YES'/></swSolidWorks>")
+        let primary = e2e_wrap_xt_blob(e2e_build_xt_box_at(0.0f64))
+        let file = std.path.OsPath.from_str("Alias.SLDPRT")
+        for (name, payload) in [
+            ("CONTENTS/CONFIG-1-PARTITION", primary),
+            ("CONFIG-1-FEATUREBODIES/LOCALBODIES", local.clone()),
+            ("swXmlContents/Features", status.clone()),
+            ("SWXMLCONTENTS/FEATURES", status),
+        ] {
+            let w = std.bytes.Writer.new()
+            w.push_bytes(body_set_input(body_set_world(), local))
+            e2e_push_modern_chunk(mut w, 3u8, name, payload.view_of())
+            std.sys.Fs.write_os(file, w.into_vec())?
+            let cmd = cli.parse<TypeoCmd>(["extract-xt", "Alias.SLDPRT", "--bodies-dir", "current"])?
+            assert dispatch_command(move cmd) == 1u8 && !std.sys.Fs.exists("current")?
+            if name.starts_with("CONFIG") || name.starts_with("CONTENTS") {
+                let report = StepReport { file_path: file.display_safe() }
+                assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+                assert has_code(report, "sw.parasolid_ambiguous_stream")
+            }
+        }
+    }
+}
+
+test "body set reports display revision differences without substituting display geometry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let local = body_directory([(0u32, body_set_box(0.0f64))])
+        let w = std.bytes.Writer.new()
+        w.push_bytes(body_set_input(body_set_world(), local))
+        e2e_push_modern_chunk(mut w, 3u8, "ModelStamps", [8u8, 7u8, 0u8, 0u8, 42u8, 0u8, 0u8, 0u8, 39u8, 0u8, 0u8, 0u8])
+        e2e_push_modern_chunk(mut w, 3u8, "_DL_VERSION_7000/DLUpdateStamp", [39u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        std.sys.Fs.write("Stamp.SLDPRT", w.into_vec())?
+        let cmd = cli.parse<TypeoCmd>(["extract-xt", "Stamp.SLDPRT", "--bodies-dir", "current"])?
+        assert dispatch_command(move cmd) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.saved_revision_disagreement")
+        assert std.sys.Fs.read("current/body-2.x_b")? == body_set_box(0.0f64)
+    }
+}

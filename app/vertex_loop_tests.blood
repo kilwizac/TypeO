@@ -1,0 +1,43 @@
+namespace typeo
+
+test "vertex-only loops count toward the source gate without inflating STEP precision" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let input = std.path.OsPath.from_str("spindle.SLDPRT")
+        let out = std.path.OsPath.from_str("previous.step")
+        let opts = typeo_export.StepOptions {}
+        let cap = typeo_parasolid.spindle_cap_fixture(1u64)
+        let wrapped = e2e_build_part(["Base"], [("Contents/Config-0-Partition", cap.clone())])
+        std.sys.Fs.write_os(input, wrapped)?
+        std.sys.Fs.write_os(out, b"prior")?
+        let ok = StepReport { file_path: input.display_safe() }
+        let exact = ExchangeSelection { max_source_tolerance: .Some(0.003f64) }
+        let .Some(step) = prepare_step(input, exact, opts, 1.0f64, mut ok) else { assert false; return }
+        assert step.contains("SURFACE_OF_REVOLUTION") && ok.parts[0].max_source_tolerance_mm == .Some(0.003f64)
+        assert ok.step_uncertainty_mm == .Some(0.001f64)
+        let strict = ExchangeSelection { max_source_tolerance: .Some(0.002f64) }
+        for scale in [0.01f64, 1.0f64, 2.0f64] {
+            let report = StepReport { file_path: input.display_safe() }
+            assert prepare_step(input, strict, opts, scale, mut report) is .None
+            assert has_code(report, "step.source_tolerance_exceeded")
+        }
+        assert run_convert(input, .Step, out, false, .None, .None, strict) == 1u8
+        let mixed = e2e_build_part(["Base"], [
+            ("Contents/Config-0-Partition", e2e_build_xt_box_at(1.0f64)),
+            ("Contents/Config-0-FeatureBodies/LocalBodies", move cap),
+        ])
+        std.sys.Fs.write_os(input, mixed)?
+        let kept = StepReport { file_path: input.display_safe() }
+        let prefer = ExchangeSelection { prefer_solids: true, require_solids: true }
+        assert prepare_step(input, prefer, opts, 1.0f64, mut kept) is .Some(_)
+        assert kept.parts[0].omitted_sheets == 1u64
+        assert kept.parts[0].max_source_tolerance_mm == .Some(0.003f64)
+        prefer.max_source_tolerance = .Some(0.002f64)
+        assert run_convert(input, .Step, out, false, .None, .None, prefer) == 1u8
+        for v in [3u64, 5u64, 7u64, 9u64] {
+            let bad = e2e_build_part(["Base"], [("Contents/Config-0-Partition", typeo_parasolid.spindle_cap_fixture(v))])
+            std.sys.Fs.write_os(input, bad)?
+            assert run_convert(input, .Step, out, false, .None, .None) == 1u8
+        }
+        assert std.sys.Fs.read_text("previous.step")? == "prior"
+    }
+}

@@ -12,6 +12,11 @@ pub const FMTID_USER_DEFINED_PROPS: str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE
 priv const OLEPS_BYTE_ORDER_LE: u16 = 0xFFFEu16
 priv const OLEPS_MAX_SECTIONS: u64 = 16u64
 priv const OLEPS_MAX_PROPERTIES: u64 = 65_536u64
+
+priv fn oleps_map<V>() -> std.SecureMap<u32, V> {
+    let key: [u8; 16] = b"TypeO-OLEPS-PID1"
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key))
+}
 priv const OLEPS_PID_DICTIONARY: u32 = 0u32
 priv const OLEPS_PID_CODEPAGE: u32 = 1u32
 priv const OLEPS_CODEPAGE_UTF16LE: u32 = 1200u32
@@ -81,7 +86,7 @@ priv fn parse_oleps_dictionary(
     off: u64,
     limit: u64,
     codepage: u32,
-) -> Map<u32, str> fails { typeo_core.ParseError } {
+) -> std.SecureMap<u32, str> fails { typeo_core.ParseError } {
     if off > limit || limit - off < 4u64 {
         fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: off }
     }
@@ -93,7 +98,7 @@ priv fn parse_oleps_dictionary(
             detail: "OLEPS dictionary entry count ${count} exceeds limit",
         }
     }
-    let dict: Map<u32, str> = Map.new()
+    let dict: std.SecureMap<u32, str> = oleps_map()
     let at = off + 4u64
     for _i in 0..count {
         if at > limit || limit - at < 8u64 {
@@ -259,13 +264,18 @@ priv fn parse_oleps_section(
             detail: "OLEPS property count ${num_props} exceeds limit",
         }
     }
-    let sec_end = if sec_size <= bytes.len() - sec_off { sec_off + sec_size } else { bytes.len() }
+    if sec_size > bytes.len() - sec_off {
+        fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+    }
+    let sec_end = sec_off + sec_size
     let table_bytes = num_props * 8u64
     if sec_off + 8u64 > sec_end || sec_end - (sec_off + 8u64) < table_bytes {
         fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off + 8u64 }
     }
 
     let refs: Vec<OlepsPropRef> = Vec.with_capacity(num_props)
+    let seen: std.SecureMap<u32, bool> = oleps_map()
+    let offsets: Vec<u64> = Vec.with_capacity(num_props + 1u64)
     let codepage: u32 = 1252u32
     let dict_rel_off: Option<u64> = .None
 
@@ -273,6 +283,13 @@ priv fn parse_oleps_section(
         let entry_off = sec_off + 8u64 + i * 8u64
         let pid = std.bytes.load_u32_le(bytes, entry_off)
         let rel_off = std.bytes.load_u32_le(bytes, entry_off + 4u64).to_u64()
+        if seen.contains(pid) || rel_off < 8u64 + table_bytes || rel_off >= sec_end - sec_off {
+            fail typeo_core.ParseError.MalformedStream {
+                stream: stream_name.clone(), offset: entry_off, detail: "duplicate property id or invalid value offset",
+            }
+        }
+        seen.insert(pid, true)
+        offsets.push(rel_off)
         refs.push(OlepsPropRef { pid, rel_off })
         if pid == OLEPS_PID_CODEPAGE && rel_off <= sec_end - sec_off {
             codepage = decode_codepage_prop(bytes, sec_off + rel_off, sec_end)
@@ -281,22 +298,28 @@ priv fn parse_oleps_section(
         }
     }
 
-    let dict: Map<u32, str> = if dict_rel_off is .Some(d_off) {
-        if d_off > sec_end - sec_off {
-            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+    offsets.push(sec_end - sec_off)
+    offsets.sort()
+    for i in 1u64..offsets.len() {
+        if offsets[i] == offsets[i - 1u64] {
+            fail typeo_core.ParseError.MalformedStream {
+                stream: stream_name.clone(), offset: sec_off + offsets[i], detail: "overlapping property values",
+            }
         }
-        parse_oleps_dictionary(stream_name, bytes, sec_off + d_off, sec_end, codepage)?
+    }
+    let dict: std.SecureMap<u32, str> = if dict_rel_off is .Some(d_off) {
+        let pos = offsets.binary_search(d_off) ?? fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+        parse_oleps_dictionary(stream_name, bytes, sec_off + d_off, sec_off + offsets[pos + 1u64], codepage)?
     } else {
-        Map.new()
+        oleps_map()
     }
 
     let ps = typeo_core.PropertySet.new(fmtid.clone(), codepage)
+    ps.source_stream = stream_name.clone()
     for r in refs {
         if r.pid == OLEPS_PID_DICTIONARY { continue }
-        if r.rel_off > sec_end - sec_off {
-            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
-        }
-        let val_opt = decode_typed_value(stream_name, bytes, sec_off + r.rel_off, sec_end, codepage)?
+        let pos = offsets.binary_search(r.rel_off) ?? fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+        let val_opt = decode_typed_value(stream_name, bytes, sec_off + r.rel_off, sec_off + offsets[pos + 1u64], codepage)?
         if val_opt is .Some(val) {
             let name = dict.get_cloned(r.pid)
             ps.push(typeo_core.PropertyEntry { id: r.pid, name, value: move val })
@@ -340,6 +363,7 @@ pub fn parse_property_set(
     }
 
     let sets: Vec<typeo_core.PropertySet> = Vec.with_capacity(num_sets)
+    let ranges: Vec<(u64, u64)> = []
     for i in 0..num_sets {
         let desc_off = 28u64 + i * 20u64
         let fmtid = match typeo_core.decode_clsid_le(bytes[desc_off..desc_off + 16u64]) {
@@ -347,6 +371,23 @@ pub fn parse_property_set(
             .None => "{00000000-0000-0000-0000-000000000000}",
         }
         let sec_off = std.bytes.load_u32_le(bytes, desc_off + 16u64).to_u64()
+        if sec_off > bytes.len() || bytes.len() - sec_off < 8u64 {
+            fail typeo_core.ParseError.UnexpectedEof { stream: stream_name.clone(), offset: sec_off }
+        }
+        let sec_end = sec_off + std.bytes.load_u32_le(bytes, sec_off).to_u64()
+        if sec_off < header_end {
+            fail typeo_core.ParseError.MalformedStream {
+                stream: stream_name.clone(), offset: sec_off, detail: "property section overlaps header",
+            }
+        }
+        for (lo, hi) in ranges {
+            if sec_off < hi && sec_end > lo {
+                fail typeo_core.ParseError.MalformedStream {
+                    stream: stream_name.clone(), offset: sec_off, detail: "overlapping property sections",
+                }
+            }
+        }
+        ranges.push((sec_off, sec_end))
         let ps = parse_oleps_section(stream_name, fmtid, bytes, sec_off)?
         sets.push(move ps)
     }
@@ -400,6 +441,10 @@ pub fn extract_ole_property_sets_with_diag(
         mut out,
         mut diag,
     )
+    let info = "ISolidWorksInformation"
+    if archive.get_bytes_ci(info) is .Some(data) && data.len() >= 2u64 && std.bytes.load_u16_le(data, 0u64) == OLEPS_BYTE_ORDER_LE {
+        try_extract_oleps_stream(archive, info, info, mut out, mut diag)
+    }
     out
 }
 

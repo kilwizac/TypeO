@@ -1,0 +1,109 @@
+namespace typeo_sw
+
+/// One saved reference. IDs are one-based in pre-order, unique within a report, not across saves.
+@derive(Eq, Show, std.Json)
+pub struct OccurrenceRow {
+    pub id: u32
+    pub parent: Option<u32>
+    pub depth: u32
+    pub name: str
+    pub component_id: str
+    pub component_reference: str
+    pub model_ref: str
+    pub file_path: str
+    pub file_kind: typeo_core.SwFileKind
+    pub configuration: str
+    pub last_modified_stamp: Option<u32>
+    pub virtual_component: bool
+    pub flexible: bool
+    pub envelope: bool
+    pub suppressed: bool
+    pub hidden: bool
+    pub visible: bool
+    pub exclude_from_bom: bool
+    pub local_matrix: Option<Vec<f64>>
+    pub world_matrix: Option<Vec<f64>>
+}
+
+/// Ungrouped assembly inventory. Matrices multiply column vectors; `world = parent × local`.
+@derive(Eq, Show, std.Json)
+pub struct OccurrenceReport {
+    pub assembly_name: str
+    pub active_configuration: str
+    pub translation_unit: str = "m"
+    pub matrix_layout: str = "row-major"
+    pub active_parts: u64 = 0u64
+    pub visible_parts: u64 = 0u64
+    pub active_subassemblies: u64 = 0u64
+    pub suppressed: u64 = 0u64
+    pub missing_placements: u64 = 0u64
+    pub occurrences: Vec<OccurrenceRow> = []
+}
+
+priv fn occurrence_rows(
+    tree: AssemblyTree,
+    ids: [u32],
+    parent: Option<u32>,
+    world: Option<typeo_core.Mat4>,
+    visible: bool,
+    depth: u32,
+    mut visited: Vec<bool>,
+    mut report: OccurrenceReport,
+) -> bool {
+    if depth.to_u64() > MAX_ASSEMBLY_DEPTH { return false }
+    for id in ids {
+        let i = id.to_u64()
+        if i >= visited.len() || visited[i] { return false }
+        visited[i] = true
+        let inst = tree.instances[i]
+        let number = report.occurrences.len().to_u32() + 1u32
+        let shown = visible && !inst.suppressed && !inst.hidden
+        let kind = typeo_core.SwFileKind.from_path(inst.file_path)
+        let placed: Option<typeo_core.Mat4> = if inst.has_transform && world is .Some(w) {
+            let matrix = w.mul(inst.transform)
+            for v in matrix.m { if !v.is_finite() { return false } }
+            .Some(move matrix)
+        } else { .None }
+        if inst.suppressed {
+            report.suppressed += 1u64
+        } else {
+            if placed.is_none() { report.missing_placements += 1u64 }
+            if kind is .Assembly {
+                report.active_subassemblies += 1u64
+            } else if kind is .Part {
+                report.active_parts += 1u64
+                if shown { report.visible_parts += 1u64 }
+            }
+        }
+        report.occurrences.push(OccurrenceRow {
+            id: number, parent, depth,
+            name: inst.occurrence_name(), component_id: inst.component_id.clone(),
+            component_reference: inst.component_ref.clone(), model_ref: inst.model_ref.clone(),
+            file_path: normalize_windows_path(inst.file_path), file_kind: kind, configuration: inst.config_name.clone(),
+            last_modified_stamp: inst.last_modified_stamp, virtual_component: inst.virtual_component, flexible: inst.flexible,
+            envelope: inst.envelope,
+            suppressed: inst.suppressed, hidden: inst.hidden, visible: shown, exclude_from_bom: inst.exclude_from_bom,
+            local_matrix: if inst.has_transform { .Some(std.slice.to_vec(inst.transform.m)) } else { .None },
+            world_matrix: if placed is .Some(m) { .Some(std.slice.to_vec(m.m)) } else { .None },
+        })
+        if !inst.children.is_empty() {
+            if inst.suppressed || !occurrence_rows(tree, inst.children.view_of(), .Some(number), placed, shown,
+                depth + 1u32, mut visited, mut report) { return false }
+        }
+    }
+    true
+}
+
+/// Exposes the source hierarchy without resolving files, collapsing repeats or inventing missing placements.
+pub fn AssemblyTree.occurrence_report(tree: AssemblyTree) -> Option<OccurrenceReport> {
+    if tree.truncated || tree.instances.len() > MAX_ASSEMBLY_INSTANCES { return .None }
+    let visited = Vec.filled(tree.instances.len(), false)
+    let report = OccurrenceReport {
+        assembly_name: path_basename(tree.top_file_path), active_configuration: tree.active_config_name.clone(),
+    }
+    if !occurrence_rows(tree, tree.root_instances.view_of(), .None, .Some(typeo_core.Mat4.identity()), true,
+        1u32, mut visited, mut report) || report.occurrences.len() != tree.instances.len() {
+        return .None
+    }
+    .Some(move report)
+}

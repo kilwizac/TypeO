@@ -1,0 +1,227 @@
+namespace typeo_export
+
+@derive(Copy, Eq)
+priv struct MfPosition {
+    x: u64
+    y: u64
+    z: u64
+}
+
+impl std.SipHash for MfPosition {
+    fn sip_hash(p: Self, key: std.crypto.SipKey) -> u64 {
+        let bytes = [0u8; 24]
+        std.bytes.store_u64_le_slice(mut bytes, 0u64, p.x)
+        std.bytes.store_u64_le_slice(mut bytes, 8u64, p.y)
+        std.bytes.store_u64_le_slice(mut bytes, 16u64, p.z)
+        key.hash13(bytes)
+    }
+}
+
+priv struct MfSurface {
+    positions: std.SecureMap<MfPosition, u32>
+    indices: Vec<u32> = []
+    material: Option<u32> = .None
+    model_points: Vec<typeo_core.Vec3> = []
+    model: bool = false
+}
+
+priv struct MfGroup {
+    first: u64
+    end: u64
+    triangles: u64
+    bounds: typeo_core.Aabb3
+}
+
+priv fn mf_finite(p: typeo_core.Vec3) -> bool {
+    p.x.to_f32().is_finite() && p.y.to_f32().is_finite() && p.z.to_f32().is_finite()
+}
+
+priv fn mf_degenerate(p: [typeo_core.Vec3; 3]) -> bool {
+    let normal = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+    !normal.is_finite() || normal == typeo_core.VEC3_ZERO
+}
+
+priv fn mf_triangle(
+    mesh: typeo_core.TriMesh,
+    id: u32,
+    t: u64,
+    scale: f64,
+    flipped: bool,
+    mut bounds: typeo_core.Aabb3,
+) -> [typeo_core.Vec3; 3] fails { typeo_core.ExportError } {
+    let source = [typeo_core.VEC3_ZERO; 3]
+    let points = [typeo_core.VEC3_ZERO; 3]
+    let rounded = [typeo_core.VEC3_ZERO; 3]
+    for i in 0..3u64 {
+        let base = mesh.indices[t * 3u64 + i].to_u64() * 3u64
+        source[i] = typeo_core.Vec3.new(mesh.positions[base], mesh.positions[base + 1u64], mesh.positions[base + 2u64])
+        let p = source[i].scale(scale)
+        if !mf_finite(p) {
+            fail typeo_core.ExportError.InvalidMesh { detail: "3MF vertex outside finite range in mesh $id" }
+        }
+        bounds.expand_point(p)
+        if flipped { p.x = -p.x }
+        points[i] = p
+        rounded[i] = typeo_core.Vec3.new(p.x.to_f32().to_f64(), p.y.to_f32().to_f64(), p.z.to_f32().to_f64())
+    }
+    if mf_degenerate(source) || mf_degenerate(points) || mf_degenerate(rounded) {
+        fail typeo_core.ExportError.InvalidMesh { detail: "3MF mesh $id has a degenerate triangle at $t" }
+    }
+    points
+}
+
+priv fn mf_position(p: typeo_core.Vec3) -> MfPosition {
+    MfPosition {
+        x: if p.x == 0.0f64 { 0u64 } else { p.x.to_bits() },
+        y: if p.y == 0.0f64 { 0u64 } else { p.y.to_bits() },
+        z: if p.z == 0.0f64 { 0u64 } else { p.z.to_bits() },
+    }
+}
+
+priv fn mf_vertex(mut xml: str, mut surface: MfSurface, p: typeo_core.Vec3) fails { typeo_core.ExportError } {
+    let key = mf_position(p)
+    if surface.positions.get_cloned(key) is .Some(index) {
+        surface.indices.push(index)
+        return
+    }
+    let index = surface.positions.len().to_u32()
+    surface.positions.insert(key, index)
+    if surface.model { surface.model_points.push(p) }
+    surface.indices.push(index)
+    mf_room(xml, 128u64)?
+    std.text.push(mut xml, "<vertex x=\"")
+    std.text.push_f64_shortest_compact(mut xml, p.x)
+    std.text.push(mut xml, "\" y=\"")
+    std.text.push_f64_shortest_compact(mut xml, p.y)
+    std.text.push(mut xml, "\" z=\"")
+    std.text.push_f64_shortest_compact(mut xml, p.z)
+    std.text.push(mut xml, "\"/>")
+}
+
+priv fn mf_end_surface(mut xml: str, mut surface: MfSurface) fails { typeo_core.ExportError } {
+    if surface.model {
+        if !mf_validate_model(surface.model_points.view_of(), surface.indices.view_of()) {
+            fail typeo_core.ExportError.InvalidMesh { detail: "3MF model requires one closed, oriented and positive-volume manifold per body at reader precision" }
+        }
+        surface.model_points.clear()
+    }
+    std.text.push(mut xml, "</vertices><triangles>")
+    for t in 0..surface.indices.len() / 3u64 {
+        mf_room(xml, 128u64)?
+        let base = 3u64 * t
+        std.text.push(mut xml, "<triangle v1=\"")
+        std.text.push_u64(mut xml, surface.indices[base].to_u64())
+        std.text.push(mut xml, "\" v2=\"")
+        std.text.push_u64(mut xml, surface.indices[base + 1u64].to_u64())
+        std.text.push(mut xml, "\" v3=\"")
+        std.text.push_u64(mut xml, surface.indices[base + 2u64].to_u64())
+        std.text.push(mut xml, "\"/>")
+    }
+    std.text.push(mut xml, "</triangles></mesh></object>")
+    surface.indices.clear()
+    surface.positions.clear()
+}
+
+priv fn mf_check_mesh(mesh: typeo_core.TriMesh, materials: u64) fails { typeo_core.ExportError } {
+    if mesh.indices.is_empty() || !mesh.validate() || valid_material(mesh.material_index, materials) != mesh.material_index {
+        fail typeo_core.ExportError.InvalidMesh { detail: "3MF mesh is empty or has invalid buffers or material" }
+    }
+    for sp in mesh.face_spans {
+        if sp.material_index is .Some(mat) {
+            if mat.to_u64() >= materials || sp.index_count == 0u32 || sp.start_index % 3u32 != 0u32
+                || sp.index_count % 3u32 != 0u32 || sp.start_index.to_u64() + sp.index_count.to_u64() > mesh.indices.len() {
+                fail typeo_core.ExportError.InvalidMesh { detail: "invalid 3MF face material assignment" }
+            }
+        }
+    }
+}
+
+priv fn mf_write_group(
+    scene: typeo_core.SceneIR,
+    ids: [u32],
+    name: str,
+    flipped: bool,
+    mut out: MfWriter,
+) -> MfGroup fails { typeo_core.ExportError } {
+    let first = out.next_id
+    let before = out.triangles
+    let bounds = typeo_core.Aabb3.empty()
+    let surface = MfSurface { positions: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(MF_SIP_KEY)), model: out.model }
+    for id in ids {
+        if id.to_u64() >= scene.meshes.len() {
+            fail typeo_core.ExportError.InvalidMesh { detail: "invalid 3MF mesh index $id" }
+        }
+        let mesh = scene.meshes[id.to_u64()]
+        out.vertices += mesh.vertex_count()
+        out.spans += mesh.face_spans.len()
+        out.triangles += mesh.triangle_count()
+        if out.vertices > 4_000_000u64 || out.triangles > MF_TRIANGLE_LIMIT || out.spans > MF_TRIANGLE_LIMIT {
+            fail typeo_core.ExportError.EncodeFailed { detail: "3MF cumulative geometry limit exceeded" }
+        }
+        mf_check_mesh(mesh, scene.materials.len())?
+        for run in material_runs(mesh, scene.materials.len())? {
+            if !surface.indices.is_empty() && surface.material != run.material {
+                mf_end_surface(mut out.xml, mut surface)?
+            }
+            if surface.indices.is_empty() {
+                let object = mf_object_id(mut out)?
+                mf_start_object(mut out, object)
+                mf_name(mut out.xml, if ids.len() == 1u64 && !mesh.name.is_empty() { mesh.name } else { name })?
+                std.text.push(mut out.xml, "\"")
+                surface.material = run.material
+                if run.material is .Some(mat) {
+                    std.text.push(mut out.xml, " pid=\"1\" pindex=\"$mat\"")
+                }
+                std.text.push(mut out.xml, "><mesh><vertices>")
+            }
+            for t in (run.start / 3u64)..(run.end / 3u64) {
+                let points = mf_triangle(mesh, id, t, out.scale, flipped, mut bounds)?
+                for p in points { mf_vertex(mut out.xml, mut surface, p)? }
+                if flipped { surface.indices.swap(surface.indices.len() - 1u64, surface.indices.len() - 2u64) }
+            }
+        }
+    }
+    mf_end_surface(mut out.xml, mut surface)?
+    MfGroup { first, end: out.next_id, triangles: out.triangles - before, bounds }
+}
+
+priv fn mf_add_group(
+    scene: typeo_core.SceneIR,
+    ids: [u32],
+    name: str,
+    world: typeo_core.Mat4,
+    flipped: bool,
+    mut out: MfWriter,
+    mut parts: Vec<MfPlacement>,
+) fails { typeo_core.ExportError } {
+    out.mesh_uses += ids.len()
+    if out.mesh_uses > MF_MESH_LIMIT {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF mesh reference limit exceeded" }
+    }
+    let key = std.bytes.Writer.with_capacity(1u64 + 4u64 * ids.len())
+    key.push_u8(if flipped { 1u8 } else { 0u8 })
+    for id in ids { key.push_u32_le(id) }
+    let token = key.into_vec()
+    let group = if out.groups.get_cloned(token) is .Some(saved) {
+        saved
+    } else {
+        let built = mf_write_group(scene, ids, name, flipped, mut out)?
+        out.groups.insert(move token, built.clone())
+        built
+    }
+    out.expanded += group.triangles
+    out.references += group.end - group.first
+    if out.expanded > 20_000_000u64 || out.references > MF_OBJECT_LIMIT {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF expanded scene limit exceeded" }
+    }
+    for x in [group.bounds.min.x, group.bounds.max.x] {
+        for y in [group.bounds.min.y, group.bounds.max.y] {
+            for z in [group.bounds.min.z, group.bounds.max.z] {
+                if !mf_finite(world.transform_point(typeo_core.Vec3.new(x, y, z))) {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "3MF instance outside finite range" }
+                }
+            }
+        }
+    }
+    for id in group.first..group.end { parts.push(MfPlacement { id }) }
+}

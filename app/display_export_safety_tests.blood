@@ -1,0 +1,195 @@
+namespace typeo
+
+priv fn display_audit_tree(slot: str = "") -> Vec<u8> {
+    std.bytes.of_str("<swSolidWorks><swHeader><swFile id='a' swPath='Cell.SLDASM'/><swFile id='p' swPath='Pin.SLDPRT'/></swHeader><swModelList><swModel id='root' swFileRef='a' $slot swConfigurationName='Long' swMostRecentConfiguration='YES'><swReference swName='Pin' swID='1' swReferenceNumber='1' swModelRef='part' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/></swModel><swModel id='part' swFileRef='p' swConfigurationName='Default'/></swModelList></swSolidWorks>")
+}
+
+priv fn display_audit_mfc(mut w: std.bytes.Writer, name: str) {
+    let units = std.utf16.utf8_to_utf16(name)
+    w.push_bytes([0xFFu8, 0xFEu8, 0xFFu8, units.len().to_u8()])
+    for unit in units { w.push_u16_le(unit) }
+}
+
+priv fn display_audit_linked(face: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"\xFF\xFF\x01\x00\x17\x00uoTempAssemblySHDData_c")
+    display_audit_mfc(mut w, "Pin-1@Cell")
+    w.push_u8(0u8)
+    for value in [100.0f64, 0.0f64, 0.0f64, 1.0f64] { w.push_u64_le(value.to_bits()) }
+    w.push_bytes([0u8; 83])
+    display_audit_mfc(mut w, "Default")
+    for value in [0u32, 101u32, 0u32] { w.push_u32_le(value) }
+    display_audit_mfc(mut w, "Pin")
+    display_audit_mfc(mut w, "Pin.SLDPRT")
+    w.push_bytes([0u8; 48])
+    w.push_u32_le(1u32)
+    w.push_bytes(face)
+    w.into_vec()
+}
+
+test "legacy assembly root without a number resolves the unique saved display slot by exact name" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let writer = std.bytes.Writer.new()
+        e2e_push_modern_chunk(mut writer, 3u8, "swXmlContents/COMPINSTANCETREE", display_audit_tree().view_of())
+        let face = e2e_build_face_tess("Pin.SLDPRT")
+        let doubled = face.clone()
+        doubled.append_move(face.clone())
+        let wrong = sheet_png(1u8)
+        let right = sheet_png(2u8)
+        e2e_push_modern_chunk(mut writer, 3u8, "Contents/Config-0/DisplayLists", display_audit_linked(doubled.view_of()).view_of())
+        e2e_push_modern_chunk(mut writer, 3u8, "Contents/Config-1/DisplayLists", display_audit_linked(face.view_of()).view_of())
+        e2e_push_modern_chunk(mut writer, 3u8, "Contents/Config-0-PreviewPNG", wrong.view_of())
+        e2e_push_modern_chunk(mut writer, 3u8, "Contents/Config-1-PreviewPNG", right.view_of())
+        let streams = writer.into_vec()
+        let bytes = e2e_build_part(["Short", "Long"], [])
+        bytes.append_copy(streams)
+        let loaded = load_sw_from_bytes(bytes.view_of(), "Cell.SLDASM")?
+        assert loaded.doc.meta.active_configuration == .Some("Long")
+        assert loaded.doc.scene.total_triangles() == 3u64
+        assert loaded.doc.diagnostics.warning_count() == 0u64 && !loaded.doc.diagnostics.has_errors()
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let stl = std.path.OsPath.from_str("out.stl")
+        let png = std.path.OsPath.from_str("out.png")
+        std.sys.Fs.write_os(file, bytes)?
+        assert run_thumb(file, png) == 0u8 && std.sys.Fs.read("out.png")? == right
+        assert run_convert(file, .Stl, stl, false, .None, .None, ExchangeSelection { strict_mesh: true }) == 0u8
+        assert std.bytes.load_u32_le(std.sys.Fs.read("out.stl")?.view_of(), 80u64) == 3u32
+
+        let ambiguous = e2e_build_part(["Long", "Long"], [])
+        ambiguous.append_move(move streams)
+        let omitted = load_sw_from_bytes(ambiguous.view_of(), "Cell.SLDASM")?
+        assert omitted.doc.scene.meshes.is_empty() && omitted.doc.thumbnail.is_none()
+    }
+}
+
+test "scoped inline assembly displays never fall through to an unscoped cache" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let face = e2e_build_face_tess("Pin.SLDPRT")
+        let doubled = face.clone()
+        doubled.append_copy(face)
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let stl = std.path.OsPath.from_str("out.stl")
+        for reliable in [true, false] {
+            let bytes = exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", display_audit_tree("swConfigurationId='1'")),
+                ("Contents/DisplayLists", display_audit_linked(doubled.view_of())),
+                ("Contents/Config-1/DisplayLists", if reliable { display_audit_linked(face.view_of()) } else { face.clone() }),
+            ])
+            let loaded = load_sw_from_bytes(bytes.view_of(), "Cell.SLDASM")?
+            assert loaded.doc.scene.total_triangles() == (if reliable { 3u64 } else { 0u64 })
+            assert !mesh_diagnostics_ok(loaded.doc.diagnostics, true, false)
+            std.sys.Fs.write_os(file, bytes)?
+            std.sys.Fs.write_os(stl, b"previous")?
+            assert run_convert(file, .Stl, stl, false, .None, .None, ExchangeSelection { strict_mesh: true }) == 1u8
+            assert std.sys.Fs.read_text("out.stl")? == "previous"
+            if reliable {
+                assert run_convert(file, .Stl, stl, false, .None, .None) == 0u8
+                assert std.bytes.load_u32_le(std.sys.Fs.read("out.stl")?.view_of(), 80u64) == 3u32
+            }
+        }
+    }
+}
+
+test "explicit assembly requests never substitute an unverified document display" {
+    let face = e2e_build_face_tess("Pin.SLDPRT")
+    let tree = display_audit_tree("swConfigurationId='1'")
+    let shared = exchange_document([
+        ("swXmlContents/COMPINSTANCETREE", tree.clone()),
+        ("Contents/DisplayLists", display_audit_linked(face.view_of())),
+        ("PreviewPNG", sheet_png(1u8)),
+    ])
+    let active = load_sw_from_bytes(shared.view_of(), "Cell.SLDASM")?
+    assert active.doc.scene.total_triangles() == 3u64 && active.doc.thumbnail.is_some()
+    let explicit_current = load_sw_from_bytes(shared.view_of(), "Cell.SLDASM", .All,
+        typeo_sw.ParseOptions { assembly_configuration: .Some("Long") })?
+    assert explicit_current.doc.scene.total_triangles() == 3u64 && explicit_current.doc.thumbnail.is_some()
+    let unmarked = std.text.from_utf8_slice(tree.view_of())?.replace("swMostRecentConfiguration='YES'", "")
+    let unscoped_unmarked = exchange_document([
+        ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(unmarked)),
+        ("Contents/DisplayLists", display_audit_linked(face.view_of())),
+        ("PreviewPNG", sheet_png(1u8)),
+    ])
+    let unverified = load_sw_from_bytes(unscoped_unmarked.view_of(), "Cell.SLDASM", .All,
+        typeo_sw.ParseOptions { assembly_configuration: .Some("Long") })?
+    assert unverified.doc.assembly.is_some()
+    assert unverified.doc.scene.meshes.is_empty() && unverified.doc.thumbnail.is_none()
+
+    let scoped = exchange_document([
+        ("swXmlContents/COMPINSTANCETREE", move tree),
+        ("Contents/Config-1/DisplayLists", display_audit_linked(face.view_of())),
+        ("Contents/Config-1-PreviewPNG", sheet_png(2u8)),
+    ])
+    let selected = load_sw_from_bytes(scoped.view_of(), "Cell.SLDASM", .All,
+        typeo_sw.ParseOptions { assembly_configuration: .Some("Long") })?
+    assert selected.doc.scene.total_triangles() == 3u64 && selected.doc.thumbnail.is_some()
+    let missing = load_sw_from_bytes(scoped.view_of(), "Cell.SLDASM", .All,
+        typeo_sw.ParseOptions { assembly_configuration: .Some("Short") })?
+    assert missing.doc.diagnostics.has_errors()
+    assert missing.doc.scene.meshes.is_empty() && missing.doc.thumbnail.is_none()
+}
+
+test "truncated container never overwrites a thumbnail model view table or BOM" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let first = exchange_document([
+            ("Contents/Config-0-PreviewPNG", sheet_png(1u8)),
+            ("ModelBasedImages/ModelBasedImage7", sheet_png(7u8)),
+            ("swXmlContents/Tables", std.bytes.of_str("<Tables>${authored_table()}</Tables>")),
+        ])
+        let headers = e2e_build_part(["Short", "Long"], [])
+        let wire = first.clone()
+        wire.push_bytes(headers.view_of()[16u64..headers.len() - 1u64])
+        let loaded = load_sw_from_bytes(wire.view_of(), "Pin.SLDPRT", .Thumbnail)?
+        assert loaded.doc.diagnostics.has_errors()
+        assert loaded.doc.diagnostics.entries_view()[0].code == "modern.truncated_chunk"
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let png = std.path.OsPath.from_str("out.png")
+        std.sys.Fs.write_os(file, wire)?
+        std.sys.Fs.write_os(png, b"original")?
+        assert run_thumb(file, png) == 1u8
+        assert run_thumb(file, png, .None, .Some(7u32)) == 1u8
+        assert run_table(file, 0u32, .Some(png.clone())) == 1u8
+        assert run_bom(file, .Csv, .Some(png.clone())) == 1u8
+        assert std.sys.Fs.read("out.png")? == b"original"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("modern.truncated_chunk")
+    }
+}
+
+test "strict mesh rejects an inferred assembly without saved placements" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let xml = "<swSolidWorks><swHeader><swFile id='a' swPath='Cell.SLDASM'/><swFile id='p' swPath='Pin.SLDPRT'/></swHeader><swModelList><swModel id='part' swFileRef='p'><swReference swName='Pin' swModelRef='part' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/></swModel></swModelList></swSolidWorks>"
+        let wire = exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+            ("FaceTessellations", e2e_build_face_tess("Pin.SLDPRT")),
+        ])
+        let loaded = load_sw_from_bytes(wire.view_of(), "Cell")?
+        assert loaded.doc.meta.file_kind is .Assembly && loaded.doc.assembly.is_none()
+        assert loaded.doc.scene.total_triangles() == 3u64
+        assert !mesh_diagnostics_ok(loaded.doc.diagnostics, true, false)
+        let out = std.path.OsPath.from_str("out.stl")
+        let strict = ExchangeSelection { strict_mesh: true }
+        std.sys.Fs.write("Cell", wire)?
+        std.sys.Fs.write("Cell.SLDASM", wire)?
+        assert run_convert(std.path.OsPath.from_str("Cell"), .Stl, out, false, .None, .None, strict) == 1u8
+        assert run_convert(std.path.OsPath.from_str("Cell.SLDASM"), .Stl, out, false, .None, .None, strict) == 1u8
+    }
+}
+
+test "active nested preview takes precedence over a global fallback" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let w = std.bytes.Writer.new()
+        w.push_bytes(e2e_build_part(["Short", "Long"], []))
+        let selected = sheet_png(1u8)
+        let global = sheet_png(2u8)
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-1/PreviewPNG", selected.view_of())
+        let first = w.into_vec()
+        let second = std.bytes.Writer.new()
+        second.push_bytes(first)
+        e2e_push_modern_chunk(mut second, 3u8, "PreviewPNG", global.view_of())
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let out = std.path.OsPath.from_str("out.png")
+        std.sys.Fs.write_os(file, first)?
+        assert run_thumb(file, out) == 0u8 && std.sys.Fs.read("out.png")? == selected
+        std.sys.Fs.write_os(file, second.into_vec())?
+        assert run_thumb(file, out) == 0u8 && std.sys.Fs.read("out.png")? == selected
+    }
+}

@@ -1,0 +1,60 @@
+namespace typeo_sw
+
+priv fn material_fixture_xml() -> str {
+    "<materials><material name=\"DB|Brass\" matid=\"2\"><swatchcolor RGB=\"895956\"/></material><material name=\"DB|Aluminum\" matid=\"21\"><swatchcolor RGB=\"e5EaEd\"/></material><configurationslist><configuration name=\"Plain\" material=\"DB|Brass|2\"/><configuration name=\"Machined\" material=\"DB|Aluminum|21\"/></configurationslist></materials>"
+}
+
+test "material binding preserves metadata order and resolves exact configuration name and material ID" {
+    let xml = material_fixture_xml()
+    let w = std.bytes.Writer.new()
+    w.push_u16_le(0xFEFFu16)
+    for u in std.utf16.utf8_to_utf16(xml) { w.push_u16_le(u) }
+    let bytes = w.into_vec()
+    let diag = typeo_core.DiagnosticLog.new()
+    let (mats, selected) = parse_material_tree_with_binding(bytes.view_of(), mut diag, .Some("Machined"))
+    assert selected == .Some(1u64)
+    assert mats.len() == 2u64 && mats[0].name == "DB|Brass" && mats[1].name == "DB|Aluminum"
+    assert mats[0].color_rgba == typeo_core.ColorRgba.new(137.0f32 / 255.0f32, 89.0f32 / 255.0f32, 86.0f32 / 255.0f32, 1.0f32)
+    assert mats[1].color_rgba == typeo_core.ColorRgba.new(229.0f32 / 255.0f32, 234.0f32 / 255.0f32, 237.0f32 / 255.0f32, 1.0f32)
+    let active_first = parse_material_tree(bytes.view_of(), mut diag, .Some("Machined"))
+    assert active_first[0].name == "DB|Aluminum" && active_first[1].name == "DB|Brass"
+    assert diag.is_empty()
+}
+
+test "material binding does not substitute an inactive, stale, conflicting or ambiguous definition" {
+    let cases: [str; 5] = [
+        "<materials><material name=\"A\"/><configurationslist><configuration name=\"Other\" material=\"A\"/></configurationslist></materials>",
+        "<materials><material name=\"A\" matid=\"1\"/><configurationslist><configuration name=\"Current\" material=\"A|12\"/></configurationslist></materials>",
+        "<materials><material name=\"A\"/><material name=\"A\"/><configurationslist><configuration name=\"Current\" material=\"A\"/></configurationslist></materials>",
+        "<materials><material name=\"A\"/><material name=\"B\"/><configurationslist><configuration name=\"Current\" material=\"A\"/><configuration name=\"Current\" material=\"B\"/></configurationslist></materials>",
+        "<materials><material name=\"A\"/><material name=\"B\"/></materials>",
+    ]
+    for xml in cases {
+        let diag = typeo_core.DiagnosticLog.new()
+        let (mats, selected) = parse_material_tree_with_binding(xml, mut diag, .Some("Current"))
+        assert !mats.is_empty() && selected is .None
+        assert diag.entries[0].code == "sw.material_not_bound"
+    }
+}
+
+test "material binding accepts name-only keys and uses swatches only as physical color fallback" {
+    let xml = "<materials><material name=\"A\" rgb=\"1 0 0\"><swatchcolor RGB=\"0000ff\"/></material><material name=\"B\"><swatchcolor RGB=\"AAzzEE\"/></material><material name=\"C\" color=\"255 0 255 0.5\"/><configurationslist><configuration name=\"Current\" material=\"B\"/></configurationslist></materials>"
+    let diag = typeo_core.DiagnosticLog.new()
+    let (mats, selected) = parse_material_tree_with_binding(xml, mut diag, .Some("Current"))
+    assert selected == .Some(1u64)
+    assert mats[0].color_rgba == typeo_core.ColorRgba.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert mats[1].color_rgba == typeo_core.ColorRgba {}
+    assert mats[2].color_rgba == typeo_core.ColorRgba.new(1.0f32, 0.0f32, 1.0f32, 0.5f32)
+}
+
+test "material binding passes only the verified active material into the cached part scene" {
+    let a = typeo_core.ContainerArchive.new(typeo_core.ContainerKind.ModernSw)
+    a.add_stream("swXmlContents/MATERIALTREE", std.bytes.of_str(material_fixture_xml()), false)
+    a.add_stream("FaceTessellations", build_synthetic_face_tess("Pin.SLDPRT"), false)
+    let info = "<Properties><property name=\"SW-Configuration Name\"><vt:lpwstr>Machined</vt:lpwstr></property></Properties>"
+    a.add_stream("docProps/ISolidWorksInformation.xml", std.bytes.of_str(info), false)
+    let doc = parse_document(a, [], "Pin.SLDPRT")
+    assert doc.meta.materials.len() == 2u64 && doc.scene.materials.len() == 1u64
+    assert doc.scene.meshes[0].material_index == .Some(0u32)
+    assert doc.scene.materials[0].name == "DB|Aluminum"
+}

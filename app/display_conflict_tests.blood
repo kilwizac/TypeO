@@ -1,0 +1,22 @@
+namespace typeo
+
+test "a conflicting root display number and saved name cannot select the wrong linked mesh or thumbnail" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let w = std.bytes.Writer.new()
+        w.push_bytes(e2e_build_part(["Short", "Long"], []))
+        let face = e2e_build_face_tess("Pin.SLDPRT")
+        e2e_push_modern_chunk(mut w, 3u8, "swXmlContents/COMPINSTANCETREE", display_audit_tree("swConfigurationId='0'").view_of())
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-0/DisplayLists", display_audit_linked(face.view_of()).view_of())
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-0-PreviewPNG", sheet_png(1u8).view_of())
+        e2e_push_modern_chunk(mut w, 3u8, "PreviewPNG", sheet_png(2u8).view_of())
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let out = std.path.OsPath.from_str("saved")
+        std.sys.Fs.write_os(file, w.into_vec())?
+        std.sys.Fs.write_os(out, b"old")?
+        assert run_thumb(file, out) == 1u8
+        assert run_convert(file, .Glb, out, false, .None, .None) == 1u8
+        assert run_convert(file, .Stl, out, false, .None, .None, ExchangeSelection { strict_mesh: true }) == 1u8
+        assert std.sys.Fs.read_text("saved")? == "old"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.configuration_conflict")
+    }
+}

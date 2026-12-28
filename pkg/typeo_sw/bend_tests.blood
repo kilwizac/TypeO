@@ -1,0 +1,377 @@
+namespace typeo_sw
+
+priv fn bend_class(mut w: std.bytes.Writer, name: [u8]) {
+    w.push_u32_le(0x0001_FFFFu32)
+    w.push_u16_le(name.len().to_u16())
+    w.push_bytes(name)
+}
+
+priv fn bend_parameter(mut w: std.bytes.Writer, name: str, mm: f64) {
+    w.push_u16_le(0x8007u16)
+    tess_fixture_string(mut w, name)
+    w.push_u64_le(2.0f64.to_bits())
+    w.push_u32_le(std.u32.MAX)
+    w.push_u32_le(0u32)
+    tess_fixture_string(mut w, "")
+    w.push_u16_le(0u16)
+    w.push_u64_le((mm / 1000.0f64).to_bits())
+}
+
+priv fn bend_index(mut w: std.bytes.Writer, point: u16) {
+    w.push_u16_le(point)
+    w.push_u32_le(std.u32.MAX)
+    w.push_u32_le(0u32)
+}
+
+priv fn bend_handle(mut w: std.bytes.Writer, point: u16, tag: u16 = 0x80D2u16) {
+    w.push_u16_le(tag)
+    bend_index(mut w, point)
+}
+
+priv fn fixture_vector(mut w: std.bytes.Writer, point: typeo_core.Vec3) {
+    for coordinate in [point.x, point.y, point.z] { w.push_u64_le(coordinate.to_bits()) }
+}
+
+priv fn fixture_planes(mut w: std.bytes.Writer, level: f64) {
+    bend_class(mut w, b"sgExtEnt_c")
+    bend_class(mut w, b"moCompEdge_c")
+    let x = typeo_core.VEC3_X
+    let y = typeo_core.VEC3_Y
+    let z = typeo_core.VEC3_Z
+    for (label, a, b, external) in [("side", y, z, false), ("base", z, x, false), ("end", x, y, false), ("cap", x, y, true)] {
+        if external { bend_class(mut w, b"moCompFace_c") }
+        fixture_vector(mut w, if external { z.scale(level / 1000.0f64) } else { typeo_core.VEC3_ZERO })
+        fixture_vector(mut w, a)
+        fixture_vector(mut w, b)
+        w.push_bytes([0u8; 64])
+        w.push_u16_le(0x0100u16)
+        tess_fixture_string(mut w, label)
+        w.push_u64_le(0u64)
+        if external {
+            w.push_u8(1u8)
+            fixture_vector(mut w, typeo_core.Vec3.new(0.015f64, 0.007f64, level / 1000.0f64))
+        } else { w.push_u8(0u8) }
+    }
+}
+
+priv fn fixture_dimension(mut w: std.bytes.Writer, label: str, value: f64, inactive: bool = false) {
+    w.push_u32_le(0u32)
+    if label == "Run" {
+        w.push_u16_le(0x005Au16)
+        w.push_bytes([0u8; 20])
+    } else {
+        w.push_u16_le(0x8059u16)
+        bend_parameter(mut w, label, value)
+        w.push_bytes([0u8; 21])
+    }
+    let driven = if label == "Level" { 1u16 } else { 0u16 }
+    w.push_u16_le(driven)
+    w.push_u32_le(if label == "Radius" { 3u32 } else { 1u32 })
+    w.push_u16_le(2u16 + driven)
+    w.push_u16_le(if inactive { 1u16 } else { 0u16 })
+    w.push_u32_le(0u32)
+}
+
+priv fn fixture_dimension_tail(mut w: std.bytes.Writer, kind: u16) {
+    w.push_u16_le(1u16)
+    w.push_u16_le(kind)
+    w.push_u16_le(1u16)
+    w.push_bytes([0u8; 28])
+}
+
+priv fn fixture_constraint(mut w: std.bytes.Writer, kind: u32) {
+    w.push_u32_le(kind)
+    w.push_u16_le(2u16)
+    w.push_u32_le(0u32)
+    w.push_u32_le(0xFFFEu32)
+}
+
+priv fn fixture_ref_handle(mut w: std.bytes.Writer) {
+    w.push_u16_le(0x8009u16)
+    w.push_u16_le(2u16)
+    w.push_bytes([0u8; 90])
+}
+
+priv fn fixture_constraints(mut w: std.bytes.Writer, level: f64, duplicate: bool) {
+    w.push_u16_le(1u16)
+    bend_class(mut w, b"sgCircleDim")
+    fixture_dimension(mut w, "Radius", 15.0f64, true)
+    bend_handle(mut w, 0u16, 0x8074u16)
+    bend_class(mut w, b"sgEntHandle")
+    w.push_bytes([0u8; 46])
+    w.push_u16_le(if duplicate { 8u16 } else { 7u16 })
+    bend_class(mut w, b"sgPntPntDist")
+    fixture_dimension(mut w, "Unused", 0.0f64, true)
+    bend_class(mut w, b"sgPointHandle")
+    bend_index(mut w, 0u16)
+    bend_handle(mut w, 3u16)
+    fixture_dimension_tail(mut w, 1u16)
+    bend_class(mut w, b"sgPoint3DPlaneDist")
+    fixture_dimension(mut w, "Old", 77.0f64, true)
+    bend_handle(mut w, 0u16)
+    bend_class(mut w, b"sg3DPlaneHandle")
+    bend_index(mut w, 0u16)
+    fixture_dimension_tail(mut w, 2u16)
+    for (name, value, plane) in [("Side", 15.0f64, 0u16), ("Base", 7.0f64, 1u16), ("End", 30.0f64, 2u16)] {
+        w.push_u16_le(0x80CAu16)
+        fixture_dimension(mut w, name, value)
+        bend_handle(mut w, 0u16)
+        bend_handle(mut w, plane, 0x80D4u16)
+        fixture_dimension_tail(mut w, 2u16)
+    }
+    w.push_u16_le(0x80C8u16)
+    fixture_dimension(mut w, "Run", 0.0f64)
+    bend_handle(mut w, 4u16)
+    bend_handle(mut w, 1u16)
+    fixture_dimension_tail(mut w, 1u16)
+    let inputs = if duplicate { 2u64 } else { 1u64 }
+    for _ in 0..inputs {
+        w.push_u16_le(0x80CAu16)
+        fixture_dimension(mut w, "Level", level)
+        bend_handle(mut w, 1u16)
+        bend_handle(mut w, 2u16, 0x80D4u16)
+        fixture_dimension_tail(mut w, 2u16)
+    }
+    w.push_u32_le(0u32)
+    w.push_u16_le(2u16)
+    w.push_u64_le(0u64)
+    w.push_u32_le(std.u32.MAX)
+    w.push_bytes([0u8; 16])
+    for line in [0u16, 1u16] {
+        fixture_constraint(mut w, 50u32)
+        bend_handle(mut w, line, 0x8071u16)
+        w.push_bytes([0u8; 28])
+        if line == 1u16 { w.push_u16_le(0u16) }
+    }
+    for line in [0u16, 1u16] {
+        fixture_constraint(mut w, 6u32)
+        bend_handle(mut w, 0u16, 0x8074u16)
+        bend_handle(mut w, line, 0x8071u16)
+        w.push_bytes([0u8; 68])
+    }
+    fixture_constraint(mut w, 9u32)
+    bend_handle(mut w, 3u16, 0x80D4u16)
+    bend_handle(mut w, 1u16)
+    w.push_bytes([0u8; 68])
+    fixture_constraint(mut w, 10u32)
+    bend_handle(mut w, 1u16, 0x8074u16)
+    bend_handle(mut w, 1u16)
+    w.push_bytes([0u8; 52])
+    bend_class(mut w, b"suObList")
+    w.push_u16_le(5u16)
+    bend_class(mut w, b"moDisplayDistanceDim_c")
+}
+
+priv fn bend_fixture(level: f64, cached: f64, wrapper: f64, duplicate: bool = false) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    let lhs = "\"Run@Loop Ω\""
+    let rhs = "90-((\"Level@Loop Ω\"-10)/2)"
+    let saved = 90.0f64 - (cached - 10.0f64) / 2.0f64
+    let top = level + saved
+    w.push_bytes(b"unrelated prefix")
+    bend_class(mut w, b"moRelMgr_c")
+    w.push_u16_le(1u16)
+    bend_class(mut w, b"moRelation_c")
+    tess_fixture_string(mut w, "$lhs=$rhs")
+    w.push_u16_le(0x0200u16)
+    w.push_u32_le(0u32)
+    bend_class(mut w, b"moRelEquationSide_c")
+    w.push_u16_le(1u16)
+    bend_class(mut w, b"moRelDimension_c")
+    w.push_u32_le(0u32)
+    bend_class(mut w, b"moDimRefWrapper_c")
+    w.push_u64_le((wrapper / 1000.0f64).to_bits())
+    bend_class(mut w, b"moRefDimHandle_c")
+    fixture_ref_handle(mut w)
+    bend_class(mut w, b"moRefDim2E_c")
+    w.push_u32_le(3u32)
+    bend_class(mut w, b"moLengthParameter_c")
+    bend_parameter(mut w, "Run", saved)
+    bend_class(mut w, b"sgSketch")
+    w.push_u32_le(6u32)
+    for (x, z, links, index) in [
+        (-15.0f64, 30.0f64, 1u16, 0u16), (15.0f64, level, 1u16, 1u16),
+        (0.0f64, top, 1u16, 2u16), (-15.0f64, top, 2u16, 3u16), (15.0f64, top, 2u16, 4u16),
+        (15.0f64, level + 5.0f64, 1u16, 5u16),
+    ] {
+        w.push_u64_le(1.0f64.to_bits())
+        w.push_u64_le(0u64)
+        w.push_u16_le(14u16)
+        fixture_vector(mut w, typeo_core.Vec3.new(x / 1000.0f64, 0.007f64, z / 1000.0f64))
+        w.push_u16_le(if index == 5u16 { 8u16 } else { 0u16 })
+        w.push_u16_le(links)
+        if index == 0u16 {
+            bend_class(mut w, b"sgLineHandle")
+            bend_index(mut w, 0u16)
+        } else if index == 1u16 {
+            bend_handle(mut w, 1u16, 0x8071u16)
+        } else if index == 3u16 {
+            bend_handle(mut w, 0u16, 0x8071u16)
+            bend_class(mut w, b"sgArcHandle")
+            bend_index(mut w, 0u16)
+        } else if index == 4u16 {
+            bend_handle(mut w, 0u16, 0x8074u16)
+            bend_handle(mut w, 1u16, 0x8071u16)
+        } else { w.push_u16_le(0u16) }
+    }
+    fixture_planes(mut w, level)
+    fixture_constraints(mut w, level, duplicate)
+    for point in [4u16, 1u16] {
+        w.push_u32_le(72u32)
+        w.push_u32_le(1001u32)
+        bend_handle(mut w, point)
+        if point == 4u16 { w.push_bytes([0u8; 77]) } else { w.push_bytes([0u8; 62]) }
+    }
+    tess_fixture_string(mut w, lhs)
+    w.push_u32_le(1u32)
+    w.push_u32_le(0u32)
+    w.push_u32_le(std.utf16.utf8_to_utf16(lhs).len().to_u32())
+    w.push_u32_le(0u32)
+    tess_fixture_string(mut w, lhs)
+    w.push_u32_le(0u32)
+    w.push_u32_le(1u32)
+    w.push_u16_le(0x003Cu16)
+    w.push_u16_le(0x803Du16)
+    w.push_u16_le(12u16)
+    let offset = 0u32
+    for token in ["=", "90", "-", "(", "(", "\"Level@Loop Ω\"", "-", "10", ")", "/", "2", ")"] {
+        let input = token.starts_with("\"")
+        if token == "=" {
+            bend_class(mut w, b"moRelOperator_c")
+        } else if token == "90" {
+            bend_class(mut w, b"moRelValue_c")
+        } else if input {
+            w.push_u16_le(0x804Au16)
+            w.push_u32_le(0u32)
+            w.push_u16_le(0x804Cu16)
+            w.push_u64_le((cached / 1000.0f64).to_bits())
+            w.push_u16_le(0x804Eu16)
+            fixture_ref_handle(mut w)
+            w.push_bytes([0u8; 50])
+        } else { w.push_u16_le(0x8139u16) }
+        tess_fixture_string(mut w, token)
+        w.push_u32_le(if input { 1u32 } else { 8u32 })
+        w.push_u32_le(offset)
+        offset += std.utf16.utf8_to_utf16(token).len().to_u32()
+        w.push_u32_le(offset)
+        offset += 1u32
+        w.push_u32_le(if input { 0u32 } else if unsigned_decimal(token).is_some() { 2u32 } else { 3u32 })
+    }
+    tess_fixture_string(mut w, " = $rhs")
+    w.push_u64_le(0u64)
+    w.into_vec()
+}
+
+priv fn bend_features() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for (name, label, id) in [("mo3DProfileFeature_c", "Loop Ω", 72u32), ("moSweep_c", "Pipe", 91u32)] {
+        bend_class(mut w, name)
+        w.push_u16_le(0x8007u16)
+        tess_fixture_string(mut w, label)
+        w.push_u64_le(0u64)
+        w.push_u32_le(id)
+        if id == 72u32 { bend_class(mut w, b"moSketchChain_c") }
+    }
+    w.into_vec()
+}
+
+priv fn bend_keywords(level: str) -> str {
+    "<Keywords><Configuration Name=\"Solo\" id=\"8\"/><Feature Name=\"Pipe\" id=\"91\"><Dimension Name=\"Wall\">1.5</Dimension><Dimension Name=\"Tube\">&lt;MOD-DIAM&gt;8</Dimension></Feature><Sketch Name=\"Loop Ω\" id=\"72\"><Dimension Name=\"Level\">$level</Dimension><Dimension Name=\"Run\">80</Dimension><Dimension Name=\"Side\">15</Dimension><Dimension Name=\"Base\">7</Dimension><Dimension Name=\"End\">30</Dimension></Sketch></Keywords>"
+}
+
+priv fn read_fixture_bend(data: [u8], level: str, unit: str = "0") -> Option<SavedBend> {
+    let info = "<Properties><property name=\"SW_UnitsLinear\"><i4>$unit</i4></property><property name=\"SW_UnitsLinearDecimalPlaces\"><i4>2</i4></property></Properties>"
+    let cfg = ConfigInfo { name: "Solo", index: 8u32, active: true, needs_update: .Some(false) }
+    saved_bend(cfg, data, bend_features().view_of(), bend_keywords(level), info)
+}
+
+test "return bend binds dimension handles and evaluates a single affine length, never the wrapper alone" {
+    let a = bend_fixture(20.0f64, 30.0f64, 85.0f64)
+    let .Some(b) = read_fixture_bend(a.view_of(), "20") else { assert false; return }
+    assert b.lengths.target == "Run@Loop Ω" && b.lengths.input == "Level@Loop Ω"
+    assert b.lengths.saved_mm == 80.0f64 && b.lengths.evaluated_mm == 85.0f64
+    assert b.lengths.input_mm == 20.0f64 && b.lengths.cached_input_mm == 30.0f64
+    let fresh = bend_fixture(30.0f64, 30.0f64, 85.0f64)
+    let .Some(c) = read_fixture_bend(fresh.view_of(), "30") else { assert false; return }
+    assert c.lengths.saved_mm == c.lengths.evaluated_mm
+    assert read_fixture_bend(a.view_of(), "20", "3").is_none()
+    assert read_fixture_bend(a.view_of(), "20.02").is_none()
+    assert read_fixture_bend(a.view_of(), "20</Dimension><Dimension Name=\"Level\">20").is_none()
+    let .Some(conflict) = read_fixture_bend(bend_fixture(20.0f64, 30.0f64, 81.0f64).view_of(), "20") else { assert false; return }
+    assert !conflict.lengths.corroborated && c.lengths.corroborated && b.lengths.corroborated
+    let m = hollow_return(conflict)
+    assert reconcile_bend(mut m, conflict, false).is_some()
+    assert reconcile_bend(mut m, conflict, true).is_none() && m == hollow_return(conflict)
+    assert read_fixture_bend(bend_fixture(20.0f64, 30.0f64, 85.0f64, true).view_of(), "20").is_none()
+}
+
+test "return bend rejects broken relation records, mismatched point handles, duplicate classes and short reads" {
+    let source = bend_fixture(20.0f64, 30.0f64, 85.0f64)
+    let bytes = source.view_of()
+    let .Some(eq) = length_relation(bytes) else { assert false; return }
+    for n in 0..bytes.len() { assert length_relation(bytes[0u64..n]).is_none() }
+    for at in [
+        bytes.find(0u64, bytes.len(), b"moRelMgr_c") + b"moRelMgr_c".len(),
+        bytes.find(0u64, bytes.len(), b"moRelEquationSide_c") - 12u64,
+        bytes.find(0u64, bytes.len(), b"moRefDimHandle_c") + b"moRefDimHandle_c".len() + 40u64,
+        bytes.find(0u64, bytes.len(), b"sgSketch") + b"sgSketch".len(),
+        bytes.find(0u64, bytes.len(), b"moRelOperator_c") - 8u64,
+        eq.handles_end - 82u64, eq.handles_end - 72u64, eq.handles_end - 179u64,
+        bytes.len() - 1u64, bytes.len() - 10u64,
+    ] {
+        let bad = source.clone()
+        bad[at] ^= 1u8
+        assert read_fixture_bend(bad.view_of(), "20").is_none()
+    }
+    let duplicate = source.clone()
+    duplicate.push_bytes(b"sgSketch")
+    assert read_fixture_bend(duplicate.view_of(), "20").is_none()
+}
+
+test "return bend refuses to move a port, a driven anchor, a missing tangent or an unrelated reference" {
+    let source = bend_fixture(20.0f64, 30.0f64, 85.0f64)
+    let bytes = source.view_of()
+    let axis = bytes.find(0u64, bytes.len(), b"suObList") - 6u64 - 518u64
+    let anchor = bytes.find(0u64, bytes.len(), b"S\x00i\x00d\x00e\x00") + 8u64 + 30u64 + 23u64
+    let input = axis - 34u64 - 70u64
+    let plane = bytes.find(0u64, bytes.len(), b"moCompFace_c") + b"moCompFace_c".len()
+    let point = bytes.find(0u64, bytes.len(), b"sgLineHandle") + b"sgLineHandle".len()
+    for at in [
+        axis, axis + 54u64 + 16u64, axis + 110u64, axis + 216u64 + 28u64,
+        axis + 322u64 + 4u64, axis + 322u64 + 6u64, axis + 322u64 + 16u64, axis + 322u64 + 28u64,
+        axis + 428u64 + 16u64, axis + 428u64 + 28u64, anchor + 6u64, anchor + 14u64, anchor + 26u64,
+        input - 2u64, input + 4u64, input + 6u64, input + 14u64, input + 26u64, plane + 23u64, plane + 31u64, point,
+    ] {
+        let bad = source.clone()
+        bad[at] ^= 1u8
+        assert read_fixture_bend(bad.view_of(), "20").is_none()
+    }
+    let moved = source.clone()
+    moved[axis + 322u64 + 28u64] = 4u8
+    moved[axis + 428u64 + 28u64] = 4u8
+    assert read_fixture_bend(moved.view_of(), "20").is_none()
+    let stale = source.clone()
+    stale[anchor + 14u64] = 4u8
+    assert read_fixture_bend(stale.view_of(), "20").is_none()
+}
+
+test "return bend formula has bounded precedence and rejects variable divisors and singular expressions" {
+    let times = LengthToken.Operator { op: '*' }
+    let plus = LengthToken.Operator { op: '+' }
+    let divide = LengthToken.Operator { op: '/' }
+    let two = LengthToken.Literal { value: 2.0f64 }
+    let zero = LengthToken.Literal { value: 0.0f64 }
+    let x = LengthToken.Input
+    let at = 0u64
+    assert affine_length([two, plus, x, times, two], mut at, 1u32, 0u32) == .Some((2.0f64, 2.0f64))
+    assert at == 5u64
+    for bad in [[two, divide, x], [x, times, x], [x, divide, zero], [x, plus, times], [x, two, two]] {
+        at = 0u64
+        assert affine_length(bad, mut at, 1u32, 0u32).is_none()
+    }
+    at = 0u64
+    assert affine_length([LengthToken.Operator { op: '(' }; 20], mut at, 1u32, 0u32).is_none()
+    for invalid in ["", "1..1", "NaN", "+1", "1e-2", "9mm", "1,2", "1+2"] {
+        assert unsigned_decimal(invalid).is_none()
+    }
+}

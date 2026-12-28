@@ -1,0 +1,228 @@
+namespace typeo
+
+@derive(Copy)
+priv struct MeshGap {
+    instance: u64
+    node: u64
+}
+
+@derive(Copy)
+priv struct MeshFillBudget {
+    bytes: u64 = typeo_container.DEFAULT_MAX_ARCHIVE_BYTES
+    expanded: u64 = 536_870_912u64
+    vertices: u64 = 4_000_000u64
+    triangles: u64 = 8_000_000u64
+    placed: u64 = 24_000_000u64
+}
+
+priv fn collect_mesh_gaps(
+    tree: typeo_sw.AssemblyTree, scene: typeo_core.SceneIR, instances: [u32], nodes: [u32],
+    depth: u64, mut gaps: Vec<MeshGap>,
+) -> bool {
+    if depth > 64u64 || instances.len() != nodes.len() { return false }
+    for k in 0..instances.len() {
+        let i = instances[k].to_u64()
+        let n = nodes[k].to_u64()
+        if i >= tree.instances.len() || n >= scene.nodes.len() { return false }
+        let inst = tree.instances[i]
+        let node = scene.nodes[n]
+        if inst.hidden || inst.suppressed { continue }
+        if inst.occurrence_name() != node.name || inst.transform != node.transform || !inst.has_transform
+            || !inst.transform.is_rigid_placement() { return false }
+        if !inst.children.is_empty() {
+            if !collect_mesh_gaps(tree, scene, inst.children.view_of(), node.children.view_of(), depth + 1u64, mut gaps) {
+                return false
+            }
+        } else if node.mesh_indices.is_empty() {
+            if !(typeo_core.SwFileKind.from_path(inst.file_path) is .Part) { return false }
+            gaps.push(MeshGap { instance: i, node: n })
+        }
+    }
+    true
+}
+
+priv fn matching_part_mesh(
+    move doc: typeo_sw.SwDocument, mut part: StepPartReport, mut budget: MeshFillBudget, mut diag: typeo_core.DiagnosticLog,
+) -> Option<typeo_core.SceneIR> {
+    if !(doc.meta.file_kind is .Part) || doc.assembly.is_some() {
+        diag.error("mesh.not_part", "expected a part, not an assembly or drawing")
+        return .None
+    }
+    let .Some(cfg) = part.configuration.clone() else { return .None }
+    let matches = 0u64
+    for config in doc.configuration_details {
+        if config.name != cfg { continue }
+        matches += 1u64
+        part.source_stamp = config.last_modified_stamp
+        if config.needs_update == .Some(true) {
+            diag.error("mesh.stale_configuration", "cannot fill from '$cfg' because it needs a rebuild")
+        }
+    }
+    if matches != 1u64 || part.expected_stamp.is_none() || part.source_stamp != part.expected_stamp {
+        diag.error("mesh.unverified_source", "cannot verify the exact configuration '$cfg' and matching revision stamp")
+    }
+    for blob in doc.parasolid_blobs {
+        if blob.bytes.len() > budget.expanded {
+            diag.error("mesh.transmit_limit", "cumulative part data exceeds 512 MiB")
+            return .None
+        }
+        budget.expanded -= blob.bytes.len()
+    }
+    for d in doc.diagnostics.entries_view() {
+        if !(d.severity is .Info) { diag.push(exact_diagnostic(d)) }
+    }
+    if diag.has_errors() { return .None }
+    let verified_display = doc.meta.model_stamp == part.expected_stamp && doc.meta.display_stamp == part.expected_stamp
+    if doc.configuration_details.len() == 1u64 && doc.meta.active_configuration == part.configuration
+        && (doc.meta.model_stamp.is_none() || doc.meta.model_stamp == part.expected_stamp)
+        && (doc.meta.display_stamp.is_none() || doc.meta.display_stamp == part.expected_stamp)
+        && !doc.scene.meshes.is_empty() && mesh_diagnostics_ok(diag, true, true, verified_display) {
+        diag.info("mesh.matched_display", "using the saved display of the only configuration '$cfg'")
+        return .Some(move doc.scene)
+    }
+    let strict = ExchangeSelection { require_solids: true, match_revisions: true }
+    let model = decode_part(doc, 1.0f64, strict, mut part, mut diag, [])?
+    try {
+        let generated = typeo_export.tessellate_solids(model, part.reference)?
+        diag.info("mesh.matched_solid", "generated display from the matching saved solids of '$cfg'")
+        .Some(move generated)
+    } catch {
+        e => {
+            diag.error("mesh.generation_failed", std.text.show(e))
+            .None
+        },
+    }
+}
+
+priv fn append_part_mesh(
+    mut scene: typeo_core.SceneIR, move child: typeo_core.SceneIR, name: str, mut budget: MeshFillBudget,
+) -> Option<u32> {
+    if !(child.units is .Meters) || child.meshes.is_empty() || child.total_vertices() > budget.vertices
+        || child.total_triangles() > budget.triangles || scene.materials.len() + child.materials.len() > 65_535u64 {
+        return .None
+    }
+    for node in child.nodes {
+        if node.transform != typeo_core.Mat4.identity() || node.hidden || node.suppressed { return .None }
+    }
+    budget.vertices -= child.total_vertices()
+    budget.triangles -= child.total_triangles()
+    let base = scene.materials.len().to_u32()
+    scene.materials.append_move(move child.materials)
+    let combined = typeo_core.TriMesh.new(name.clone())
+    for mesh in move child.meshes {
+        if !mesh.validate() || mesh.normals.len() != mesh.positions.len() || mesh.indices.is_empty() { return .None }
+        for span in mesh.face_spans { if span.material_index.is_some() { return .None } }
+        let mat: Option<u32> = if mesh.material_index is .Some(id) {
+            if id.to_u64() + base.to_u64() >= scene.materials.len() { return .None }
+            .Some(id + base)
+        } else { .None }
+        combined.face_spans.push(typeo_core.FaceSpan {
+            start_index: combined.indices.len().to_u32(), index_count: mesh.indices.len().to_u32(), material_index: mat,
+        })
+        let offset = combined.vertex_count().to_u32()
+        for index in mesh.indices { combined.indices.push(index + offset) }
+        combined.positions.append_move(move mesh.positions)
+        combined.normals.append_move(move mesh.normals)
+        combined.bounds = combined.bounds.merge(mesh.bounds)
+    }
+    .Some(scene.add_mesh(move combined))
+}
+
+priv fn fill_assembly_gaps(
+    file: std.path.OsPath, selection: ExchangeSelection, archive: typeo_core.ContainerArchive,
+    tree: typeo_sw.AssemblyTree, mut scene: typeo_core.SceneIR, mut diag: typeo_core.DiagnosticLog, mut sources: Vec<str>,
+) -> Option<u64> needs { std.sys.Fs } {
+    if diag.has_errors() { return .None }
+    if tree.truncated || scene.root_nodes.len() != 1u64 || scene.root_nodes[0].to_u64() >= scene.nodes.len() {
+        diag.error("mesh.missing_tree", "expected a complete assembly occurrence tree")
+        return .None
+    }
+    let root = scene.root_nodes[0].to_u64()
+    let gaps: Vec<MeshGap> = []
+    if !scene.nodes[root].mesh_indices.is_empty()
+        || !collect_mesh_gaps(tree, scene, tree.root_instances.view_of(), scene.nodes[root].children.view_of(), 0u64, mut gaps) {
+        diag.error("mesh.unverified_tree", "cannot bind the saved display to a complete rigid assembly hierarchy")
+        return .None
+    }
+    if gaps.is_empty() { return .Some(0u64) }
+    if !tree.body_targets.is_empty() {
+        diag.error("mesh.assembly_edits", "cannot fill missing occurrences in an assembly with saved body replacements")
+        return .None
+    }
+    for d in diag.entries_view() {
+        if d.code == "sw.assembly_features" || d.code == "sw.configuration_needs_update"
+            || d.code == "sw.tess_occurrence_tree_invalid" || d.code == "sw.tess_display_invalid" {
+            diag.error("mesh.unverified_tree", "cannot fill from part files when assembly edits, freshness or placement are unresolved")
+            return .None
+        }
+    }
+    let resolver = new_part_resolver(file, selection, mut diag)
+    let indexed: std.SecureMap<str, u32> = reference_map()
+    let budget = MeshFillBudget {}
+    let original_count = diag.len()
+    let replaced: Vec<bool> = Vec.filled(scene.nodes.len(), false)
+    if diag.has_errors() { return .None }
+    for gap in gaps {
+        let inst = tree.instances[gap.instance]
+        if inst.virtual_component {
+            diag.error("mesh.unverified_reference", "cannot fill a virtual occurrence from a local part")
+            return .None
+        }
+        let key = part_identity(inst)
+        let index = if indexed.get_cloned_str(key) is .Some(id) {
+            id
+        } else {
+            let base = typeo_sw.path_basename(inst.file_path)
+            let segments = safe_reference_segments(inst.file_path)
+            if segments is .None || inst.config_name.is_empty() || inst.last_modified_stamp.is_none()
+                || indexed.len() >= 4096u64 {
+                diag.error("mesh.unverified_reference", "missing, over-limit or unverified mesh reference '$base'")
+                return .None
+            }
+            if segments is .Some(parts) && embedded_part_stream(parts, false).is_some() {
+                diag.error("mesh.embedded_reference", "refusing to substitute local geometry for embedded part '$base'")
+                return .None
+            }
+            let part = StepPartReport {
+                reference: base.clone(), configuration: .Some(inst.config_name.clone()),
+                expected_stamp: inst.last_modified_stamp, source: .None,
+            }
+            resolve_part(mut resolver, tree, gap.instance, tree.instances.len(), mut part, mut diag)
+            let .Some(path) = part.source.clone() else { return .None }
+            let local = typeo_core.DiagnosticLog.new()
+            let .Some(child) = read_component(archive, part, mut budget.bytes, mut local, true) else {
+                diag.merge(move local)
+                return .None
+            }
+            let result = matching_part_mesh(move child.doc, mut part, mut budget, mut local)
+            for d in move local.entries {
+                d.message = "$base: ${d.message}"
+                diag.push(move d)
+            }
+            let .Some(source) = move result else { return .None }
+            let .Some(id) = append_part_mesh(mut scene, move source, base, mut budget) else {
+                diag.error("mesh.unsupported_component", "part display is invalid or exceeds the component mesh budget: '$base'")
+                return .None
+            }
+            sources.push(move path)
+            indexed.insert(move key, id)
+            id
+        }
+        let triangles = scene.meshes[index.to_u64()].triangle_count()
+        if triangles > budget.placed {
+            diag.error("mesh.instance_limit", "additional geometry exceeds 24 million placed triangles")
+            return .None
+        }
+        budget.placed -= triangles
+        scene.nodes[gap.node].mesh_indices.push(index)
+        replaced[gap.node] = true
+    }
+    for i in 0..original_count {
+        if diag.entries[i].code == "sw.tess_configuration_mismatch" && diag.entries[i].entity_id is .Some(node)
+            && node < replaced.len() && replaced[node] {
+            diag.entries[i].code = "sw.tess_replaced_configuration"
+            diag.entries[i].message = "replaced a wrong-configuration display at scene node $node with a revision-matched part"
+        }
+    }
+    .Some(gaps.len())
+}

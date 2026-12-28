@@ -1,0 +1,146 @@
+namespace typeo_export
+
+priv fn net_arc_surface(mode: u64) -> typeo_core.Surface {
+    let x = typeo_core.VEC3_X.scale(2.0f64)
+    let y = typeo_core.VEC3_Y.scale(2.0f64)
+    let z = typeo_core.VEC3_Z.scale(3.0f64)
+    let w = 0.5f64.sqrt()
+    let weights: Vec<f64> = [1.0f64, 1.0f64, w, w, 1.0f64, 1.0f64]
+    if mode == 1u64 { weights[1] = -1.0f64 }
+    if mode == 2u64 { weights[3] = 1.0e-18f64 }
+    if mode == 3u64 { weights[2] = std.f64.NAN }
+    if mode == 4u64 { weights.truncate(5u64) }
+    typeo_core.Surface.BSplineSurface {
+        u_degree: 2u32, v_degree: 1u32, u_count: 3u32, v_count: if mode == 5u64 { std.u32.MAX } else { 2u32 },
+        control_points: [x, x.add(z), x.add(y), x.add(y).add(z), y, y.add(z)], weights,
+        u_knots: [2.0f64, if mode == 6u64 { 1.0f64 } else { 5.0f64 }], v_knots: [-4.0f64, 2.0f64],
+        u_mults: if mode == 7u64 { [3u32, 2u32] } else { [3u32, 3u32] },
+        v_mults: if mode == 8u64 { [2u32, std.u32.MAX] } else { [2u32, 2u32] },
+        u_closed: mode == 9u64, v_closed: false, rational: mode != 10u64,
+    }
+}
+
+priv fn net_arc_boundary(steps: u64) -> (SampledEdges, FaceBoundary) {
+    let s = SampledEdges { error: 0.02f64 }
+    let b = FaceBoundary {}
+    for top in [false, true] {
+        for i in 0..steps + 1u64 {
+            let f = (if top { steps - i } else { i }).to_f64() / steps.to_f64()
+            let (sn, cs) = (0.2f64 + f).sin_cos()
+            patch_test_add(mut s, mut b, typeo_core.Vec3.new(2.0f64 * cs, 2.0f64 * sn, if top { 2.5f64 } else { 0.5f64 }))
+        }
+    }
+    b.ends.push(b.ids.len().to_u32())
+    (move s, move b)
+}
+
+test "a rational net retains only its actual trimmed sector in both senses" {
+    let net = net_arc_surface(0u64)
+    for forward in [true, false] {
+        let (s, b) = net_arc_boundary(18u64)
+        if !forward { b.ids.reverse() }
+        let original = b.ids.clone()
+        let .Some(fill) = facet_net(mut s, mut b, net, forward) else { assert false; return }
+        patch_test_measure(s, b, fill, 4.0f64)
+        for i in 0..b.ids.len() {
+            if i < original.len() { assert b.ids[i] == original[i] }
+            let p = s.points[b.ids[i].to_u64()]
+            let radial = typeo_core.Vec3.new(p.x, p.y, 0.0f64)
+            assert (radial.norm() - 2.0f64).abs() < 1.0e-10f64
+            assert p.z >= 0.499999f64 && p.z <= 2.500001f64
+            let angle = std.f64.atan2(p.y, p.x)
+            assert angle >= 0.199999f64 && angle <= 1.200001f64
+            assert fill.normals[i].dist(radial.scale(if forward { 0.5f64 } else { -0.5f64 })) < 1.0e-7f64
+        }
+    }
+}
+
+test "a spline net with straight sides resolves its interior rather than flattening the loop" {
+    let cp: Vec<typeo_core.Vec3> = []
+    for x in [0.0f64, 0.5f64, 1.0f64] {
+        for y in [0.0f64, 0.5f64, 1.0f64] {
+            cp.push(typeo_core.Vec3.new(x, y, if x == 0.5f64 && y == 0.5f64 { 0.4f64 } else { 0.0f64 }))
+        }
+    }
+    let net = typeo_core.Surface.BSplineSurface {
+        u_degree: 2u32, v_degree: 2u32, u_count: 3u32, v_count: 3u32, control_points: cp, weights: [],
+        u_knots: [0.0f64, 1.0f64], v_knots: [0.0f64, 1.0f64], u_mults: [3u32, 3u32], v_mults: [3u32, 3u32],
+        u_closed: false, v_closed: false, rational: false,
+    }
+    let s = SampledEdges { error: 0.01f64, points: [
+        typeo_core.VEC3_ZERO, typeo_core.VEC3_X, typeo_core.VEC3_X.add(typeo_core.VEC3_Y), typeo_core.VEC3_Y,
+    ] }
+    let b = FaceBoundary { ids: [0u32, 1u32, 2u32, 3u32], ends: [4u32] }
+    let .Some(fill) = facet_net(mut s, mut b, net, true) else { assert false; return }
+    assert b.ids.len() > 4u64 && b.ends[0] == 4u32
+    assert s.points[4].dist(typeo_core.Vec3.new(0.5f64, 0.5f64, 0.1f64)) < 1.0e-7f64
+    patch_test_measure(s, b, fill, 1.02791191099977f64)
+    for t in 0..fill.triangles.len() / 3u64 {
+        let p = typeo_core.VEC3_ZERO
+        for j in 0..3u64 { p = p.add(s.points[fill.triangles[t * 3u64 + j].to_u64()]) }
+        p = p.scale(1.0f64 / 3.0f64)
+        assert (p.z - 1.6f64 * p.x * p.y * (1.0f64 - p.x) * (1.0f64 - p.y)).abs() < s.error
+    }
+}
+
+test "clamped nonuniform cubic spans retain the polynomial and its derivatives through a double knot" {
+    let c: Vec<typeo_core.Vec3> = []
+    let k = [0.0f64, 0.0f64, 0.0f64, 0.25f64, 0.25f64, 1.0f64, 1.0f64, 1.0f64]
+    for i in 0..6u64 {
+        let a = k[i]
+        let b = k[i + 1u64]
+        let d = k[i + 2u64]
+        for v in [0.0f64, 1.0f64] {
+            c.push(typeo_core.Vec3.new((a + b + d) / 3.0f64, v, (a * b + b * d + d * a) / 3.0f64))
+        }
+    }
+    let surface = typeo_core.Surface.BSplineSurface {
+        u_degree: 3u32, v_degree: 1u32, u_count: 6u32, v_count: 2u32, control_points: c, weights: [],
+        u_knots: [2.0f64, 3.0f64, 6.0f64], v_knots: [-1.0f64, 2.0f64], u_mults: [4u32, 2u32, 4u32],
+        v_mults: [2u32, 2u32], u_closed: false, v_closed: false, rational: false,
+    }
+    let work = 1000u64
+    let .Some(chart) = net_chart(surface, mut work) else { assert false; return }
+    for i in 0..65u64 {
+        let u = i.to_f64() / 64.0f64
+        let (p, a, b) = net_eval(chart, typeo_core.Vec2.new(u, 0.4f64))
+        assert p.dist(typeo_core.Vec3.new(u, 0.4f64, u * u)) < 1.0e-12f64
+        assert a.dist(typeo_core.Vec3.new(1.0f64, 0.0f64, 2.0f64 * u)) < 1.0e-12f64
+        assert b.dist(typeo_core.VEC3_Y) < 1.0e-12f64
+    }
+}
+
+test "a folded net is rejected even when the corners and center have the expected orientation" {
+    let cp: Vec<typeo_core.Vec3> = []
+    for x in [0.0f64, 0.07f64, -0.26f64, 1.0f64] {
+        for y in [0.0f64, 1.0f64] { cp.push(typeo_core.Vec3.new(x, y, 0.0f64)) }
+    }
+    let net = typeo_core.Surface.BSplineSurface {
+        u_degree: 3u32, v_degree: 1u32, u_count: 4u32, v_count: 2u32, control_points: cp, weights: [],
+        u_knots: [0.0f64, 1.0f64], v_knots: [0.0f64, 1.0f64], u_mults: [4u32, 4u32], v_mults: [2u32, 2u32],
+        u_closed: false, v_closed: false, rational: false,
+    }
+    let s = SampledEdges { error: 0.02f64, points: [
+        typeo_core.VEC3_ZERO, typeo_core.VEC3_X, typeo_core.VEC3_X.add(typeo_core.VEC3_Y), typeo_core.VEC3_Y,
+    ] }
+    let b = FaceBoundary { ids: [0u32, 1u32, 2u32, 3u32], ends: [4u32] }
+    assert facet_net(mut s, mut b, net, true) is .None
+}
+
+test "net meshing rejects skipped arcs, off-domain points, malformed data and exhausted caps without inserting vertices" {
+    for i in 1u64..21u64 {
+        let (s, b) = net_arc_boundary(if i >= 11u64 && i <= 13u64 { 1u64 } else { 18u64 })
+        let net = net_arc_surface(i)
+        if i == 12u64 { s.uses_left = 0u64 }
+        if i == 13u64 { s.triangles_left = 2u64 }
+        if i == 14u64 { s.points[5].z = -0.1f64 }
+        if i == 15u64 { b.ends = [4u32, b.ids.len().to_u32()] }
+        if i == 16u64 { b.ids[2] = std.u32.MAX }
+        if i == 17u64 { s.planar_work = 1u64 }
+        if i == 18u64 { s.spline_work = 1u64 }
+        if i == 19u64 { s.triangles_left = 1u64 }
+        let n = s.points.len()
+        assert facet_net(mut s, mut b, net, i != 20u64) is .None
+        assert b.ids.len() == n && s.points.len() == n
+    }
+}

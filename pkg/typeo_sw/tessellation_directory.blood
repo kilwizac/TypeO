@@ -1,0 +1,260 @@
+namespace typeo_sw
+
+priv struct TessDirectoryEntry {
+    path: str
+    stamp: u32
+    uid: u64
+    source: u64
+    slot: u32
+    bodies_start: u64
+    bodies_end: u64
+    mesh: Option<u32> = .None
+}
+
+priv struct TessChunk {
+    stream: str
+    rows: Vec<u64> = []
+}
+
+priv struct TessDirectory {
+    entries: Vec<TessDirectoryEntry> = []
+    by_id: std.SecureMap<u64, u64>
+    chunks: Vec<TessChunk> = []
+}
+
+priv fn valid_tess_chunk_name(name: str) -> bool {
+    if name.len() != 11u64 { return false }
+    for i in 0..11u64 {
+        let b = name.byte(i)
+        if i == 3u64 || i == 7u64 {
+            if b != '-' { return false }
+        } else if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_tess_directory(data: [u8]) -> Option<TessDirectory> {
+    let reader = std.bytes.Reader.new(data)
+    if reader.u32_le()? != 2u32 { return .None }
+    reader.skip(4u64)?
+    let count = reader.u32_le()?.to_u64()
+    if count > TESS_MAX_OCCURRENCES || count > reader.remaining() / 48u64 { return .None }
+    let dir = TessDirectory { by_id: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(SW_ASM_SIP_KEY)) }
+    let streams: std.SecureMap<str, u64> = sw_secure_map()
+    let paths: std.SecureMap<str, u8> = sw_secure_map()
+    for i in 0..count {
+        if reader.u32_le()? == 0u32 { return .None }
+        let label = read_mfc_string(mut reader)?
+        let path = tess_occurrence_path(label)?
+        let stamp = reader.u32_le()?
+        reader.skip(8u64)?
+        let source = reader.u64_le()?
+        let uid = reader.u64_le()?
+        let chunk = read_mfc_string(mut reader)?
+        let slot = reader.u32_le()?
+        let body_count = reader.u32_le()?.to_u64()
+        let bodies_start = reader.pos()
+        reader.skip(body_count * 12u64)?
+        let bodies_end = reader.pos()
+        if uid == 0u64 || dir.by_id.contains(uid) {
+            return .None
+        }
+        if chunk.is_empty() {
+            if slot != std.u32.MAX { return .None }
+        } else {
+            if source != 0u64 || !valid_tess_chunk_name(chunk) { return .None }
+            let ci = if streams.get_cloned_str(chunk) is .Some(existing) {
+                existing
+            } else {
+                let next = dir.chunks.len()
+                streams.insert(chunk.clone(), next)
+                dir.chunks.push(TessChunk { stream: "FaceTessellations/$chunk" })
+                next
+            }
+            if dir.chunks[ci].rows.len() != slot.to_u64() { return .None }
+            dir.chunks[ci].rows.push(i)
+        }
+        if source != 0u64 || slot != std.u32.MAX {
+            if paths.contains_str(path) { return .None }
+            paths.insert(path.clone(), 1u8)
+        }
+        dir.by_id.insert(uid, i)
+        dir.entries.push(TessDirectoryEntry { path: move path, stamp, uid, source, slot, bodies_start, bodies_end })
+    }
+    if reader.remaining() != 0u64 { return .None }
+    .Some(dir)
+}
+
+priv fn tess_chunk_offsets(
+    bytes: [u8],
+    rows: [u64],
+    entries: [TessDirectoryEntry],
+) -> Option<Vec<u64>> {
+    let offsets: Vec<u64> = []
+    let cursor: u64 = 0u64
+    let signature = std.bytes.Bytes.with_capacity(12u64)
+    for ri in rows {
+        signature.clear()
+        signature.push_u32_le(entries[ri].slot)
+        signature.push_u64_le(entries[ri].uid)
+        let off = bytes.find(cursor, bytes.len(), signature.view_of())
+        if off >= bytes.len() || bytes.len() - off < 16u64 { return .None }
+        if cursor == 0u64 && off != 0u64 { return .None }
+        offsets.push(off)
+        cursor = off + 16u64
+    }
+    offsets.push(bytes.len())
+    .Some(offsets)
+}
+
+priv fn decode_tess_chunks(
+    archive: typeo_core.ContainerArchive,
+    chunks: [TessChunk],
+    mut entries: Vec<TessDirectoryEntry>,
+    mut scene: typeo_core.SceneIR,
+    mut diag: typeo_core.DiagnosticLog,
+) {
+    let material: Option<u32> = if scene.materials.len() == 1u64 { .Some(0u32) } else { .None }
+    for chunk in chunks {
+        let .Some(data) = archive.get_bytes_ci(chunk.stream) else {
+            diag.push(typeo_core.Diagnostic.warn("sw.tess_chunk_missing", "missing indexed face cache").with_stream(chunk.stream.clone()))
+            continue
+        }
+        let .Some(offsets) = tess_chunk_offsets(data, chunk.rows.view_of(), entries.view_of()) else {
+            diag.push(typeo_core.Diagnostic.warn("sw.tess_chunk_invalid", "cache slots or identifiers do not match the directory").with_stream(chunk.stream.clone()))
+            continue
+        }
+        for i in 0..chunk.rows.len() {
+            let ri = chunk.rows[i]
+            let at = offsets[i]
+            let face_count = std.bytes.load_u32_le(data, at + 12u64).to_u64()
+            let payload = data[at + 16u64..offsets[i + 1u64]]
+            let unread = false
+            if tess_component_mesh(payload, entries[ri].path, .Some(face_count), material, mut unread) is .Some(mesh) {
+                entries[ri].mesh = .Some(scene.add_mesh(move mesh))
+            } else {
+                diag.push(typeo_core.Diagnostic.warn("sw.tess_face_count", "slot $i does not contain the declared $face_count valid face table(s)").with_stream(chunk.stream.clone()))
+            }
+        }
+    }
+}
+
+priv fn tess_source_mesh(entry: TessDirectoryEntry, dir: TessDirectory, bytes: [u8]) -> Option<(u32, Option<u64>)> {
+    if entry.source == 0u64 { return .Some((entry.mesh?, .None)) }
+    let target = dir.by_id.get_cloned(entry.source)?
+    let source = dir.entries[target]
+    if source.source != 0u64 || source.stamp != entry.stamp { return .None }
+    if !bytes[source.bodies_start..source.bodies_end].eq(bytes[entry.bodies_start..entry.bodies_end]) { return .None }
+    .Some((source.mesh?, .Some(target)))
+}
+
+priv fn link_indexed_tessellation(
+    archive: typeo_core.ContainerArchive,
+    bytes: [u8],
+    records: [TessDisplayRecord],
+    tree: AssemblyTree,
+    index: TessSceneIndex,
+    mut scene: typeo_core.SceneIR,
+    mut diag: typeo_core.DiagnosticLog,
+) {
+    let .Some(dir) = read_tess_directory(bytes) else {
+        diag.warn("sw.tess_directory_invalid", "malformed or ambiguous FaceTessellations directory; not placing anonymous geometry")
+        return
+    }
+    decode_tess_chunks(archive, dir.chunks.view_of(), mut dir.entries, mut scene, mut diag)
+    let (by_display, by_component) = tess_display_index(records)
+    let missing: u64 = 0u64
+    let unplaced: u64 = 0u64
+    let renamed: u64 = 0u64
+    let stale = 0u64
+    let wrong = 0u64
+    let pending: Vec<(u64, u32)> = []
+    let claimed: Vec<u64> = Vec.filled(scene.nodes.len(), 0u64)
+    for entry in dir.entries {
+        if entry.source == 0u64 && entry.slot == std.u32.MAX { continue }
+        let .Some((mesh, alias)) = tess_source_mesh(entry, dir, bytes) else {
+            if entry.source != 0u64 { missing += 1u64 }
+            continue
+        }
+        let .Some((node, renamed_key)) = indexed_tess_node(entry, records, by_display, by_component, tree, index) else {
+            unplaced += 1u64
+            continue
+        }
+        let inst = tree.instances[index.occurrences[node].instance.to_u64()]
+        if alias is .Some(target) {
+            let .Some((origin, _)) = indexed_tess_node(dir.entries[target], records, by_display, by_component, tree, index) else {
+                missing += 1u64
+                continue
+            }
+            let scope = index.occurrences[node].reuse_scope
+            let source = tree.instances[index.occurrences[origin].instance.to_u64()]
+            if scope.is_none() || scope != index.occurrences[origin].reuse_scope
+                || (scope != .Some(0u32) && tess_part_identity(inst) != tess_part_identity(source)) {
+                missing += 1u64
+                continue
+            }
+        }
+        let previous = stale
+        if by_display.get_cloned_str(entry.path) is .Some(i) && i.to_u64() < records.len()
+            && records[i.to_u64()].component is .Some(component) {
+            if !tess_check_revision(inst, component, node, mut stale, mut wrong, mut diag) { continue }
+            if previous == stale && component.stamp != entry.stamp { stale += 1u64 }
+        } else if inst.last_modified_stamp is .Some(stamp) && stamp != entry.stamp {
+            stale += 1u64
+        }
+        if renamed_key {
+            pending.push((node, mesh))
+            claimed[node] += 1u64
+        } else {
+            scene.nodes[node].mesh_indices.push(mesh)
+        }
+    }
+    for (node, mesh) in pending {
+        if claimed[node] != 1u64 || !scene.nodes[node].mesh_indices.is_empty() || !scene.nodes[node].children.is_empty() {
+            unplaced += 1u64
+            continue
+        }
+        scene.nodes[node].mesh_indices.push(mesh)
+        renamed += 1u64
+    }
+    if missing > 0u64 {
+        diag.warn("sw.tess_alias_invalid", "omitted $missing cache references without a matching direct geometry record")
+    }
+    if unplaced > 0u64 {
+        diag.warn("sw.tess_unmatched_occurrence", "omitted $unplaced indexed display record(s) without a unique occurrence matching the saved identity, configuration and revision")
+    }
+    tess_report_revision(stale, wrong, renamed, mut diag)
+}
+
+priv fn indexed_tess_node(
+    entry: TessDirectoryEntry,
+    records: [TessDisplayRecord],
+    by_display: std.SecureMap<str, u32>,
+    by_component: std.SecureMap<str, u32>,
+    tree: AssemblyTree,
+    index: TessSceneIndex,
+) -> Option<(u64, bool)> {
+    let pos = by_display.get_cloned_str(entry.path)
+    if pos == .Some(std.u32.MAX) { return .None }
+    if index.by_path.get_cloned_str(entry.path) is .Some(node) {
+        if node == std.u32.MAX { return .None }
+        let ni = node.to_u64()
+        if pos is .Some(i) {
+            let inst = tree.instances[index.occurrences[ni].instance.to_u64()]
+            let .Some(component) = records[i.to_u64()].component else { return .None }
+            if !inst.component_id.is_empty() && inst.component_id != "${component.id}" { return .None }
+        }
+        return .Some((ni, false))
+    }
+    let .Some(i) = pos else { return .None }
+    let .Some(component) = records[i.to_u64()].component else { return .None }
+    let key = tess_component_key(entry.path, component.id)
+    if by_component.get_cloned_str(key) != .Some(i) { return .None }
+    let ni = index.by_component.get_cloned_str(key)?.to_u64()
+    if ni >= index.occurrences.len() || !index.occurrences[ni].visible { return .None }
+    let inst = tree.instances[index.occurrences[ni].instance.to_u64()]
+    if !tess_rename_matches(inst, component, .Some(entry.stamp)) { return .None }
+    .Some((ni, true))
+}

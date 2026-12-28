@@ -1,0 +1,61 @@
+namespace typeo_parasolid
+
+priv fn sheet_lens(first: f64, last: f64, reverse: bool) -> (typeo_core.BRepModel, typeo_core.FaceId) {
+    let m = typeo_core.BRepModel.new(true)
+    let at = typeo_core.Vec3.new(-12.0f64, 31.0f64, 0.5f64)
+    let tip = at.add(typeo_core.VEC3_Z.scale(6.0f64))
+    let a = m.add_vertex(typeo_core.Vertex { point: at })
+    let b = m.add_vertex(typeo_core.Vertex { point: tip })
+    let uses: Vec<typeo_core.CoEdge> = []
+    for i in 0..2u64 {
+        let p = at.add(typeo_core.Vec3.new(if i == 0u64 { first } else { 0.0f64 }, 0.0f64, 1.0f64))
+        let q = tip.add(typeo_core.Vec3.new(if i == 0u64 { last } else { 0.0f64 }, 0.0f64, -2.0f64))
+        let swapped = i == 1u64 && reverse
+        let points: Vec<typeo_core.Vec3> = if swapped { [tip, q, p, at] } else { [at, p, q, tip] }
+        let c = m.add_curve_3d(.BSplineCurve {
+            degree: 3u32, control_points: points, knots: [-0.25f64, 2.0f64], mults: [4u32, 4u32],
+            rational: false, closed: false, weights: [],
+        })
+        let e = m.add_edge(typeo_core.Edge {
+            start_vertex: if swapped { b } else { a }, end_vertex: if swapped { a } else { b }, curve: .Some(c),
+        })
+        uses.push(typeo_core.CoEdge { edge: e, forward: i == 0u64 || swapped })
+    }
+    let lid = m.add_loop(typeo_core.Loop { coedges: move uses })
+    let surface = m.add_surface(.Plane {
+        frame: typeo_core.Axis2Placement3D.new(at, typeo_core.VEC3_Y, typeo_core.VEC3_Z),
+    })
+    let fid = m.add_face(typeo_core.Face { surface, loops: [lid] })
+    (m, fid)
+}
+
+test "sheet trim crossing needs opposing interior separations on monotone cubics" {
+    for reverse in [false, true] {
+        let (m, fid) = sheet_lens(0.0001f64, -0.0002f64, reverse)
+        assert crossing_sheet_trim(m, fid)
+        let (lens, lf) = sheet_lens(0.0001f64, 0.0002f64, reverse)
+        assert !crossing_sheet_trim(lens, lf)
+        let (fine, ff) = sheet_lens(1.0e-9f64, -1.0e-9f64, reverse)
+        assert !crossing_sheet_trim(fine, ff)
+        m.loops[0].coedges[0].forward = false
+        assert !crossing_sheet_trim(m, fid)
+    }
+}
+
+test "sheet trim check declines invalid knots, projected reversals and out of plane curves" {
+    let (m, fid) = sheet_lens(0.01f64, -0.02f64, true)
+    for v in [typeo_core.VEC3_Y, typeo_core.VEC3_Z.scale(-1.0f64)] {
+        m.curves_3d[1] = typeo_core.Curve3D.BSplineCurve {
+            degree: 3u32, control_points: [
+                m.vertices[0].point, m.vertices[0].point.add(v), m.vertices[1].point.sub(typeo_core.VEC3_Z), m.vertices[1].point,
+            ], knots: [0.0f64, 1.0f64], mults: [4u32, 4u32], weights: [], rational: false, closed: false,
+        }
+        assert !crossing_sheet_trim(m, fid)
+    }
+    m.curves_3d[1] = typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32, control_points: [
+            m.vertices[0].point, m.vertices[0].point.add(typeo_core.VEC3_Z), m.vertices[1].point.sub(typeo_core.VEC3_Z), m.vertices[1].point,
+        ], knots: [0.0f64, 0.5f64, 1.0f64], mults: [4u32, std.u32.MAX, 4u32], weights: [], rational: false, closed: false,
+    }
+    assert !crossing_sheet_trim(m, fid)
+}

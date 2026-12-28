@@ -30,14 +30,16 @@ pub fn modern_rol_shift(bytes: [u8]) -> u8 {
 }
 
 /// Decodes a Modern SOLIDWORKS ROL-obfuscated stream name using `shift = buf[7] & 7`.
-/// Returns `.None` if `raw` is empty, exceeds 512 bytes, or decodes to non-printable bytes.
+/// Returns `.None` for empty or oversized names, invalid UTF-8, or C0/C1 control characters.
 pub fn decode_modern_name(raw: [u8], shift: u8) -> Option<str> {
     if raw.len() == 0u64 || raw.len() > MODERN_MAX_NAME_LEN { return .None }
     let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev = 0u8
     for i in 0..raw.len() {
         let dec = typeo_core.rol_u8(raw[i], shift)
-        if dec < 0x20u8 || dec > 0x7Eu8 { return .None }
+        if dec < 0x20u8 || dec == 0x7fu8 || (prev == 0xc2u8 && dec >= 0x80u8 && dec <= 0x9fu8) { return .None }
         out.push_byte(dec)
+        prev = dec
     }
     try {
         .Some(out.to_str()?)
@@ -99,7 +101,10 @@ priv fn scan_modern_chunks_with_budget(
     while search_pos < total_len {
         let marker_pos = bytes.find(search_pos, total_len, MODERN_CHUNK_MARKER)
         if marker_pos >= total_len { break }
-        if total_len - marker_pos < MODERN_HEADER_LEN { break }
+        if total_len - marker_pos < MODERN_HEADER_LEN {
+            archive.diagnostics.error("modern.truncated_chunk", "incomplete chunk header at offset $marker_pos")
+            break
+        }
 
         // Skip non-stream cache-cell and directory-entry records cleanly.
         if is_cache_cell_record(bytes, marker_pos, shift) || is_dir_entry_record(bytes, marker_pos, shift) {
@@ -119,6 +124,7 @@ priv fn scan_modern_chunks_with_budget(
         }
         let name_start = marker_pos + MODERN_HEADER_LEN
         if name_start > total_len || total_len - name_start < nsz {
+            archive.diagnostics.error("modern.truncated_chunk", "incomplete stream name at offset $marker_pos")
             search_pos = marker_pos + 6u64
             continue
         }
@@ -129,6 +135,10 @@ priv fn scan_modern_chunks_with_budget(
 
         let data_start = name_start + nsz
         if data_start > total_len || total_len - data_start < csz {
+            archive.diagnostics.push(
+                typeo_core.Diagnostic.error("modern.truncated_chunk", "stream at offset $marker_pos extends past the end of the file")
+                    .with_stream(move name),
+            )
             search_pos = marker_pos + 6u64
             continue
         }

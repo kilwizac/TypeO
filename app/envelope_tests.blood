@@ -1,0 +1,42 @@
+namespace typeo
+
+test "an envelope excludes its own branch from the grouped BOM without hiding a physical repeat" {
+    let xml = exchange_tree("Pin.SLDPRT")
+        .replace("swID='55'", "swID='55' swZone='YES' swExcludeFromBOM='NO'")
+        .replace("swID='67'", "swID='67' swZone='NO'")
+        .replace("swHidden='YES' swExcludeFromBOM='YES'", "swHidden='NO'")
+    let diag = typeo_core.DiagnosticLog.new()
+    let .Some(tree) = typeo_sw.parse_comp_instance_tree(xml, .None, mut diag) else { assert false; return }
+    let .Some(full) = tree.occurrence_report() else { assert false; return }
+    assert full.occurrences[0].envelope && !full.occurrences[0].exclude_from_bom
+    assert !full.occurrences[2].envelope
+    assert full.visible_parts == 2u64 && full.active_subassemblies == 2u64
+    let bom = typeo_sw.build_bom("Cell", .Some(tree), [], mut diag)
+    assert bom.total_instances == 2u32
+    assert bom.items[0].part_name == "Holder" && bom.items[0].quantity == 1u32
+    assert bom.items[1].part_name == "Pin" && bom.items[1].quantity == 1u32
+}
+
+test "reference parts stay in STEP with a warning only for the selected active envelopes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let xml = exchange_tree("Pin.SLDPRT")
+            .replace("swExcludeFromBOM='YES'", "swExcludeFromBOM='NO' swZone='YES'")
+            .replace("swName='Omitted'", "swName='Omitted' swZone='YES'")
+        std.sys.Fs.write("Pin.SLDPRT", exchange_part())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(xml))?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let diag = typeo_core.DiagnosticLog.new()
+        let .Some(tree) = typeo_sw.parse_comp_instance_tree(xml, .None, mut diag) else { assert false; return }
+        let bom = typeo_sw.build_bom("Cell", .Some(tree), [], mut diag)
+        assert bom.total_instances == 2u32 && bom.items.len() == 1u64 && bom.items[0].part_name == "Holder"
+        for name in ["Two", "One"] {
+            let report = StepReport { file_path: file.display_safe() }
+            let selection = ExchangeSelection { configuration: .Some(name.clone()) }
+            let .Some(step) = prepare_step(file, selection, typeo_export.StepOptions {}, 1.0f64, mut report) else { assert false; return }
+            assert report.parts.len() == 1u64 && report.parts[0].solids == 1u64
+            assert report.parts[0].instances == (if name == "Two" { 2u64 } else { 1u64 })
+            assert step.contains("MANIFOLD_SOLID_BREP(") && step.contains(if name == "Two" { "Pin-4" } else { "Pin-7" })
+            assert has_code(report, "assembly.envelope_geometry") == (name == "Two")
+        }
+    }
+}

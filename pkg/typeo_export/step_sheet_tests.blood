@@ -1,0 +1,80 @@
+namespace typeo_export
+
+priv fn sheet_stepped_rim(
+    mut model: typeo_core.BRepModel, stations: [(f64, f64)], positive: bool,
+) -> typeo_core.LoopId {
+    let ids: Vec<typeo_core.VertexId> = []
+    for (angle, height) in stations {
+        let (s, c) = angle.sin_cos()
+        ids.push(model.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(8.0f64 * c, 8.0f64 * s, height) }))
+    }
+    let ring = typeo_core.Loop { outer: positive }
+    for i in 0..stations.len() {
+        let j = (i + 1u64) % stations.len()
+        let p = model.vertices[ids[i].to_u64()].point
+        let q = model.vertices[ids[j].to_u64()].point
+        let circle = p.z == q.z
+        let curve = if circle {
+            let frame = typeo_core.Axis2Placement3D { origin: typeo_core.VEC3_Z.scale(p.z) }
+            model.add_curve_3d(.Circle { frame: move frame, radius: 8.0f64 })
+        } else {
+            model.add_curve_3d(.Line { origin: p, direction: q.sub(p).normalize() ?? typeo_core.VEC3_Z })
+        }
+        let edge = model.add_edge(typeo_core.Edge {
+            start_vertex: ids[i], end_vertex: ids[j], curve: .Some(curve), same_sense: !circle || positive || i == 1u64,
+        })
+        ring.coedges.push(typeo_core.CoEdge { edge })
+    }
+    model.add_loop(move ring)
+}
+
+priv fn stepped_cylinder_sheet() -> typeo_core.BRepModel {
+    let m = typeo_core.BRepModel.new(true)
+    let half = std.f64.PI / 2.0f64
+    let lower = sheet_stepped_rim(mut m, [(half, 0.0f64), (-half, 0.0f64)], true)
+    let upper = sheet_stepped_rim(mut m, [
+        (0.0f64, 30.0f64), (0.0f64, 28.0f64), (0.4f64, 28.0f64),
+        (0.4f64, 26.0f64), (-std.f64.PI, 26.0f64), (-std.f64.PI, 30.0f64),
+    ], false)
+    let surface = m.add_surface(.Cylinder { frame: typeo_core.Axis2Placement3D.standard(), radius: 8.0f64 })
+    let face = m.add_face(typeo_core.Face { surface, loops: [lower, upper] })
+    let shell = m.add_shell(typeo_core.Shell { faces: [face], closed: false })
+    let _ = m.add_body(typeo_core.BRepBody { shells: [shell], kind: .Sheet })
+    m
+}
+
+test "STEP sheet cylinder uses an unobstructed generator without changing its trim or declaring an outer ring" {
+    let m = stepped_cylinder_sheet()
+    let before = m.clone()
+    let .Some(ray) = sheet_cylinder_datum(m, m.faces[0]) else { assert false; return }
+    assert ray.y.abs() > 0.999999f64 && ray.x.abs() < 1.0e-9f64 && ray.z == 0.0f64
+    let reset = m.clone()
+    reset.surfaces[0] = typeo_core.Surface.Cylinder {
+        frame: typeo_core.Axis2Placement3D { ref_direction: ray }, radius: 8.0f64,
+    }
+    assert sheet_cylinder_datum(reset, reset.faces[0]).is_none()
+    for schema in [StepSchema.Ap214, StepSchema.Ap242] {
+        let opts = StepOptions { schema }
+        let text = export_step(m, opts)?
+        assert text == export_step(reset, opts)?
+        assert text.contains("SHELL_BASED_SURFACE_MODEL(") && text.contains("OPEN_SHELL(")
+        assert text.split("FACE_BOUND(").len() == 3u64 && !text.contains("FACE_OUTER_BOUND(")
+        assert text.split("ADVANCED_FACE(").len() == 2u64 && text.split("EDGE_CURVE(").len() == 9u64
+        assert !text.contains("MANIFOLD_SOLID_BREP(")
+    }
+    assert before == m
+}
+
+test "STEP cylindrical datum stays put for regular, unverified or explicitly parameterized rims" {
+    let plain = make_cylinder_r20_h60()
+    assert sheet_cylinder_datum(plain, plain.faces[0]).is_none()
+    let m = stepped_cylinder_sheet()
+    m.edges[3].same_sense = false
+    assert sheet_cylinder_datum(m, m.faces[0]).is_none()
+    m.edges[3].same_sense = true
+    m.loops[0].coedges[0].pcurve = .Some(typeo_core.Curve2DId { index: 0u32 })
+    assert sheet_cylinder_datum(m, m.faces[0]).is_none()
+    m.loops[0].coedges[0].pcurve = .None
+    m.vertices[0].point.x += 1.0f64
+    assert sheet_cylinder_datum(m, m.faces[0]).is_none()
+}

@@ -1,0 +1,71 @@
+namespace typeo
+
+test "CLI regenerates a missing part display and selects exact saved configurations on request" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw = exchange_part()
+        std.sys.Fs.write("Pin.SLDPRT", raw)?
+        let auto = cli.parse<TypeoCmd>(["convert", "Pin.SLDPRT", "--to", "stl", "-o", "a.stl"])?
+        assert dispatch_command(move auto) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no cached part mesh")
+        let bytes = std.sys.Fs.read("a.stl")?
+        assert std.bytes.load_u32_le(bytes.view_of(), 80u64) == 12u32
+        assert std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), 96u64)) >= 1000.0f32
+        let named = cli.parse<TypeoCmd>([
+            "convert", "Pin.SLDPRT", "--to", "stl", "--strict-mesh", "--tessellate", "0.02",
+            "--configuration", "Short", "-o", "b.stl",
+        ])?
+        assert dispatch_command(move named) == 0u8
+        let short = std.sys.Fs.read("b.stl")?
+        assert short.len() == bytes.len()
+        assert std.f32.from_bits(std.bytes.load_u32_le(short.view_of(), 96u64)) <= 100.0f32
+        for cfg in ["short", ""] {
+            let wrong = cli.parse<TypeoCmd>([
+                "convert", "Pin.SLDPRT", "--to", "stl", "--tessellate", "0.02", "--configuration", cfg.clone(), "-o", "a.stl",
+            ])?
+            assert dispatch_command(move wrong) == 1u8
+            assert std.sys.Fs.read("a.stl")? == bytes
+        }
+        assert std.sys.Fs.read("Pin.SLDPRT")? == raw
+    }
+}
+
+test "CLI keeps display caches by default and can deliberately replace them from saved solids" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw = build_synthetic_sw2024_sldprt()
+        std.sys.Fs.write("Box.SLDPRT", raw)?
+        let file = std.path.OsPath.from_str("Box.SLDPRT")
+        let stl = std.path.OsPath.from_str("mesh.stl")
+        assert run_convert(file, .Stl, stl, false, .None, .None) == 0u8
+        let cached = std.sys.Fs.read("mesh.stl")?
+        let select = ExchangeSelection { tessellate: .Some(0.01f64) }
+        assert run_convert(file, .Stl, stl, false, .None, .None, select) == 0u8
+        let generated = std.sys.Fs.read("mesh.stl")?
+        assert cached != generated && generated.len() == 684u64
+        for target in [ExportTarget.Glb, ExportTarget.Obj, ExportTarget.ThreeMf] {
+            assert run_convert(file, target, stl, false, .None, .None, select) == 0u8
+        }
+        assert std.sys.Fs.read("mesh.mtl")?.len() > 0u64
+        assert run_convert(file, .Glb, file, false, .None, .None, select) == 1u8
+        assert std.sys.Fs.read("Box.SLDPRT")? == raw
+    }
+}
+
+test "CLI rejects incompatible tessellation flags and never silently regenerates in strict mode" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Part.SLDPRT", exchange_part())?
+        std.sys.Fs.write("file", b"original")?
+        let file = std.path.OsPath.from_str("Part.SLDPRT")
+        let dest = std.path.OsPath.from_str("file")
+        let strict = ExchangeSelection { strict_mesh: true }
+        assert run_convert(file, .Obj, dest, false, .None, .None, strict) == 1u8
+        for factor in [0.0f64, -1.0f64, 1.0e-7f64, 1001.0f64] {
+            let bad = ExchangeSelection { tessellate: .Some(factor) }
+            assert run_convert(file, .Stl, dest, false, .None, .None, bad) == 2u8
+        }
+        for target in [ExportTarget.Step, ExportTarget.Json, ExportTarget.Xb] {
+            let opt = ExchangeSelection { tessellate: .Some(0.005f64) }
+            assert run_convert(file, target, dest, false, .None, .None, opt) == 2u8
+        }
+        assert std.sys.Fs.read("file")?.view_of().eq(b"original")
+    }
+}

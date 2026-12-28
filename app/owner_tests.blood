@@ -1,0 +1,55 @@
+namespace typeo
+
+priv fn virtual_holder(name: str) -> Vec<u8> {
+    let xml = "<swSolidWorks><swHeader><swFile id='1' swPath='Holder.SLDASM'/><swFile id='2' swPath='VC~~\\Holder\\${name}^Holder.SLDPRT'/></swHeader></swSolidWorks>"
+    exchange_document([
+        ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+        ("VirtualComp/Pièce4", exchange_part()),
+    ])
+}
+
+test "virtual parts resolve in their named subassembly, never an unrelated root or adjacent part" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let root = std.path.OsPath.from_str("cad/Cell.SLDASM")
+        let owner = std.path.OsPath.from_str("cad/Holder.SLDASM")
+        let xml = exchange_tree("VC~~\\Holder\\Pièce4^Holder.SLDPRT")
+        let data = exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+            ("VirtualComp/Pièce4", b"not the requested part"),
+        ])
+        std.sys.Fs.make_dir_all("cad")?
+        std.sys.Fs.write_os(root, data)?
+        std.sys.Fs.write_os(owner, virtual_holder("Pièce4"))?
+        let report = StepReport { file_path: root.display_safe() }
+        let opts = typeo_export.StepOptions {}
+        assert prepare_step(root, ExchangeSelection {}, opts, 1.0f64, mut report) is .Some(_)
+        assert report.parts.len() == 1u64 && report.parts[0].instances == 2u64
+        assert report.parts[0].source == .Some("VirtualComp/Pièce4")
+        assert report.parts[0].owner == .Some("cad/Holder.SLDASM") && report.parts[0].embedded
+        let blocked = StepReport { file_path: root.display_safe() }
+        assert prepare_step(root, ExchangeSelection { no_local: true }, opts, 1.0f64, mut blocked) is .None
+        assert has_code(blocked, "assembly.missing_reference")
+        assert run_step(root, .Some(owner.clone()), ExchangeSelection {}, opts, 1.0f64, false) != 0u8
+        assert std.sys.Fs.read_os(owner)?.view_of().eq(virtual_holder("Pièce4").view_of())
+        std.sys.Fs.write_os(owner, virtual_holder("Other"))?
+        let mismatch = StepReport { file_path: root.display_safe() }
+        assert prepare_step(root, ExchangeSelection {}, opts, 1.0f64, mut mismatch) is .None
+        assert has_code(mismatch, "assembly.virtual_owner_mismatch")
+    }
+}
+
+test "an explicitly embedded owner needs no filesystem search" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let root = std.path.OsPath.from_str("Cell.SLDASM")
+        let xml = exchange_tree("VC~~\\Holder\\Pièce4^Holder.SLDPRT").replace("Holder.SLDASM", "IC~~\\Holder.SLDASM")
+        let data = exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+            ("ImportedComp/Holder.SLDASM", virtual_holder("Pièce4")),
+        ])
+        std.sys.Fs.write_os(root, data)?
+        let report = StepReport { file_path: root.display_safe() }
+        assert prepare_step(root, ExchangeSelection { no_local: true }, typeo_export.StepOptions {}, 1.0f64, mut report) is .Some(_)
+        assert report.parts[0].owner_embedded && report.parts[0].owner == .Some("ImportedComp/Holder.SLDASM")
+        assert report.parts[0].solids == 1u64
+    }
+}

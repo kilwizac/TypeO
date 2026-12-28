@@ -1,0 +1,91 @@
+namespace typeo
+
+priv fn virtual_collision_tree(root_first: bool) -> str {
+    let xml = exchange_tree("VC~~\\Cell\\Pièce4^Cell.SLDPRT")
+        .replace("Holder.SLDASM", "sub\\cELL.SLDASM")
+        .replace("swFileRef='c'", "swFileRef='c' swLastModifiedStamp='37'")
+    let ref = "<swReference swName='RootPin' swID='91' swModelRef='m2' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/>"
+    if root_first {
+        xml.replace("swConfigurationName='Two'>", "swConfigurationName='Two'>$ref")
+    } else {
+        xml.replace("<swReference swName='Omitted'", "$ref<swReference swName='Omitted'")
+    }
+}
+
+priv fn virtual_collision_package(xml: str) -> Vec<u8> {
+    exchange_document([
+        ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+        ("VirtualComp/Pièce4", stamped_part()),
+    ])
+}
+
+test "ambiguous virtual owners block STEP before definition reuse in either occurrence order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("previous.step")
+        std.sys.Fs.write_os(dest, b"previous")?
+        for first in [true, false] {
+            std.sys.Fs.write_os(file, virtual_collision_package(virtual_collision_tree(first)))?
+            for selection in [ExchangeSelection {}, ExchangeSelection { match_revisions: true, no_local: true }] {
+                let report = StepReport { file_path: file.display_safe() }
+                assert prepare_step(file, selection, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+                assert has_code(report, "assembly.ambiguous_virtual_owner")
+                assert run_convert(file, .Step, dest, false, .None, .None, selection) == 1u8
+                assert std.sys.Fs.read_text("previous.step")? == "previous"
+            }
+        }
+    }
+}
+
+test "ambiguous virtual owners cannot be inferred from a missing stream or missing suffix" {
+    provide { std.sys.MemFs } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let tree = virtual_collision_tree(false)
+        for bytes in [exchange_assembly(tree), virtual_collision_package(tree.replace("^Cell", ""))] {
+            std.sys.Fs.write_os(file, bytes)?
+            let report = StepReport { file_path: file.display_safe() }
+            assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+            assert has_code(report, "assembly.ambiguous_virtual_owner")
+        }
+    }
+}
+
+test "ambiguous virtual owners include intervening ancestors with a different immediate parent" {
+    provide { std.sys.MemFs } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let tree = virtual_collision_tree(true)
+            .replace("</swHeader>", "<swFile id='d' swPath='Link.SLDASM'/></swHeader>")
+            .replace("swName='Pin' swReferenceNumber='4' swID='61' swModelRef='m2'", "swName='Link' swID='61' swModelRef='m4'")
+            .replace("</swModelList>", "<swModel id='m4' swFileRef='d'><swReference swName='Pin' swID='9' swModelRef='m2' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/></swModel></swModelList>")
+        std.sys.Fs.write_os(file, virtual_collision_package(tree))?
+        let report = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+        assert has_code(report, "assembly.ambiguous_virtual_owner")
+    }
+}
+
+test "ambiguous virtual owners affect only selected unsuppressed occurrences without an explicit map" {
+    provide { std.sys.MemFs } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let tree = virtual_collision_tree(true)
+        std.sys.Fs.write_os(file, virtual_collision_package(tree))?
+        std.sys.Fs.write("Replacement.SLDPRT", stamped_part())?
+        let mapped = ExchangeSelection { no_local: true, map_parts: ["Pièce4^Cell.SLDPRT=Replacement.SLDPRT"] }
+        let one = ExchangeSelection { configuration: .Some("One"), no_local: true }
+        for selection in [mapped, one] {
+            let report = StepReport { file_path: file.display_safe() }
+            assert prepare_step(file, selection, typeo_export.StepOptions {}, 1.0f64, mut report) is .Some(_)
+            assert report.parts.len() == 1u64
+            if selection.configuration.is_some() {
+                assert report.parts[0].instances == 1u64 && report.parts[0].embedded
+            } else {
+                assert report.parts[0].instances == 3u64 && has_code(report, "assembly.mapped_reference")
+            }
+        }
+        let suppressed = tree.replace("swModelRef='m1' swSuppressed='NO'", "swModelRef='m1' swSuppressed='YES'")
+        std.sys.Fs.write_os(file, virtual_collision_package(suppressed))?
+        let report = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .Some(_)
+        assert report.suppressed == 3u64 && report.parts[0].instances == 1u64
+    }
+}

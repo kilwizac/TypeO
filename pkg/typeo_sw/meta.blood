@@ -25,6 +25,51 @@ pub struct ConfigInfo {
     pub index: u32
     pub name: str
     pub source_index: Option<u32> = .None
+    pub active: bool = false
+    pub needs_update: Option<bool> = .None
+    pub last_modified_stamp: Option<u32> = .None
+    pub mass_properties: Option<MassProperties> = .None
+    pub parasolid_blob_count: u64 = 0u64
+}
+
+priv fn logical_stream_path(entry: typeo_core.StreamEntry, kind: typeo_core.ContainerKind) -> view str {
+    if !(kind is .ModernSw) && typeo_core.str_ends_with_ascii_ci(entry.path, "__zlb") {
+        return entry.path[0u64..entry.path.len() - 5u64]
+    }
+    entry.path
+}
+
+priv fn document_stamps(
+    archive: typeo_core.ContainerArchive, mut meta: typeo_core.DocumentMeta, mut diag: typeo_core.DiagnosticLog,
+) {
+    let models = 0u64
+    let displays = 0u64
+    for entry in archive.entries_view() {
+        if !(entry.kind is .Stream) { continue }
+        let path = logical_stream_path(entry, archive.kind)
+        if typeo_core.str_eq_ascii_ci(path, "ModelStamps") {
+            models += 1u64
+            if archive.get_bytes(path) is .Some(bytes) && bytes.len() == 12u64 {
+                let stamp = std.bytes.load_u32_le(bytes, 4u64)
+                if stamp != 0u32 { meta.model_stamp = .Some(stamp) }
+            }
+        } else if typeo_core.is_display_stamp_path(path) {
+            displays += 1u64
+            if archive.get_bytes(path) is .Some(bytes) && bytes.len() == 6u64 && std.bytes.load_u16_le(bytes, 4u64) == 0u16 {
+                let stamp = std.bytes.load_u32_le(bytes, 0u64)
+                if stamp != 0u32 { meta.display_stamp = .Some(stamp) }
+            }
+        }
+    }
+    if models > 1u64 { meta.model_stamp = .None }
+    if displays > 1u64 { meta.display_stamp = .None }
+    if (models > 0u64 && meta.model_stamp.is_none()) || (displays > 0u64 && meta.display_stamp.is_none()) {
+        diag.warn("sw.tess_stamp_invalid", "malformed or ambiguous document/display revision; cannot compare the saved display")
+    }
+}
+
+priv fn config_slot_map<V>() -> std.SecureMap<u32, V> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(SW_ASM_SIP_KEY))
 }
 
 /// Weldment cutlist properties extracted from `docProps/Config-<N>-Cutlist-Properties.xml`.
@@ -320,13 +365,36 @@ pub fn extract_thumbnail(
     archive: typeo_core.ContainerArchive,
     active_config_idx: u32,
     mut diag: typeo_core.DiagnosticLog,
+    allow_sheet_fallback: bool = true,
 ) -> Option<typeo_core.Thumbnail> {
-    let candidates: Vec<str> = [
-        "Config-${active_config_idx}-PreviewPNG",
-        "Contents/Config-${active_config_idx}-PreviewPNG",
-        "PreviewPNG",
-        "Images/Sheet_0",
-    ]
+    extract_selected_thumbnail(archive, .Some(active_config_idx), mut diag, allow_sheet_fallback)
+}
+
+priv fn extract_selected_thumbnail(
+    archive: typeo_core.ContainerArchive, slot: Option<u32>, mut diag: typeo_core.DiagnosticLog, allow_sheet_fallback: bool,
+    allow_document_fallback: bool = true,
+) -> Option<typeo_core.Thumbnail> {
+    if slot is .Some(index) {
+        for path in ["Config-${index}-PreviewPNG", "Contents/Config-${index}-PreviewPNG"] {
+            if archive.get_bytes_ci(path) is .Some(raw) {
+                if slice_embedded_png(raw, path, mut diag) is .Some(png_bytes) {
+                    return .Some(typeo_core.Thumbnail { format: .Png, bytes: move png_bytes })
+                }
+            }
+        }
+        for entry in archive.entries_view() {
+            if !typeo_core.str_ends_with_ascii_ci(entry.path, "previewpng")
+                || parse_config_index_from_path(entry.path) != slot { continue }
+            if archive.get_bytes(entry.path) is .Some(raw) {
+                if slice_embedded_png(raw, entry.path, mut diag) is .Some(png_bytes) {
+                    return .Some(typeo_core.Thumbnail { format: .Png, bytes: move png_bytes })
+                }
+            }
+        }
+    }
+    if !allow_document_fallback { return .None }
+    let candidates: Vec<str> = ["PreviewPNG"]
+    if allow_sheet_fallback { candidates.push("Images/Sheet_0") }
     for path in candidates {
         if archive.get_bytes_ci(path) is .Some(raw) {
             if slice_embedded_png(raw, path, mut diag) is .Some(png_bytes) {
@@ -335,9 +403,9 @@ pub fn extract_thumbnail(
         }
     }
 
-    // Fallback: any stream whose name ends with PreviewPNG
     for entry in archive.entries_view() {
-        if typeo_core.ascii_lower(entry.path).ends_with("previewpng") {
+        if typeo_core.str_ends_with_ascii_ci(entry.path, "previewpng") {
+            if typeo_core.str_contains_ascii_ci(entry.path, "config-") { continue }
             if archive.get_bytes(entry.path) is .Some(raw) {
                 if slice_embedded_png(raw, entry.path, mut diag) is .Some(png_bytes) {
                     return .Some(typeo_core.Thumbnail { format: typeo_core.ThumbnailFormat.Png, bytes: move png_bytes })
@@ -491,7 +559,7 @@ pub fn parse_custom_properties_xml(
 }
 
 /// Parses a whitespace/comma-separated list of `f64` numbers.
-pub fn parse_f64_list(text: str) -> Vec<f64> {
+pub fn parse_f64_list(text: str, strict: bool = false) -> Vec<f64> {
     let out: Vec<f64> = []
     let bytes: [u8] = text
     let n = bytes.len()
@@ -510,42 +578,47 @@ pub fn parse_f64_list(text: str) -> Vec<f64> {
             std.Malformed { .. } => .None,
         }
         if parsed is .Some(v) {
+            if strict && !v.is_finite() { return [] }
             out.push(v)
+        } else if strict {
+            return []
         }
     }
     out
 }
 
-/// Parses `docProps/ISolidWorksInformation.xml`, returning `(active_config_name, mass_props, extra_props)`.
+priv fn parse_cached_mass(text: str) -> Option<MassProperties> {
+    if text.len() > 2048u64 { return .None }
+    let nums = parse_f64_list(text, true)
+    if nums.len() != 12u64 && nums.len() != 14u64 { return .None }
+    if nums[3] < 0.0f64 || nums[4] < 0.0f64 || nums[5] < 0.0f64 { return .None }
+    .Some(MassProperties {
+        cog: typeo_core.Vec3.new(nums[0], nums[1], nums[2]),
+        volume_m3: nums[3], surface_area_m2: nums[4], mass_kg: nums[5],
+        ixx: nums[6], iyy: nums[7], izz: nums[8],
+        ixy: nums[9], ixz: nums[10], iyz: nums[11],
+    })
+}
+
+/// Returns the saved active name, unqualified mass record, and properties including indexed mass records.
 pub fn parse_sw_info_xml(
     bytes: [u8],
     mut diag: typeo_core.DiagnosticLog,
 ) -> (Option<str>, Option<MassProperties>, Vec<typeo_core.CustomProperty>) {
+    parse_sw_info_properties(parse_custom_properties_xml("docProps/ISolidWorksInformation.xml", bytes, .None, mut diag))
+}
+
+priv fn parse_sw_info_properties(move props: Vec<typeo_core.CustomProperty>) -> (Option<str>, Option<MassProperties>, Vec<typeo_core.CustomProperty>) {
     let cfg_name: Option<str> = .None
     let mass: Option<MassProperties> = .None
-    let props = parse_custom_properties_xml("docProps/ISolidWorksInformation.xml", bytes, .None, mut diag)
 
     for p in props {
         let low = typeo_core.ascii_lower(p.name)
         if low == "sw-configuration name" || low == "configuration name" {
             let txt = p.value.display_text().trim()
             if !txt.is_empty() { cfg_name = .Some(txt) }
-        } else if low.contains("massprop") || low.contains("mass properties") {
-            let nums = parse_f64_list(p.value.display_text())
-            if nums.len() >= 12u64 {
-                mass = .Some(MassProperties {
-                    cog: typeo_core.Vec3.new(nums[0], nums[1], nums[2]),
-                    volume_m3: nums[3],
-                    surface_area_m2: nums[4],
-                    mass_kg: nums[5],
-                    ixx: nums[6],
-                    iyy: nums[7],
-                    izz: nums[8],
-                    ixy: nums[9],
-                    ixz: nums[10],
-                    iyz: nums[11],
-                })
-            }
+        } else if low == "sw-massproperties" || low == "sw-mass properties" || low == "mass properties" {
+            mass = parse_cached_mass(p.value.display_text())
         }
     }
     (cfg_name, mass, props)
@@ -594,15 +667,67 @@ pub fn parse_cutlist_xml(stream_name: str, bytes: [u8], mut diag: typeo_core.Dia
     out
 }
 
+priv fn material_assignment(doc: XmlDoc, active_configuration: Option<str>) -> (bool, Option<str>) {
+    let lists = doc.find_all_local_ci("configurationslist")
+    if lists.is_empty() { return (false, .None) }
+    let .Some(active) = active_configuration else { return (true, .None) }
+    let assignment: Option<str> = .None
+    for list in lists {
+        for id in doc.children_named_ci(list, "configuration") {
+            let .Some(node) = doc.node_view(id) else { continue }
+            let .Some(name) = node.attr_local_ci("name") else { continue }
+            if name != active { continue }
+            let .Some(key) = node.attr_local_ci("material") else { return (true, .None) }
+            if key.is_empty() { return (true, .None) }
+            if assignment is .Some(previous) {
+                if previous != key { return (true, .None) }
+            } else {
+                assignment = .Some(key.to_owned())
+            }
+        }
+    }
+    (true, move assignment)
+}
+
+priv fn material_swatch(text: str) -> Option<[f32; 3]> {
+    if text.len() != 6u64 { return .None }
+    let bytes: [u8; 3] = [0u8; 3]
+    let n = try { std.enc.hex_decode(text, mut bytes)? } catch { std.Malformed { .. } => return .None }
+    if n != 3u64 { return .None }
+    .Some([bytes[0].to_f32() / 255.0f32, bytes[1].to_f32() / 255.0f32, bytes[2].to_f32() / 255.0f32])
+}
+
+priv fn material_rgb(r: f64, g: f64, b: f64) -> Option<[f32; 3]> {
+    for v in [r, g, b] {
+        if !v.is_finite() || v < 0.0f64 || v > 255.0f64 { return .None }
+    }
+    let scale = if r > 1.0f64 || g > 1.0f64 || b > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
+    .Some([(r * scale).to_f32(), (g * scale).to_f32(), (b * scale).to_f32()])
+}
+
 /// Parses `swXmlContents/MATERIALTREE` for material name, database, RGBA color, PBR factors, and density.
-pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> Vec<typeo_core.MaterialInfo> {
+pub fn parse_material_tree(
+    bytes: [u8],
+    mut diag: typeo_core.DiagnosticLog,
+    active_configuration: Option<str> = .None,
+) -> Vec<typeo_core.MaterialInfo> {
+    let (materials, selected) = parse_material_tree_with_binding(bytes, mut diag, active_configuration)
+    if selected is .Some(i) { materials.swap(0u64, i) }
+    materials
+}
+
+pub fn parse_material_tree_with_binding(
+    bytes: [u8],
+    mut diag: typeo_core.DiagnosticLog,
+    active_configuration: Option<str>,
+) -> (Vec<typeo_core.MaterialInfo>, Option<u64>) {
     let out: Vec<typeo_core.MaterialInfo> = []
     let doc: XmlDoc = try {
         parse_xml("swXmlContents/MATERIALTREE", bytes)?
     } catch {
         typeo_core.ParseError.InvalidXml { detail, .. } => {
             diag.push(typeo_core.Diagnostic.warn("sw.material_xml_invalid", detail).with_stream("swXmlContents/MATERIALTREE"))
-            return out
+            return (move out, .None)
         },
         typeo_core.ParseError.UnexpectedEof { .. }
         | typeo_core.ParseError.MalformedStream { .. }
@@ -610,14 +735,28 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
         | typeo_core.ParseError.UnsupportedSchema { .. }
         | typeo_core.ParseError.InvalidUtf16 { .. }
         | typeo_core.ParseError.MissingRequiredStream { .. }
-        | typeo_core.ParseError.EntityNotFound { .. } => return out,
+        | typeo_core.ParseError.EntityNotFound { .. } => return (move out, .None),
     }
 
+    let (has_assignments, assignment) = material_assignment(doc, active_configuration)
+    let selected: Option<u64> = .None
+    let ambiguous = false
     let mat_ids = doc.find_all_local_ci("material")
     for mid in mat_ids {
         let .Some(mnode) = doc.node_view(mid) else { continue }
         let name = if mnode.attr_local_ci("name") is .Some(v) { v.to_owned() } else { "" }
         if name.is_empty() { continue }
+        if assignment is .Some(key) {
+            let matches = if mnode.attr_local_ci("matid") is .Some(id) {
+                key == "$name|$id"
+            } else {
+                key == name
+            }
+            if matches {
+                if selected is .Some(_) { ambiguous = true }
+                selected = .Some(out.len())
+            }
+        }
         let db = if mnode.attr_local_ci("database") is .Some(v) {
             v.to_owned()
         } else if mnode.attr_local_ci("matid") is .Some(v) {
@@ -626,9 +765,8 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
             ""
         }
 
-        let r: f32 = 0.8f32
-        let g: f32 = 0.8f32
-        let b: f32 = 0.8f32
+        let swatch: Option<[f32; 3]> = .None
+        let rgb: Option<[f32; 3]> = .None
         let a: f32 = 1.0f32
         let metallic: f32 = 0.0f32
         let roughness: f32 = 0.5f32
@@ -667,20 +805,16 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
             if cnode.attr_local_ci("rgb") is .Some(rgb_str) {
                 let nums = parse_f64_list(rgb_str.to_owned())
                 if nums.len() >= 3u64 {
-                    let scale = if nums[0] > 1.0f64 || nums[1] > 1.0f64 || nums[2] > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
-                    r = (nums[0] * scale).to_f32()
-                    g = (nums[1] * scale).to_f32()
-                    b = (nums[2] * scale).to_f32()
+                    if material_rgb(nums[0], nums[1], nums[2]) is .Some(c) { rgb = .Some(c) }
+                } else if tag == "swatchcolor" {
+                    if material_swatch(rgb_str.to_owned()) is .Some(c) { swatch = .Some(c) }
                 }
             } else if cnode.attr_local_ci("color") is .Some(col_str) {
                 let nums = parse_f64_list(col_str.to_owned())
                 if nums.len() >= 3u64 {
-                    let scale = if nums[0] > 1.0f64 || nums[1] > 1.0f64 || nums[2] > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
-                    r = (nums[0] * scale).to_f32()
-                    g = (nums[1] * scale).to_f32()
-                    b = (nums[2] * scale).to_f32()
-                    if nums.len() >= 4u64 {
-                        a = (nums[3] * scale).to_f32()
+                    if material_rgb(nums[0], nums[1], nums[2]) is .Some(c) { rgb = .Some(c) }
+                    if nums.len() >= 4u64 && nums[3] >= 0.0f64 && nums[3] <= 255.0f64 {
+                        a = if nums[3] > 1.0f64 { (nums[3] / 255.0f64).to_f32() } else { nums[3].to_f32() }
                     }
                 }
             } else if cnode.attr_local_ci("r") is .Some(rs) {
@@ -689,12 +823,7 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
                         let rv = try { std.num.parse_f64(rs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
                         let gv = try { std.num.parse_f64(gs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
                         let bv = try { std.num.parse_f64(bs.to_owned())? } catch { std.Malformed { .. } => -1.0f64 }
-                        if rv >= 0.0f64 && gv >= 0.0f64 && bv >= 0.0f64 {
-                            let scale = if rv > 1.0f64 || gv > 1.0f64 || bv > 1.0f64 { 1.0f64 / 255.0f64 } else { 1.0f64 }
-                            r = (rv * scale).to_f32()
-                            g = (gv * scale).to_f32()
-                            b = (bv * scale).to_f32()
-                        }
+                        if material_rgb(rv, gv, bv) is .Some(c) { rgb = .Some(c) }
                     }
                 }
             }
@@ -721,44 +850,34 @@ pub fn parse_material_tree(bytes: [u8], mut diag: typeo_core.DiagnosticLog) -> V
             }
         }
 
+        let color = rgb ?? (swatch ?? [0.8f32; 3])
         out.push(typeo_core.MaterialInfo {
             name: move name,
             database: move db,
-            color_rgba: typeo_core.ColorRgba.new(r, g, b, a),
+            color_rgba: typeo_core.ColorRgba.new(color[0], color[1], color[2], a),
             metallic,
             roughness,
             density_kg_m3: density,
         })
     }
-    out
-}
-
-/// Inserts or updates a custom property in `list`, matching `(name, configuration)` ASCII case-insensitively.
-priv fn upsert_custom_property(mut list: Vec<typeo_core.CustomProperty>, move prop: typeo_core.CustomProperty, overwrite: bool) {
-    let want_name = typeo_core.ascii_lower(prop.name)
-    let want_cfg = match prop.configuration {
-        .Some(c) => typeo_core.ascii_lower(c),
-        .None => "",
+    if !has_assignments && out.len() == 1u64 { selected = .Some(0u64) }
+    if ambiguous { selected = .None }
+    if active_configuration is .Some(_) && selected is .None && !out.is_empty() {
+        diag.info("sw.material_not_bound", "no unique physical material assignment for the active configuration")
     }
-    for i in 0..list.len() {
-        let cur_cfg = match list[i].configuration {
-            .Some(c) => typeo_core.ascii_lower(c),
-            .None => "",
-        }
-        if typeo_core.ascii_lower(list[i].name) == want_name && cur_cfg == want_cfg {
-            if overwrite {
-                let _ = std.mem.replace(mut list[i], move prop)
-            }
-            return
-        }
-    }
-    list.push(move prop)
+    (move out, selected)
 }
 
 /// Merges `[MS-OLEPS]` property sets (`SummaryInformation`, `UserDefinedProperties`) into `meta`,
 /// keeping existing XML-derived values when already populated.
 pub fn merge_ole_properties(ole_props: [typeo_core.PropertySet], mut meta: typeo_core.DocumentMeta) {
+    if ole_props.is_empty() { return }
+    let file_keys: std.SecureMap<str, bool> = sw_secure_map()
+    for p in meta.custom_properties {
+        if p.configuration is .None { file_keys.insert(typeo_core.ascii_lower(p.name), true) }
+    }
     for ps in ole_props {
+        if ps.source_stream == "ISolidWorksInformation" { continue }
         meta.property_sets.push(ps.clone())
         let f = typeo_core.ascii_lower(ps.fmtid)
         if f == FMTID_SUMMARY_LOWER || f == FMTID_SUMMARY_BARE {
@@ -784,11 +903,10 @@ pub fn merge_ole_properties(ole_props: [typeo_core.PropertySet], mut meta: typeo
         } else if f == FMTID_USER_LOWER || f == FMTID_USER_BARE {
             for e in ps.entries {
                 if e.name is .Some(nm) {
-                    upsert_custom_property(
-                        mut meta.custom_properties,
-                        typeo_core.CustomProperty { name: nm.clone(), value: e.value.clone(), configuration: .None },
-                        false,
-                    )
+                    let key = typeo_core.ascii_lower(nm)
+                    if file_keys.contains_str(key) { continue }
+                    file_keys.insert(move key, true)
+                    meta.custom_properties.push(typeo_core.CustomProperty { name: nm.clone(), value: e.value.clone(), configuration: .None })
                 }
             }
         }
@@ -852,20 +970,25 @@ pub fn parse_config_headers(bytes: [u8]) -> Vec<ConfigHeader> {
     let at = entry_at + entry_class.len()
     while at + 2u64 <= n {
         if bytes[at] == 0x03u8 && bytes[at + 1u64] == 0x80u8 {
-            if read_config_header_at(bytes, at + 2u64) is .Some(rec) { out.push(rec) }
+            if read_config_header_at(bytes, at + 2u64) is .Some(rec) {
+                if out.len() >= count { return [] }
+                out.push(rec)
+            }
         }
         at += 1u64
     }
     let active: u64 = 0u64
+    let seen: std.SecureMap<u32, bool> = config_slot_map()
     for rec in out {
+        if rec.name.is_empty() || seen.contains(rec.index) { return [] }
+        seen.insert(rec.index, true)
         if rec.active { active += 1u64 }
     }
     if out.len() == count && active == 1u64 { out } else { [] }
 }
 
-/// Scans `swXmlContents/KeyWords` for `<Configuration SourceIndex="..." id="..."/>` mappings.
-priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<(u32, u32)> {
-    let out: Vec<(u32, u32)> = []
+priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag: typeo_core.DiagnosticLog) -> Vec<ConfigInfo> {
+    let out: Vec<ConfigInfo> = []
     let .Some(bs) = archive.get_bytes_ci("swXmlContents/KeyWords") else { return out }
     let doc: XmlDoc = try {
         parse_xml("swXmlContents/KeyWords", bs)?
@@ -884,78 +1007,83 @@ priv fn parse_keywords_config_map(archive: typeo_core.ContainerArchive, mut diag
     }
     for cid in doc.find_all_local_ci("configuration") {
         let .Some(cnode) = doc.node_view(cid) else { continue }
-        if cnode.attr_local_ci("id") is .Some(id_s) {
-            if cnode.attr_local_ci("sourceindex") is .Some(src_s) {
-                let id_v: Option<u32> = try { .Some(std.num.parse_u64(id_s.to_owned())?.to_u32()) } catch {
-                    std.Malformed { .. } => .None,
-                    std.Overflow => .None,
-                }
-                let src_v: Option<u32> = try { .Some(std.num.parse_u64(src_s.to_owned())?.to_u32()) } catch {
-                    std.Malformed { .. } => .None,
-                    std.Overflow => .None,
-                }
-                if id_v is .Some(id_n) {
-                    if src_v is .Some(src_n) {
-                        out.push((id_n, src_n))
-                    }
-                }
+        let .Some(id_s) = cnode.attr_local_ci("id") else { continue }
+        let index = std.num.parse_u32(id_s) ?? continue
+        let name = if cnode.attr_local_ci("name") is .Some(n) { n.to_owned() } else { "" }
+        let source_index: Option<u32> = if cnode.attr_local_ci("sourceindex") is .Some(src_s) {
+            try { .Some(std.num.parse_u32(src_s)?) } catch {
+                std.Malformed { .. } | std.Overflow => .None,
             }
+        } else {
+            .None
         }
+        out.push(ConfigInfo { index, name, source_index })
     }
     out
 }
 
 /// Discovers configurations from stream names and resolves their display names using priority:
-/// `CMgrHdr2` -> `comp_configs` -> `cutlist` -> `Config-<N>-Properties.xml` -> `ISolidWorksInformation.xml` -> `"Config-<N>"`.
+/// `CMgrHdr2` -> `comp_configs` -> `KeyWords` -> `cutlist` -> `Config-<N>-Properties.xml` -> `ISolidWorksInformation.xml` -> `"Config-<N>"`.
 pub fn discover_configurations(
     archive: typeo_core.ContainerArchive,
     comp_configs: [(u32, str)],
     info_config_name: Option<str>,
     mut diag: typeo_core.DiagnosticLog,
 ) -> (Vec<ConfigInfo>, Vec<typeo_core.CustomProperty>, Option<str>) {
-    let indices: Vec<u32> = []
-    for entry in archive.entries_view() {
-        if parse_config_index_from_path(entry.path) is .Some(idx) {
-            if !indices.contains(idx) {
-                indices.push(idx)
-            }
-        }
-    }
-    for pair in comp_configs {
-        if !indices.contains(pair.0) {
-            indices.push(pair.0)
-        }
-    }
-    indices.sort()
-    if indices.is_empty() {
-        indices.push(0u32)
-    }
+    let (configs, properties, active, _) = discover_configuration_slots(archive, comp_configs, info_config_name, mut diag)
+    (move configs, move properties, move active)
+}
 
+priv fn discover_configuration_slots(
+    archive: typeo_core.ContainerArchive,
+    comp_configs: [(u32, str)],
+    info_config_name: Option<str>,
+    mut diag: typeo_core.DiagnosticLog,
+    tree_config_name: Option<str> = .None,
+) -> (Vec<ConfigInfo>, Vec<typeo_core.CustomProperty>, Option<str>, Option<u32>) {
+    let indices: Vec<u32> = []
+    let names: std.SecureMap<u32, str> = config_slot_map()
+    let sources: std.SecureMap<u32, u32> = config_slot_map()
     let headers: Vec<ConfigHeader> = if archive.get_bytes_ci("Contents/CMgrHdr2") is .Some(hb) {
         parse_config_headers(hb)
     } else {
         []
     }
+    for h in headers {
+        indices.push(h.index)
+        names.insert(h.index, h.name.clone())
+    }
+    for (idx, name) in comp_configs {
+        indices.push(idx)
+        if !name.is_empty() && !names.contains(idx) { names.insert(idx, name.clone()) }
+    }
     let kw_map = parse_keywords_config_map(archive, mut diag)
+    for kw in move kw_map {
+        if headers.is_empty() { indices.push(kw.index) }
+        if !names.contains(kw.index) { names.insert(kw.index, move kw.name) }
+        if kw.source_index is .Some(src) { sources.insert(kw.index, src) }
+    }
+    if headers.is_empty() {
+        for entry in archive.entries_view() {
+            if parse_config_index_from_path(entry.path) is .Some(idx) { indices.push(idx) }
+        }
+    }
+    indices.sort()
+    indices.dedup()
+    if indices.len() > 65_535u64 {
+        diag.error("sw.configuration_limit", "too many distinct configuration slots")
+        return ([], [], .None, .None)
+    }
+    if indices.is_empty() { indices.push(0u32) }
     let configs: Vec<ConfigInfo> = []
     let all_cfg_props: Vec<typeo_core.CustomProperty> = []
+    let cfg_text_left = 33_554_432u64
+    let tree_slot: Option<u32> = .None
+    let tree_name_ambiguous = false
 
     for idx in indices {
-        let resolved: str = ""
-        // 0. From CMgrHdr2
-        for h in headers {
-            if h.index == idx && !h.name.is_empty() {
-                resolved = h.name.clone()
-                break
-            }
-        }
-        // 1. From COMPINSTANCETREE
-        for pair in comp_configs {
-            if resolved.is_empty() && pair.0 == idx && !pair.1.is_empty() {
-                resolved = pair.1.clone()
-                break
-            }
-        }
+        let resolved = names.get_cloned(idx) ?? ""
+        let src_idx = sources.get_cloned(idx)
         // 2. From Config-<N>-Cutlist-Properties.xml
         let cutlist_path = "docProps/Config-${idx}-Cutlist-Properties.xml"
         if archive.get_bytes_ci(cutlist_path) is .Some(cb) {
@@ -967,8 +1095,7 @@ pub fn discover_configurations(
         // 3. From Config-<N>-Properties.xml
         let prop_path = "docProps/Config-${idx}-Properties.xml"
         let cfg_props: Vec<typeo_core.CustomProperty> = if archive.get_bytes_ci(prop_path) is .Some(pb) {
-            let tmp_name = if resolved.is_empty() { "Config-${idx}" } else { resolved.clone() }
-            let ps = parse_custom_properties_xml(prop_path, pb, .Some(tmp_name), mut diag)
+            let ps = parse_custom_properties_xml(prop_path, pb, .None, mut diag)
             if resolved.is_empty() {
                 for p in ps {
                     if typeo_core.ascii_lower(p.name) == "configuration" {
@@ -985,43 +1112,57 @@ pub fn discover_configurations(
             []
         }
         // 4. From ISolidWorksInformation.xml for config 0
-        if resolved.is_empty() && idx == 0u32 {
+        if resolved.is_empty() && idx == 0u32 && indices.len() == 1u64 {
             if info_config_name is .Some(nm) {
                 resolved = nm.clone()
             }
+        }
+        if !resolved.is_empty() && tree_config_name is .Some(name) && resolved == name {
+            if tree_slot.is_some() { tree_name_ambiguous = true }
+            tree_slot = .Some(idx)
         }
         // 5. Fallback "Config-<N>"
         if resolved.is_empty() {
             resolved = "Config-${idx}"
         }
-        for p in cfg_props {
-            upsert_custom_property(
-                mut all_cfg_props,
-                typeo_core.CustomProperty { name: p.name.clone(), value: p.value.clone(), configuration: .Some(resolved.clone()) },
-                true,
-            )
+        if resolved.len() > 4096u64 || resolved.len() > cfg_text_left / (cfg_props.len() + 1u64) {
+            diag.error("sw.configuration_limit", "configuration name or expanded property text exceeds the document limit")
+            return ([], [], .None, .None)
         }
-        let src_idx: Option<u32> = for kv in kw_map {
-            if kv.0 == idx { break .Some(kv.1) }
-        } else {
-            .None
+        cfg_text_left -= resolved.len() * (cfg_props.len() + 1u64)
+        let properties: std.SecureMap<str, u64> = sw_secure_map()
+        for p in move cfg_props {
+            let key = typeo_core.ascii_lower(p.name)
+            p.configuration = .Some(resolved.clone())
+            if properties.get_cloned_str(key) is .Some(pos) {
+                let _ = std.mem.replace(mut all_cfg_props[pos], move p)
+            } else {
+                properties.insert(move key, all_cfg_props.len())
+                all_cfg_props.push(move p)
+            }
         }
         configs.push(ConfigInfo { index: idx, name: move resolved, source_index: src_idx })
     }
 
-    let header_active: Option<str> = for h in headers {
-        if h.active { break .Some(h.name.clone()) }
-    } else {
-        .None
+    if tree_config_name is .Some(name) {
+        return (move configs, move all_cfg_props, .Some(name.clone()), if tree_name_ambiguous { .None } else { tree_slot })
     }
-    let active: Option<str> = if header_active is .Some(nm) {
-        .Some(nm.clone())
-    } else if info_config_name is .Some(nm) {
-        .Some(nm.clone())
-    } else if !configs.is_empty() {
+    for h in headers {
+        if h.active {
+            return (move configs, move all_cfg_props, .Some(h.name.clone()), .Some(h.index))
+        }
+    }
+    let slot: Option<u32> = .None
+    let active: Option<str> = if info_config_name is .Some(name) {
+        for cfg in configs {
+            if cfg.name != name { continue }
+            if slot.is_some() { slot = .None; break }
+            slot = .Some(cfg.index)
+        }
+        .Some(name.clone())
+    } else {
+        if configs.len() == 1u64 { slot = .Some(configs[0].index) }
         .Some(configs[0].name.clone())
-    } else {
-        .None
     }
-    (configs, all_cfg_props, active)
+    (move configs, move all_cfg_props, move active, slot)
 }

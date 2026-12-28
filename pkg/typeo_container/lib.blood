@@ -51,8 +51,14 @@ pub enum StreamFilter {
     Scene
     /// Extract metadata, XML manifests, and external references (skips Parasolid & tessellation).
     Bom
+    Tables
     /// Extract metadata, configs, and preview thumbnail streams (skips Parasolid & tessellation).
     Thumbnail
+    /// Read just one linked import after the primary partition was verified empty.
+    ResolvedImport { slot: u32 }
+    AssemblyBodies { slot: u32 }
+    /// Read virtual parts and the native owner manifest without decoding other assembly geometry.
+    VirtualParts
 }
 
 /// True iff `path` is a bare `Config-<digits>` or `Contents/Config-<digits>` stream.
@@ -74,11 +80,19 @@ priv fn is_bare_config_stream(path: str) -> bool {
 
 /// True iff the payload of stream `raw_path` should be extracted under `filter`.
 pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
+    let path = typeo_core.normalize_stream_path(raw_path)
     match filter {
         .All => true,
         .MetadataOnly => false,
+        .Tables => typeo_core.str_eq_ascii_ci(path, "swXmlContents/Tables"),
+        .ResolvedImport { slot } => typeo_core.str_eq_ascii_ci(path, "Contents/Config-$slot-ResolvedFeatures"),
+        .AssemblyBodies { slot } => typeo_core.str_eq_ascii_ci(path, "Contents/Config-$slot-Attachment")
+            || typeo_core.str_starts_with_ascii_ci(path, "Attachments/Config-${slot}_caBody")
+            || typeo_core.str_eq_ascii_ci(path, "Contents/DisplayLists")
+            || typeo_core.str_starts_with_ascii_ci(path, "FaceTessellations/"),
+        .VirtualParts => typeo_core.str_starts_with_ascii_ci(path, "VirtualComp/")
+            || typeo_core.str_eq_ascii_ci(path, "swXmlContents/COMPINSTANCETREE"),
         _ => {
-            let path = typeo_core.normalize_stream_path(raw_path)
             // Common small metadata, XML, OLE property, and configuration-header streams.
             if typeo_core.str_starts_with_ascii_ci(path, "docprops/")
                 || typeo_core.str_starts_with_ascii_ci(path, "swxmlcontents/")
@@ -93,11 +107,15 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
             let want_brep = filter is .Inspect | .BRep
             let want_scene = filter is .Inspect | .Scene
 
+            if (want_scene || want_brep) && (typeo_core.str_eq_ascii_ci(path, "ModelStamps")
+                || typeo_core.is_display_stamp_path(path)) { return true }
             if want_thumb {
                 if typeo_core.str_ends_with_ascii_ci(path, "previewpng")
                     || typeo_core.str_eq_ascii_ci(path, "preview")
                     || typeo_core.str_ends_with_ascii_ci(path, "/preview")
-                    || typeo_core.str_eq_ascii_ci(path, "images/sheet_0") {
+                    || typeo_core.str_eq_ascii_ci(path, "sheetpreviews/sheetnames")
+                    || typeo_core.str_starts_with_ascii_ci(path, "modelbasedimages/modelbasedimage")
+                    || typeo_core.str_starts_with_ascii_ci(path, "images/sheet_") {
                     return true
                 }
             }
@@ -108,6 +126,10 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
                 }
             }
             if want_brep {
+                if filter is .BRep && (typeo_core.str_starts_with_ascii_ci(path, "importedcomp/")
+                    || typeo_core.str_starts_with_ascii_ci(path, "virtualcomp/")) {
+                    return true
+                }
                 if !typeo_core.str_contains_ascii_ci(path, "ghostpartition")
                     && (typeo_core.str_ends_with_ascii_ci(path, "-partition")
                         || typeo_core.str_contains_ascii_ci(path, "localbodies")
@@ -117,9 +139,7 @@ pub fn stream_matches_filter(raw_path: str, filter: StreamFilter) -> bool {
                 }
             }
             if want_scene {
-                let is_face_tess = typeo_core.str_contains_ascii_ci(path, "facetessellations")
-                    && !typeo_core.str_ends_with_ascii_ci(path, "/directory")
-                if is_face_tess
+                if typeo_core.str_contains_ascii_ci(path, "facetessellations")
                     || typeo_core.str_contains_ascii_ci(path, "displaylists")
                     || typeo_core.str_ends_with_ascii_ci(path, "tessellation") {
                     return true

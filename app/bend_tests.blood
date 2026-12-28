@@ -1,0 +1,40 @@
+namespace typeo
+
+test "return bend selection never overwrites output on missing or incomplete evidence" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let part = e2e_build_part(["Short"], [("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64))])
+        std.sys.Fs.write("Pin.SLDPRT", part)?
+        std.sys.Fs.write("saved.step", b"keep")?
+        let check = cli.parse<TypeoCmd>(["check", "Pin.SLDPRT", "--resolve-bends", "--json"])?
+        assert dispatch_command(move check) == 1u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !report.ready && has_code(report, "step.no_verified_bend")
+        let w = std.bytes.Writer.new()
+        w.push_bytes(part)
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-0", b"moRelation_c moRefDim2E_c sgArcHandle sgPoint3DPlaneDist")
+        std.sys.Fs.write("Pin.SLDPRT", w.into_vec())?
+        let input = std.path.OsPath.from_str("Pin.SLDPRT")
+        let saved = StepReport { file_path: input.display_safe() }
+        assert prepare_step(input, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut saved).is_some()
+        assert has_code(saved, "sw.bend_unverified")
+        for target in ["ap242", "ap214", "glb", "x_b"] {
+            let cmd = cli.parse<TypeoCmd>(["convert", "Pin.SLDPRT", "--resolve-bends", "--to", target.clone(), "-o", "saved.step"])?
+            let status = if target == "ap242" || target == "ap214" { 1u8 } else { 2u8 }
+            assert dispatch_command(move cmd) == status
+            assert std.sys.Fs.read_text("saved.step")? == "keep"
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("step.bend_unverified")
+    }
+}
+
+test "return bend selection requires matching part revisions in assemblies" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(stamped_tree("42")))?
+        let check = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--resolve-bends", "--json"])?
+        assert dispatch_command(move check) == 1u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !report.ready && has_code(report, "assembly.revision_mismatch")
+        assert !has_code(report, "step.no_verified_bend")
+    }
+}

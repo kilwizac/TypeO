@@ -1,0 +1,28 @@
+namespace typeo_container
+
+test "modern rotated stream names preserve UTF-8 in embedded component stores across every shift" {
+    let path = "ImportedComp/轴承-Ø16.STEP.SLDPRT"
+    let key = "VirtualComp/Pièce4"
+    for i in 0..8u64 {
+        let shift = i.to_u8()
+        let raw = std.bytes.Writer.new()
+        raw.push_bytes([0u8; 7])
+        raw.push_u8(shift)
+        raw.push_bytes([0u8; 8])
+        push_modern_stream_chunk(mut raw, shift, path, b"Bearing", .None, .None)
+        push_modern_stream_chunk(mut raw, shift, key, b"Tube", .None, .None)
+        let archive = open_container_filtered(raw.into_vec().view_of(), .BRep)?
+        let .Some(a) = archive.get_bytes_ci(path) else { assert false; return }
+        let .Some(b) = archive.get_bytes(key) else { assert false; return }
+        assert a.eq(b"Bearing") && b.eq(b"Tube")
+    }
+}
+
+test "modern names still reject ASCII and Unicode controls, broken encodings and overlong sequences" {
+    assert decode_modern_name(b"A\x00B", 0u8) is .None
+    assert decode_modern_name(b"A\x7FB", 0u8) is .None
+    assert decode_modern_name(b"A\xC2\x80B", 0u8) is .None
+    assert decode_modern_name(b"A\xC0\xAF", 0u8) is .None
+    assert decode_modern_name(b"X\xE6\xB2", 0u8) is .None
+    assert decode_modern_name(b"X\xED\xA0\x80", 0u8) is .None
+}

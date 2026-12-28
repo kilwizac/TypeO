@@ -783,6 +783,7 @@ priv struct ProfileSurface {
     priv spun: bool
     priv origin: typeo_core.Vec3
     priv direction: typeo_core.Vec3
+    priv meridian: Option<(f64, f64)>
 }
 
 priv fn profile_surface(doc: XtDocument, surf_idx: u32) -> Option<ProfileSurface> {
@@ -792,7 +793,13 @@ priv fn profile_surface(doc: XtDocument, surf_idx: u32) -> Option<ProfileSurface
     let profile = profile_curve(doc, node.ptr(if spun { "profile" } else { "section" }))?
     let direction = node.vec3(if spun { "axis" } else { "sweep" })?.normalize()?
     let origin = if spun { node.vec3("base")?.scale(M_TO_MM) } else { typeo_core.VEC3_ZERO }
-    .Some(ProfileSurface { profile, spun, origin, direction })
+    let meridian: Option<(f64, f64)> = if spun
+        && spun_half_conic(doc, node, node.ptr("profile"), origin, direction) is .Some(h)
+        && h.stored_end is .Some(end)
+    {
+        .Some((h.t0, end))
+    } else { .None }
+    .Some(ProfileSurface { profile, spun, origin, direction, meridian })
 }
 
 priv fn ProfileSurface.point(s: ProfileSurface, doc: XtDocument, u: f64, v: f64) -> Option<typeo_core.Vec3> {
@@ -951,21 +958,7 @@ priv fn build_spun_samples(
     doc: XtDocument,
 ) -> Vec<(f64, f64, f64)> {
     if !surf.spun { return [] }
-    let (lo, hi, periodic, n_samples): (f64, f64, bool, u64) = if surf.profile.spline is .Some(bc) {
-        let l = bc.basis.knots[bc.basis.degree]
-        let h = bc.basis.knots[bc.basis.count]
-        if h <= l { return [] }
-        let spans = if bc.basis.count > bc.basis.degree { bc.basis.count - bc.basis.degree } else { 1u64 }
-        (l, h, bc.basis.periodic, std.num.clamp<u64>(spans * 4u64, 24u64, 64u64))
-    } else if doc.node_view(surf.profile.curve_idx) is .Some(node) {
-        if node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
-            (0.0f64, std.f64.TAU, true, 32u64)
-        } else {
-            return []
-        }
-    } else {
-        return []
-    }
+    let .Some((lo, hi, periodic, n_samples)) = profile_u_domain(surf, doc, .None) else { return [] }
     let step = (hi - lo) / n_samples.to_f64()
     let end_i = if periodic { n_samples } else { n_samples + 1u64 }
     let out: Vec<(f64, f64, f64)> = Vec.with_capacity(end_i)
@@ -976,6 +969,12 @@ priv fn build_spun_samples(
         }
     }
     out
+}
+
+/// Offset sheets near a collapsed spline boundary need interior seeds on both sides of the grid.
+priv fn bspline_grid_parameter(lo: f64, hi: f64, step: f64, n: u64, i: u64) -> f64 {
+    if i < n { return lo + step * i.to_f64() }
+    if i == n { lo + 0.25f64 * step } else { hi - 0.25f64 * step }
 }
 
 /// Precomputes the coarse `(u, v, pt)` sample grid (including `offset_mm`) for a `SplineSurface`.
@@ -993,11 +992,13 @@ priv fn build_bspline_grid(
     let nv = std.num.clamp<u64>(v_spans * 2u64 + 1u64, 9u64, 25u64)
     let du_cell = (u_hi - u_lo) / (nu - 1u64).to_f64()
     let dv_cell = (v_hi - v_lo) / (nv - 1u64).to_f64()
-    let grid: Vec<(f64, f64, typeo_core.Vec3)> = Vec.with_capacity(nu * nv)
-    for i in 0..nu {
-        let u = u_lo + du_cell * i.to_f64()
-        for j in 0..nv {
-            let v = v_lo + dv_cell * j.to_f64()
+    let gu = if offset_mm == 0.0f64 || surf.u.periodic { nu } else { nu + 2u64 }
+    let gv = if offset_mm == 0.0f64 || surf.v.periodic { nv } else { nv + 2u64 }
+    let grid: Vec<(f64, f64, typeo_core.Vec3)> = Vec.with_capacity(gu * gv)
+    for i in 0..gu {
+        let u = bspline_grid_parameter(u_lo, u_hi, du_cell, nu, i)
+        for j in 0..gv {
+            let v = bspline_grid_parameter(v_lo, v_hi, dv_cell, nv, j)
             if bspline_eval_pt_off(surf, offset_mm, u, v) is .Some(q) {
                 if q.is_finite() {
                     grid.push((u, v, q))
@@ -1274,8 +1275,9 @@ priv fn profile_eval_for_u(
 priv fn profile_u_domain(
     surf: ProfileSurface,
     doc: XtDocument,
-    p: typeo_core.Vec3,
+    target: Option<typeo_core.Vec3>,
 ) -> Option<(f64, f64, bool, u64)> {
+    if surf.meridian is .Some((lo, hi)) { return .Some((lo, hi, false, 32u64)) }
     if surf.profile.spline is .Some(bc) {
         let lo = bc.basis.knots[bc.basis.degree]
         let hi = bc.basis.knots[bc.basis.count]
@@ -1288,7 +1290,7 @@ priv fn profile_u_domain(
     if node.node_type == NT_CIRCLE || node.node_type == NT_ELLIPSE {
         return .Some((0.0f64, std.f64.TAU, true, 32u64))
     }
-    if node.node_type == NT_LINE {
+    if node.node_type == NT_LINE && target is .Some(p) {
         let p0 = node.vec3("pvec")?.scale(M_TO_MM)
         let d_mm = node.vec3("direction")?.scale(M_TO_MM)
         let d2 = d_mm.norm_sq()
@@ -1467,7 +1469,7 @@ priv fn project_profile_surface(
         }
     }
 
-    let (lo, hi, periodic, n_samples) = profile_u_domain(surf, doc, p)?
+    let (lo, hi, periodic, n_samples) = profile_u_domain(surf, doc, .Some(p))?
     let span = hi - lo
     let step = span / n_samples.to_f64()
 
@@ -1675,7 +1677,13 @@ priv fn bspline_eval_pt_off(surf: SplineSurface, offset_mm: f64, u: f64, v: f64)
     .Some(pt0.add(n0.scale(offset_mm)))
 }
 
+priv fn bspline_at_boundary(surf: SplineSurface, u: f64, v: f64) -> bool {
+    (!surf.u.periodic && (u == surf.u.knots[surf.u.degree] || u == surf.u.knots[surf.u.count]))
+        || (!surf.v.periodic && (v == surf.v.knots[surf.v.degree] || v == surf.v.knots[surf.v.count]))
+}
+
 /// Damped 2D Gauss-Newton / Levenberg-Marquardt closest-point refinement on a `B_SURFACE`.
+/// Scale damping by each partial separately; if one coordinate hits a bound, solve along that edge.
 /// Returns `(u, v, dist_sq, converged)`.
 priv fn refine_bspline_uv(
     surf: SplineSurface,
@@ -1710,12 +1718,13 @@ priv fn refine_bspline_uv(
         let h00 = pu.dot(pu)
         let h01 = pu.dot(pv)
         let h11 = pv.dot(pv)
-        let diag_scale = std.f64.max(1.0e-12f64, std.f64.max(h00, h11))
+        let scale_u = std.f64.max(1.0e-12f64, h00)
+        let scale_v = std.f64.max(1.0e-12f64, h11)
 
         let accepted: bool = false
-        for _bt in 0..8u64 {
-            let a00 = h00 + lambda * diag_scale
-            let a11 = h11 + lambda * diag_scale
+        for _bt in 0..16u64 {
+            let a00 = h00 + lambda * scale_u
+            let a11 = h11 + lambda * scale_v
             let det = a00 * a11 - h01 * h01
             if det <= 1.0e-24f64 {
                 lambda *= 10.0f64
@@ -1723,6 +1732,14 @@ priv fn refine_bspline_uv(
             }
             let du = (-gu * a11 + gv * h01) / det
             let dv = (gu * h01 - gv * a00) / det
+            if !surf.u.periodic && (u + du < u_lo || u + du > u_hi) {
+                du = std.f64.clamp(u + du, u_lo, u_hi) - u
+                dv = (-gv - h01 * du) / a11
+            }
+            if !surf.v.periodic && (v + dv < v_lo || v + dv > v_hi) {
+                dv = std.f64.clamp(v + dv, v_lo, v_hi) - v
+                du = (-gu - h01 * dv) / a00
+            }
             let nu = wrap_or_clamp(u + du, u_lo, u_hi, surf.u.periodic)
             let nv = wrap_or_clamp(v + dv, v_lo, v_hi, surf.v.periodic)
             let sdu = nu - u
@@ -1752,6 +1769,8 @@ priv fn refine_bspline_uv(
     .Some((u, v, cur_d2, converged))
 }
 
+/// Without a nearby sheet hint, retry a clamped or folded projection from neighboring grid cells.
+/// For nonzero stand-off from the base surface, a local normal offset improves contact stationarity.
 priv fn project_bspline_surface(
     surf: SplineSurface,
     grid: [(f64, f64, typeo_core.Vec3)],
@@ -1814,29 +1833,52 @@ priv fn project_bspline_surface(
         && du_sep <= du_cell * 1.5f64
         && dv_sep <= dv_cell * 1.5f64
 
-    let (ru, rv): (f64, f64) = if in_same_cell && hint_conv {
-        (hint_u, hint_v)
+    let (ru, rv, d2): (f64, f64, f64) = if in_same_cell && hint_conv {
+        (hint_u, hint_v, hint_d2)
     } else if in_same_cell && offset_mm != 0.0f64 {
         // Offset B-surfaces use finite-difference partials and can self-intersect across sheets:
         // restart LM with fresh damping from (hint_u, hint_v) to finish converging on the continuous
         // sheet without jumping across offset sheets via the coarse grid.
         match refine_bspline_uv(surf, offset_mm, p, hint_u, hint_v) {
-            .Some((cu, cv, cd2, _)) => if cd2 <= hint_d2 { (cu, cv) } else { (hint_u, hint_v) },
-            .None => (hint_u, hint_v),
+            .Some((cu, cv, cd2, _)) if cd2 <= hint_d2 => (cu, cv, cd2),
+            _ => (hint_u, hint_v, hint_d2),
         }
     } else if grid_d2.is_finite() {
         match refine_bspline_uv(surf, offset_mm, p, grid_u, grid_v) {
-            .Some((gu, gv, gd2, _)) => if have_hint && hint_d2 < gd2 { (hint_u, hint_v) } else { (gu, gv) },
-            .None => if have_hint { (hint_u, hint_v) } else { return .None },
+            .Some((gu, gv, gd2, _)) if !have_hint || gd2 < hint_d2 => (gu, gv, gd2),
+            _ => if have_hint { (hint_u, hint_v, hint_d2) } else { return .None },
         }
     } else if have_hint {
-        (hint_u, hint_v)
+        (hint_u, hint_v, hint_d2)
     } else {
         return .None
     }
 
+    if !in_same_cell && d2 > 1.0e-10f64 && (offset_mm != 0.0f64 || bspline_at_boundary(surf, ru, rv)) {
+        let su = 2.0f64 * du_cell
+        let sv = 2.0f64 * dv_cell
+        let seeds: [(f64, f64); 4] = [(ru + su, rv), (ru - su, rv), (ru, rv + sv), (ru, rv - sv)]
+        for (u, v) in seeds {
+            if refine_bspline_uv(surf, offset_mm, p, u, v) is .Some((cu, cv, cd2, _)) {
+                if cd2 < d2 {
+                    ru = cu
+                    rv = cv
+                    d2 = cd2
+                    if cd2 < 1.0e-14f64 { break }
+                }
+            }
+        }
+    }
     let (bpt, bn) = surf.point_and_normal(ru, rv)?
     let pt = if offset_mm == 0.0f64 { bpt } else { bpt.add(bn.scale(offset_mm)) }
+    if offset_mm == 0.0f64 && p.sub(pt).cross(bn).norm_sq() > 1.0e-14f64 {
+        let local_offset = p.sub(pt).dot(bn)
+        if refine_bspline_uv(surf, local_offset, p, ru, rv) is .Some((uu, vv, _, _)) {
+            if surf.point_and_normal(uu, vv) is .Some((q, n)) && q.sub(p).norm_sq() < d2 {
+                return make_projection(p, q, n, sense_sign, uu, vv)
+            }
+        }
+    }
     make_projection(p, pt, bn, sense_sign, ru, rv)
 }
 

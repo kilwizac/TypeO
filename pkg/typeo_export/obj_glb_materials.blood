@@ -1,0 +1,45 @@
+namespace typeo_export
+
+@derive(Copy)
+priv struct MaterialRun {
+    start: u64
+    end: u64
+    material: Option<u32>
+}
+
+priv fn valid_material(index: Option<u32>, count: u64) -> Option<u32> {
+    let id = index?
+    if id.to_u64() < count { .Some(id) } else { .None }
+}
+
+priv fn material_runs(mesh: typeo_core.TriMesh, count: u64) -> Vec<MaterialRun> fails { typeo_core.ExportError } {
+    let fallback = valid_material(mesh.material_index, count)
+    let overrides: Vec<MaterialRun> = []
+    let n = mesh.indices.len()
+    let ordered = true
+    for span in mesh.face_spans {
+        let .Some(id) = valid_material(span.material_index, count) else { continue }
+        let start = span.start_index.to_u64()
+        let len = span.index_count.to_u64()
+        if len == 0u64 || start % 3u64 != 0u64 || len % 3u64 != 0u64 || start + len > n { continue }
+        if !overrides.is_empty() && start < overrides[overrides.len() - 1u64].start { ordered = false }
+        overrides.push(MaterialRun { start, end: start + len, material: .Some(id) })
+    }
+    if !ordered {
+        overrides.sort_by { a, b =>
+            if a.start < b.start { Ordering.Less } else if a.start > b.start { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    let runs: Vec<MaterialRun> = []
+    let at: u64 = 0u64
+    for span in overrides {
+        if span.start < at {
+            fail typeo_core.ExportError.InvalidMesh { detail: "overlapping face material assignments" }
+        }
+        if at < span.start { runs.push(MaterialRun { start: at, end: span.start, material: fallback }) }
+        runs.push(span)
+        at = span.end
+    }
+    if at < n { runs.push(MaterialRun { start: at, end: n, material: fallback }) }
+    runs
+}

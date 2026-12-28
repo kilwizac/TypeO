@@ -1,0 +1,30 @@
+namespace typeo
+
+test "mesh placements in a cached assembly cannot collapse or shear even with a complete display" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("out.mesh")
+        std.sys.Fs.write("out.mesh", b"keep")?
+        for matrix in [
+            "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+            "1 0 0 0 0 0 0 0 0 0 1 0 0.025 0 0 1",
+            "1 0.5 0 0 0 1 0 0 0 0 1 0 0.025 0 0 1",
+            "1 0 0 0 0 1 0 0 0 0 1 0 1e40 0 0 1",
+            "1e-20 0 0 0 0 1e-20 0 0 0 0 1e-20 0 0.025 0 0 1",
+        ] {
+            let tree = exchange_tree("Pin.SLDPRT", "Short", matrix).replace("swHidden='YES'", "swHidden='NO'")
+            let bytes = exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(tree)),
+                ("Contents/DisplayLists", e2e_build_face_tess("Pin.SLDPRT")),
+            ])
+            std.sys.Fs.write("Cell.SLDASM", bytes)?
+            for strict in [true, false] {
+                let selection = ExchangeSelection { strict_mesh: strict }
+                for target in [ExportTarget.Glb, ExportTarget.Obj, ExportTarget.Stl, ExportTarget.ThreeMf] {
+                    assert run_convert(file, target, dest, false, .None, .None, selection) == 1u8
+                    assert std.sys.Fs.read("out.mesh")?.view_of().eq(b"keep")
+                }
+            }
+        }
+    }
+}

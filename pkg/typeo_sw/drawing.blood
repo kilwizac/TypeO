@@ -1,0 +1,236 @@
+namespace typeo_sw
+
+@derive(Eq, Show, std.Json)
+pub struct DrawingView {
+    pub name: str
+    pub model_file: str
+    pub configuration: Option<str> = .None
+    pub configuration_index: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SheetFormat {
+    pub width_m: f64
+    pub height_m: f64
+    pub scale_numerator: f64
+    pub scale_denominator: f64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SheetPreview {
+    pub width_px: u32
+    pub height_px: u32
+    pub byte_len: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DrawingSheet {
+    pub index: u32
+    pub name: str
+    pub active: bool
+    pub paper: Option<SheetFormat> = .None
+    pub preview: Option<SheetPreview> = .None
+    pub views: Vec<DrawingView> = []
+}
+
+priv const MAX_SHEETS: u64 = 4096u64
+priv const MAX_DRAWING_VIEWS: u64 = 65_536u64
+
+priv fn drawing_label(text: str) -> bool {
+    if text.is_empty() || text.len() > 1024u64 || text.trim().is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || (i > 0u64 && text.byte(i - 1u64) == 0xc2u8 && b <= 0x9fu8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn drawing_property(props: [typeo_core.CustomProperty], name: str) -> Option<str> {
+    for p in props {
+        if typeo_core.str_eq_ascii_ci(p.name, name) { return .Some(p.value.display_text()) }
+    }
+    .None
+}
+
+priv fn binary_sheet_names(bytes: [u8]) -> Option<(Vec<str>, u64)> {
+    if bytes.len() < 6u64 { return .None }
+    let count = std.bytes.load_u16_le(bytes, 0u64).to_u64()
+    if count == 0u64 || count > MAX_SHEETS { return .None }
+    let pos = 2u64
+    let names: Vec<str> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let .Some((name, after)) = read_mfc_utf16_at(bytes, pos) else { return .None }
+        if name.contains("\u{fffd}") || std.utf16.utf8_to_utf16(name).len() != bytes[pos + 3u64].to_u64() { return .None }
+        names.push(move name)
+        pos = after
+    }
+    if pos + 4u64 != bytes.len() { return .None }
+    let active = std.bytes.load_u32_le(bytes, pos).to_u64()
+    if active >= count { return .None }
+    .Some((move names, active))
+}
+
+priv fn property_sheet_names(props: [typeo_core.CustomProperty]) -> Option<(Vec<str>, u64)> {
+    let .Some(text) = drawing_property(props, "SW-All Sheet Names") else { return .None }
+    let .Some(selected) = drawing_property(props, "SW-Current Sheet") else { return .None }
+    let .Some(total) = drawing_property(props, "SW-Total Sheets") else { return .None }
+    let count = std.num.parse_u64(total) ?? return .None
+    let active = std.num.parse_u64(selected) ?? return .None
+    if count == 0u64 || count > MAX_SHEETS || active == 0u64 || active > count { return .None }
+    if !text.ends_with("@") || text.len() > count * 1024u64 || std.text.count(text, "@") != count { return .None }
+    let names = text.split("@")
+    names.truncate(count)
+    .Some((move names, active - 1u64))
+}
+
+priv fn sheet_formats(text: str, mut sheets: Vec<DrawingSheet>) -> bool {
+    if text.len() > 8_388_608u64 || !text.ends_with("@") { return false }
+    let fields = std.text.count(text, "@")
+    let count = sheets.len()
+    if count == 0u64 || (fields != 8u64 * count && fields != 11u64 * count) { return false }
+    let stride = fields / count
+    let values = text.split("@")
+    let formats: Vec<SheetFormat> = []
+    for i in 0..count {
+        let base = i * stride
+        if values[base] != sheets[i].name { return false }
+        let nums: Vec<f64> = []
+        for k in 2u64..6u64 {
+            let v = std.num.parse_f64(values[base + k]) ?? return false
+            if !v.is_finite() || v <= 0.0f64 { return false }
+            nums.push(v)
+        }
+        formats.push(SheetFormat { width_m: nums[0], height_m: nums[1], scale_numerator: nums[2], scale_denominator: nums[3] })
+    }
+    for i in 0..count { sheets[i].paper = .Some(formats[i]) }
+    true
+}
+
+priv fn saved_model_name(text: str) -> Option<str> {
+    if text.len() > 4096u64 { return .None }
+    let base = path_basename(text.trim())
+    if drawing_label(base) && typeo_core.SwFileKind.from_path(base) is .Part | .Assembly { .Some(move base) } else { .None }
+}
+
+priv fn keyword_views(
+    bytes: [u8], indices: std.SecureMap<str, u64>, mut sheets: Vec<DrawingSheet>, mut diag: typeo_core.DiagnosticLog,
+) -> u64 {
+    let xml = parse_xml("swXmlContents/KeyWords", bytes) ?? {
+        diag.warn("sw.sheet_keywords_invalid", "could not read the drawing keywords")
+        return 0u64
+    }
+    let count = 0u64
+    for sid in xml.find_all_local_ci("sheet") {
+        let .Some(sheet) = xml.node_view(sid) else { continue }
+        let .Some(name) = sheet.attr_local_ci("Name") else { continue }
+        let .Some(i) = indices.get_cloned_str(name) else { continue }
+        for vid in xml.children_named_ci(sid, "view") {
+            let .Some(node) = xml.node_view(vid) else { continue }
+            let .Some(view_name) = node.attr_local_ci("Name") else { continue }
+            if !drawing_label(view_name) { continue }
+            let .Some(model) = saved_model_name(node.text) else { continue }
+            if count == MAX_DRAWING_VIEWS {
+                diag.warn("sw.view_limit", "drawing view limit reached")
+                return count
+            }
+            let item = DrawingView { name: view_name.to_owned(), model_file: move model }
+            if node.attr_local_ci("Description") is .Some(c) && drawing_label(c) {
+                item.configuration = .Some(c.to_owned())
+            }
+            if node.attr_local_ci("id") is .Some(id) {
+                item.configuration_index = try { .Some(std.num.parse_u32(id)?) } catch {
+                    std.Malformed { .. } | std.Overflow => .None,
+                }
+            }
+            sheets[i].views.push(move item)
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn property_views(text: str, indices: std.SecureMap<str, u64>, mut sheets: Vec<DrawingSheet>) -> bool {
+    if text.len() > 8_388_608u64 { return false }
+    let .Some((count, pos)) = parse_leading_u32(text, 0u64) else { return false }
+    let n = count.to_u64()
+    if n == 0u64 || n > MAX_DRAWING_VIEWS || pos + 3u64 > text.len()
+        || text.byte(pos) != ':' || text.byte(pos + 1u64) != '@' || text.byte(pos + 2u64) != '@' { return false }
+    let body: view str = text[pos + 3u64..]
+    if std.text.count(body, "@") > n * 5u64 + sheets.len() { return false }
+    let tokens = body.to_owned().split("@")
+    let fields = tokens.len() - std.text.count(body, "@@")
+    if fields != n * 4u64 && fields != n * 5u64 { return false }
+    let stride = fields / n
+    let views: Vec<(u64, DrawingView)> = []
+    let start = 0u64
+    for i in 0..n {
+        let separator = start < tokens.len() && tokens[start].is_empty()
+        if separator { start += 1u64 }
+        let end = start + stride
+        if end > tokens.len() { return false }
+        let .Some(index) = indices.get_cloned_str(tokens[end - 1u64]) else { return false }
+        if separator != (i > 0u64 && index != views[i - 1u64].0) { return false }
+        let .Some(model) = saved_model_name(tokens[end - 3u64]) else { return false }
+        if !drawing_label(tokens[start]) || !drawing_label(tokens[end - 2u64]) { return false }
+        let item = DrawingView {
+            name: tokens[end - 2u64].clone(), model_file: move model, configuration: .Some(tokens[start].clone()),
+        }
+        if stride == 5u64 { item.configuration_index = .Some(std.num.parse_u32(tokens[start + 1u64]) ?? return false) }
+        views.push((index, move item))
+        start = end
+    }
+    if start != tokens.len() { return false }
+    for (i, item) in move views { sheets[i].views.push(move item) }
+    true
+}
+
+pub fn drawing_sheets(
+    archive: typeo_core.ContainerArchive, props: [typeo_core.CustomProperty], mut diag: typeo_core.DiagnosticLog,
+) -> Vec<DrawingSheet> {
+    let names_path = "SheetPreviews/SheetNames"
+    let records = if archive.get_bytes_ci(names_path) is .Some(bytes) {
+        binary_sheet_names(bytes)
+    } else {
+        property_sheet_names(props)
+    }
+    let .Some((names, active)) = move records else {
+        diag.warn("sw.sheet_index_unavailable", "missing or malformed sheet names or active sheet index")
+        return []
+    }
+    let sheets: Vec<DrawingSheet> = Vec.with_capacity(names.len())
+    let indices: std.SecureMap<str, u64> = sw_secure_map()
+    for name in move names {
+        if !drawing_label(name) || indices.contains_str(name) {
+            diag.warn("sw.sheet_index_unavailable", "ambiguous or invalid drawing sheet name")
+            return []
+        }
+        let i = sheets.len()
+        indices.insert(name.clone(), i)
+        sheets.push(DrawingSheet { index: i.to_u32(), name, active: i == active })
+    }
+    if drawing_property(props, "SW-All Sheet Format Data") is .Some(text) && !sheet_formats(text, mut sheets) {
+        diag.warn("sw.sheet_format_invalid", "sheet format data does not match the saved sheet index")
+    }
+    let views = if archive.get_bytes_ci("swXmlContents/KeyWords") is .Some(bytes) {
+        keyword_views(bytes, indices, mut sheets, mut diag)
+    } else {
+        0u64
+    }
+    if views == 0u64 && drawing_property(props, "SW-Config-Model-View-Sheet-List") is .Some(text)
+        && !property_views(text, indices, mut sheets) {
+        diag.warn("sw.sheet_views_invalid", "could not validate saved model and view records")
+    }
+    let remaining = 134_217_728u64
+    for sheet in mut sheets {
+        let path = "Images/Sheet_${sheet.index}"
+        if archive.get_bytes_ci(path) is .Some(png) {
+            sheet.preview = validate_sheet_png(png, mut remaining)
+            if sheet.preview is .None {
+                diag.push(typeo_core.Diagnostic.warn("sw.sheet_preview_invalid", "invalid, unsupported or oversized sheet PNG").with_stream(path))
+            }
+        }
+    }
+    sheets
+}

@@ -1,0 +1,81 @@
+namespace typeo
+
+priv fn sibling_holder_tree(left: str, right: str) -> str {
+    exchange_tree("VC~~\\Holder\\Pièce4^Holder.SLDPRT")
+        .replace("Holder.SLDASM", left)
+        .replace("</swHeader>", "<swFile id='d' swPath='$right'/></swHeader>")
+        .replace("swReferenceNumber='2' swModelRef='m1'", "swReferenceNumber='2' swModelRef='m4'")
+        .replace("swHidden='YES' swExcludeFromBOM='YES' ", "")
+        .replace("id='m2' swFileRef='c'", "id='m2' swFileRef='c' swLastModifiedStamp='37'")
+        .replace("</swModelList>", "<swModel id='m4' swFileRef='d' swConfigurationName='Default'><swReference swName='Pin' swReferenceNumber='4' swID='61' swModelRef='m2' swSuppressed='NO' swTransform='$TEST_PLACEMENT'/></swModel></swModelList>")
+}
+
+test "embedded identity refuses distinct saved assembly paths that claim the same imported owner" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("result.step")
+        let options = ExchangeSelection { no_local: true }
+        for (left, right, same) in [
+            ("IC~~\\left\\Holder.SLDASM", "ic~~/LEFT/holder.sldasm", true),
+            ("IC~~\\left\\Holder.SLDASM", "IC~~\\right\\Holder.SLDASM", false),
+            ("IC~~\\right\\Holder.SLDASM", "IC~~\\left\\Holder.SLDASM", false),
+        ] {
+            let xml = sibling_holder_tree(left, right)
+            std.sys.Fs.write_os(file, exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+                ("ImportedComp/Holder.SLDASM", virtual_holder("Pièce4")),
+            ]))?
+            let report = StepReport { file_path: file.display_safe() }
+            let result = prepare_step(file, options, typeo_export.StepOptions {}, 1.0f64, mut report)
+            assert result.is_some() == same
+            if same {
+                assert report.parts.len() == 1u64 && report.parts[0].instances == 2u64
+            } else {
+                assert has_code(report, "assembly.ambiguous_reference")
+                std.sys.Fs.write_os(dest, b"old")?
+                assert run_convert(file, .Step, dest, false, .None, .None, options) == 1u8
+                assert std.sys.Fs.read_text("result.step")? == "old"
+            }
+        }
+    }
+}
+
+test "embedded identity distinguishes literal modern suffixes from decoded classic aliases" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        for name in ["Pin", "Pin__ZLB"] {
+            let xml = exchange_tree("VC~~\\${name}^Cell.SLDPRT")
+            std.sys.Fs.write_os(file, exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(xml)),
+                ("VirtualComp/Pin", exchange_part()),
+                ("VirtualComp/Pin__ZLB", e2e_build_part(["Short"], [("Contents/Config-0-Partition", e2e_build_xt_box_at(3.0f64))])),
+            ]))?
+            let report = StepReport { file_path: file.display_safe() }
+            let .Some(step) = prepare_step(file, ExchangeSelection { no_local: true }, typeo_export.StepOptions {}, 1.0f64, mut report) else { assert false; return }
+            assert report.parts[0].source == .Some("VirtualComp/$name")
+            assert step.contains("CARTESIAN_POINT('',(3000.0,0.0,0.0))") == (name == "Pin__ZLB")
+        }
+        let classic = typeo_core.ContainerArchive.new(.Ole2V3)
+        classic.add_stream("VirtualComp/Pin__ZLB", b"physical", false)
+        classic.add_decoded_alias("VirtualComp/Pin", b"logical")
+        let index = embedded_streams(classic)
+        assert index.get_cloned_str("virtualcomp/pin") == .Some(.Some("VirtualComp/Pin"))
+        assert !index.contains_str("virtualcomp/pin__zlb")
+    }
+}
+
+test "embedded identity accepts the sole legacy information name before inferring a display slot" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let out = std.path.OsPath.from_str("preview")
+        let info = "<Properties><property name='SW-Configuration Name'><vt:lpwstr>Long</vt:lpwstr></property></Properties>"
+        std.sys.Fs.write_os(file, exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", display_audit_tree()),
+            ("docProps/ISolidWorksInformation.xml", std.bytes.of_str(info)),
+            ("Contents/Config-0/DisplayLists", display_audit_linked(e2e_build_face_tess("Pin.SLDPRT").view_of())),
+            ("Contents/Config-0-PreviewPNG", sheet_png(2u8)),
+        ]))?
+        assert run_thumb(file, out) == 0u8 && std.sys.Fs.read_os(out)? == sheet_png(2u8)
+        assert run_convert(file, .Stl, out, false, .None, .None, ExchangeSelection { strict_mesh: true }) == 0u8
+    }
+}

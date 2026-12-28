@@ -1,0 +1,14 @@
+namespace typeo_sw
+
+test "axis aligned strip cleanup is exact even when edge lengths cannot round trip through binary32" {
+    for axis in 0..3u64 {
+        let mesh = cleanup_fixture()
+        for i in 0..9u64 { mesh.positions[i] = 0.0f64 }
+        mesh.positions[axis] = 0.01f32.to_f64()
+        mesh.positions[3u64 + axis] = 0.02f32.to_f64()
+        mesh.positions[6u64 + axis] = 0.05f32.to_f64()
+        assert empty_strip_triangle(mesh, 0u64)
+        mesh.positions[6u64 + (axis + 1u64) % 3u64] = 1.0e-30f32.to_f64()
+        assert !empty_strip_triangle(mesh, 0u64)
+    }
+}

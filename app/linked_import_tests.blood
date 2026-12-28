@@ -1,0 +1,67 @@
+namespace typeo
+
+priv fn linked_fixture(primary_body: bool, stale: bool, label: str, duplicate: bool) -> Vec<u8> {
+    let primary = if primary_body {
+        e2e_build_xt_box_at(1.0f64)
+    } else {
+        let E2eXtBuilder { w, seen: _ } = e2e_xt_new()
+        w.push_u16_be(typeo_parasolid.NT_TERMINATOR)
+        w.push_u16_be(1u16)
+        w.into_vec()
+    }
+    let part = e2e_build_xt_box_100x50x25()
+    let size = std.bytes.load_u16_be(part.view_of(), 4u64).to_u64()
+    let raw = std.bytes.Writer.new()
+    let title = "TRANSMIT FILE created by modeller version 3600000"
+    raw.push_bytes(b"PS\x00\x00")
+    raw.push_u16_be(title.len().to_u16())
+    raw.push_bytes(title)
+    raw.push_bytes(part.view_of()[6u64 + size..])
+    let saved = e2e_wrap_xt_blob(raw.into_vec().view_of())
+    let record = std.bytes.Writer.new()
+    let units = std.utf16.utf8_to_utf16(label)
+    record.push_bytes([0xffu8, 0xfeu8, 0xffu8, units.len().to_u8()])
+    for c in units { record.push_u16_le(c) }
+    record.push_bytes([0u8; 10])
+    record.push_bytes(saved.view_of())
+    record.push_bytes([0u8; 14])
+    record.push_bytes(b"mbBodyImportIDMaps_c")
+    if duplicate { record.push_bytes(saved.view_of()) }
+    let update = if stale { "YES" } else { "NO" }
+    let features = "<swSolidWorks><swFile id='3' swDocType='PART' swImportedPath='D:\\source\\Motor.stp'/><swModel id='2' swConfigurationId='0' swConfigurationName='Main' swImportedName='Motor' swFileRef='3'/><swConfiguration swModelRef='2' swID='0' swName='Main' swMostRecentConfiguration='YES' swConfigurationNeedsUpdate='$update'/></swSolidWorks>"
+    let keywords = "<Keywords><Configuration id='0' Name='Main'/><Feature Name='Motor.stp' Type='Multi_CAD_Imported'/></Keywords>"
+    let info = "<Properties><property name='SW-MassProp-Config-0'>0.05 0.025 0.0125 0.000125 0.0175 0.125 0 0 0 0 0 0</property></Properties>"
+    exchange_document([
+        ("Contents/Config-0-Partition", e2e_wrap_xt_blob(primary.view_of())),
+        ("Contents/Config-0-ResolvedFeatures", record.into_vec()),
+        ("swXmlContents/Features", std.bytes.of_str(features)),
+        ("swXmlContents/KeyWords", std.bytes.of_str(keywords)),
+        ("docProps/ISolidWorksInformation.xml", std.bytes.of_str(info)),
+    ])
+}
+
+test "a single linked import supplies a part transmit only for a verified empty active partition" {
+    let bytes = linked_fixture(false, false, "D:\\source\\Motor.stp", false)
+    for filter in [typeo_container.StreamFilter.All, typeo_container.StreamFilter.BRep, typeo_container.StreamFilter.Inspect] {
+        let loaded = load_sw_from_bytes(bytes.view_of(), "Motor.stp.SLDPRT", filter)?
+        assert loaded.doc.parasolid_blobs.len() == 1u64
+        assert loaded.doc.parasolid_blobs[0].source_stream == "Contents/Config-0-ResolvedFeatures"
+        let diag = typeo_core.DiagnosticLog.new()
+        let m = decode_active_configuration(loaded.doc, mut diag)?
+        assert m.bodies.len() == 1u64 && m.faces.len() == 6u64
+    }
+}
+
+test "stale, mismatched and duplicate feature bodies never override a partition" {
+    for (body, stale, label, duplicate) in [
+        (false, true, "D:\\source\\Motor.stp", false),
+        (false, false, "D:\\source\\Other.stp", false),
+        (false, false, "D:\\source\\Motor.stp", true),
+        (true, false, "D:\\source\\Motor.stp", false),
+    ] {
+        let bytes = linked_fixture(body, stale, label, duplicate)
+        let loaded = load_sw_from_bytes(bytes.view_of(), "Motor.stp.SLDPRT", .BRep)?
+        assert loaded.doc.parasolid_blobs.len() == 1u64
+        assert loaded.doc.parasolid_blobs[0].source_stream == "Contents/Config-0-Partition"
+    }
+}

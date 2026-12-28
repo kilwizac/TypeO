@@ -1,0 +1,76 @@
+namespace typeo_container
+
+priv fn zlb_fixture() -> Vec<u8> {
+    let raw = std.bytes.Writer.new()
+    raw.push_bytes(ZLB_GUID)
+    for text in ["<swSolidWorks>", "<swHeader/>", "</swSolidWorks>"] {
+        let z = std.compress.deflate.deflate_zlib(text)
+        raw.push_u32_le(text.len().to_u32())
+        raw.push_u32_le(z.len().to_u32())
+        raw.push_bytes(z.view_of())
+    }
+    raw.push_u64_le(0u64)
+    raw.into_vec()
+}
+
+test "classic GUID zlib chunks expose a logical stream without changing the physical archive" {
+    let a = typeo_core.ContainerArchive.new(.Ole2V3)
+    let raw = zlb_fixture()
+    let name = "swXmlContents/COMPINSTANCETREE"
+    let physical = "${name}__ZLB"
+    let result = b"<swSolidWorks><swHeader/></swSolidWorks>"
+    a.add_stream(physical.clone(), raw.clone(), false)
+    let total = raw.len()
+    decode_cfb_zlb(mut a, 4096u64, 4096u64, mut total)?
+    assert total == raw.len() + result.len()
+    assert a.stream_count() == 1u64 && a.entries_view()[0].path == physical
+    assert a.contains(name) && a.contains_ci("swxmlcontents/compinstancetree")
+    let .Some(alias) = a.get_entry_ci("swXmlContents/CompInstanceTree") else { assert false; return }
+    assert alias.compressed && alias.size == result.len()
+    let .Some(data) = a.get_bytes(name) else { assert false; return }
+    let .Some(ci) = a.get_bytes_ci("SWXMLCONTENTS/compinstancetree") else { assert false; return }
+    let .Some(original) = a.get_bytes(physical) else { assert false; return }
+    assert data.eq(result) && ci.eq(result) && original.eq(raw.view_of())
+    assert a.get_bytes("swxmlcontents/compinstancetree") is .None
+}
+
+test "truncated or corrupt classic chunks expose no partial data and cannot overwrite real streams" {
+    let valid = zlb_fixture()
+    for i in [16u64, 21u64, 25u64, valid.len() - 9u64, valid.len() - 1u64, valid.len()] {
+        let a = typeo_core.ContainerArchive.new(.Ole2V3)
+        let bad = valid.clone()
+        if i == bad.len() { bad[26] = bad[26] ^ 1u8 }
+        bad.truncate(i)
+        a.add_stream("Contents/DisplayLists__ZLB", move bad, false)
+        let total = i
+        decode_cfb_zlb(mut a, 4096u64, 4096u64, mut total)?
+        assert total == i && !a.contains("Contents/DisplayLists")
+        assert a.diagnostics.entries[0].code == "cfb.invalid_zlb"
+    }
+    let a = typeo_core.ContainerArchive.new(.Ole2V3)
+    a.add_stream("VirtualComp/Pin__ZLB", valid.clone(), false)
+    a.add_stream("VirtualComp/Pin", b"original", false)
+    let total = valid.len() + 8u64
+    decode_cfb_zlb(mut a, 4096u64, 4096u64, mut total)?
+    assert a.diagnostics.entries[0].code == "cfb.duplicate_zlb"
+    let .Some(data) = a.get_bytes_ci("VirtualComp/Pin") else { assert false; return }
+    assert data.eq(b"original")
+}
+
+test "decoded classic chunks count against stream and cumulative archive budgets" {
+    for (stream_limit, available) in [(26u64, 512u64), (512u64, 26u64)] {
+        let a = typeo_core.ContainerArchive.new(.Ole2V3)
+        let raw = zlb_fixture()
+        let total = raw.len()
+        let archive_limit = total + available
+        a.add_stream("KeyWords__ZLB", move raw, false)
+        let limited = try {
+            decode_cfb_zlb(mut a, stream_limit, archive_limit, mut total)?
+            false
+        } catch {
+            typeo_core.ContainerError.LimitExceeded { .. } => true,
+            e => fail e,
+        }
+        assert limited && !a.contains("KeyWords")
+    }
+}

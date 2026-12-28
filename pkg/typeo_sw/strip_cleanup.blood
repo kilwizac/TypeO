@@ -1,0 +1,75 @@
+namespace typeo_sw
+
+priv fn strip_point(mesh: typeo_core.TriMesh, at: u64) -> typeo_core.Vec3 {
+    let base = 3u64 * mesh.indices[at].to_u64()
+    typeo_core.Vec3.new(mesh.positions[base], mesh.positions[base + 1u64], mesh.positions[base + 2u64])
+}
+
+priv fn exact_strip_delta(a: typeo_core.Vec3, b: typeo_core.Vec3, d: typeo_core.Vec3) -> bool {
+    a.add(d) == b && b.sub(d) == a && d.x == d.x.to_f32().to_f64()
+        && d.y == d.y.to_f32().to_f64() && d.z == d.z.to_f32().to_f64()
+}
+
+priv fn empty_strip_triangle(mesh: typeo_core.TriMesh, at: u64) -> bool {
+    let a = strip_point(mesh, at)
+    let b = strip_point(mesh, at + 1u64)
+    let c = strip_point(mesh, at + 2u64)
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    if ab.cross(ac) != typeo_core.VEC3_ZERO { return false }
+    let same_x = a.x == b.x && a.x == c.x
+    let same_y = a.y == b.y && a.y == c.y
+    let same_z = a.z == b.z && a.z == c.z
+    let on_axis = (same_x && same_y) || (same_x && same_z) || (same_y && same_z)
+    a == b || b == c || a == c || on_axis || (exact_strip_delta(a, b, ab) && exact_strip_delta(a, c, ac))
+}
+
+priv fn trim_strip_mesh(mut mesh: typeo_core.TriMesh) -> (u64, bool) {
+    if mesh.face_spans.is_empty() || mesh.indices.is_empty() { return (0u64, false) }
+    let n = mesh.triangle_count()
+    let empty = 0u64
+    for t in 0..n {
+        if empty_strip_triangle(mesh, t * 3u64) { empty += 1u64 }
+    }
+    if empty == 0u64 || empty == n { return (0u64, empty == n) }
+    let write = 0u64
+    let spans = 0u64
+    for i in 0..mesh.face_spans.len() {
+        let span = mesh.face_spans[i]
+        let start = write
+        let first = span.start_index.to_u64() / 3u64
+        for t in first..first + span.index_count.to_u64() / 3u64 {
+            let at = t * 3u64
+            if empty_strip_triangle(mesh, at) { continue }
+            if write != at {
+                for j in 0..3u64 { mesh.indices[write + j] = mesh.indices[at + j] }
+            }
+            write += 3u64
+        }
+        if write > start {
+            mesh.face_spans[spans] = typeo_core.FaceSpan {
+                start_index: start.to_u32(), index_count: (write - start).to_u32(), ..span
+            }
+            spans += 1u64
+        }
+    }
+    mesh.indices.truncate(write)
+    mesh.face_spans.truncate(spans)
+    (empty, false)
+}
+
+priv fn trim_display_strips(mut scene: typeo_core.SceneIR, mut diag: typeo_core.DiagnosticLog) {
+    let removed = 0u64
+    let collapsed = 0u64
+    for mesh in mut scene.meshes {
+        let (count, all_empty) = trim_strip_mesh(mut mesh)
+        removed += count
+        if all_empty { collapsed += 1u64 }
+    }
+    if removed > 0u64 {
+        diag.warn("sw.tess_zero_area", "removed $removed exactly zero-area display triangle(s); no nonzero triangles were simplified")
+    }
+    if collapsed > 0u64 {
+        diag.warn("sw.tess_collapsed_mesh", "$collapsed entire display mesh(es) have zero area; retained for inspection")
+    }
+}

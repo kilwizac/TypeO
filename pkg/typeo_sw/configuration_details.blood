@@ -1,0 +1,114 @@
+namespace typeo_sw
+
+priv fn annotate_configurations(
+    archive: typeo_core.ContainerArchive,
+    mut configs: Vec<ConfigInfo>,
+    active: Option<str>,
+    info_props: [typeo_core.CustomProperty],
+    unqualified_mass: Option<MassProperties>,
+    blobs: [ExtractedParasolid],
+    mut diag: typeo_core.DiagnosticLog,
+) {
+    if configs.is_empty() { return }
+    let slots: std.SecureMap<u32, u64> = config_slot_map()
+    let counts: std.SecureMap<str, u64> = sw_secure_map()
+    for blob in blobs {
+        let n = counts.get_cloned_str(blob.config_name) ?? 0u64
+        counts.insert(blob.config_name.clone(), n + 1u64)
+    }
+    for i in 0..configs.len() {
+        slots.insert(configs[i].index, i)
+        configs[i].active = active is .Some(name) && configs[i].name == name
+        configs[i].parasolid_blob_count = counts.get_cloned_str(configs[i].name) ?? 0u64
+    }
+    let indexed = "sw-massprop-config-"
+    let has_mass: Vec<bool> = Vec.filled(configs.len(), false)
+    for prop in info_props {
+        let key = typeo_core.ascii_lower(prop.name)
+        if !key.starts_with(indexed) { continue }
+        let .Some((slot, end)) = parse_leading_u32(key, indexed.len()) else { continue }
+        if end != key.len() { continue }
+        let .Some(i) = slots.get_cloned(slot) else { continue }
+        if has_mass[i] {
+            configs[i].mass_properties = .None
+            diag.warn("sw.duplicate_mass_properties", "ambiguous saved mass properties for configuration $slot")
+            continue
+        }
+        has_mass[i] = true
+        configs[i].mass_properties = parse_cached_mass(prop.value.display_text())
+        if configs[i].mass_properties is .None {
+            diag.warn("sw.invalid_mass_properties", "invalid saved mass properties for configuration $slot")
+        }
+    }
+    if configs.len() == 1u64 && !has_mass[0] {
+        configs[0].mass_properties = unqualified_mass.clone()
+    }
+
+    let stream = "swXmlContents/Features"
+    let .Some(bytes) = archive.get_bytes_ci(stream) else { return }
+    let feature_streams = 0u64
+    for entry in archive.entries_view() {
+        if entry.kind is .Stream && typeo_core.str_eq_ascii_ci(logical_stream_path(entry, archive.kind), stream) { feature_streams += 1u64 }
+    }
+    if feature_streams != 1u64 {
+        diag.push(typeo_core.Diagnostic.warn("sw.feature_status_unavailable", "ambiguous saved rebuild flags").with_stream(stream))
+        return
+    }
+    for d in archive.diagnostics.entries_view() {
+        if d.stream_path is .Some(path) && typeo_core.str_eq_ascii_ci(typeo_core.normalize_stream_path(path), stream) {
+            diag.push(typeo_core.Diagnostic.warn("sw.feature_status_unavailable", "unreliable saved rebuild flags").with_stream(stream))
+            return
+        }
+    }
+    let features = parse_xml(stream, bytes) ?? {
+        diag.push(typeo_core.Diagnostic.warn("sw.feature_status_unavailable", "could not read saved rebuild flags").with_stream(stream))
+        return
+    }
+    let models: std.SecureMap<str, u32> = sw_secure_map()
+    for id in features.find_all_local_ci("swModel") {
+        let .Some(node) = features.node_view(id) else { continue }
+        let .Some(key) = node.attr_local_ci("id") else { continue }
+        if key.is_empty() { continue }
+        if models.contains_str(key) {
+            models.insert(key.to_owned(), 0xFFFF_FFFFu32)
+            diag.warn("sw.duplicate_feature_model", "ambiguous model id in saved feature metadata")
+        } else {
+            models.insert(key.to_owned(), id)
+        }
+    }
+    let seen = Vec.filled(configs.len(), false)
+    for id in features.find_all_local_ci("swConfiguration") {
+        let .Some(node) = features.node_view(id) else { continue }
+        let .Some(num) = node.attr_local_ci("swID") else { continue }
+        let slot = std.num.parse_u32(num) ?? continue
+        let .Some(i) = slots.get_cloned(slot) else { continue }
+        let duplicate = seen[i]
+        seen[i] = true
+        if duplicate {
+            configs[i].last_modified_stamp = .None
+            if configs[i].needs_update == .Some(false) { configs[i].needs_update = .None }
+            diag.warn("sw.duplicate_feature_configuration", "ambiguous configuration $slot in saved feature metadata")
+        }
+        let .Some(name) = node.attr_local_ci("swName") else { continue }
+        if configs[i].name != name { continue }
+        if node.attr_local_ci("swConfigurationNeedsUpdate") is .Some(status) {
+            if typeo_core.str_eq_ascii_ci(status, "YES") {
+                configs[i].needs_update = .Some(true)
+            } else if !duplicate && typeo_core.str_eq_ascii_ci(status, "NO") && configs[i].needs_update is .None {
+                configs[i].needs_update = .Some(false)
+            }
+        }
+        if duplicate { continue }
+        let .Some(key) = node.attr_local_ci("swModelRef") else { continue }
+        let .Some(mid) = models.get_cloned_str(key) else { continue }
+        let .Some(model) = features.node_view(mid) else { continue }
+        let .Some(model_slot) = model.attr_local_ci("swConfigurationId") else { continue }
+        let .Some(model_name) = model.attr_local_ci("swConfigurationName") else { continue }
+        if model_slot != num || model_name != name {
+            diag.warn("sw.feature_configuration_conflict", "saved model does not match configuration $slot")
+            continue
+        }
+        let .Some(stamp) = model.attr_local_ci("swLastModifiedStamp") else { continue }
+        configs[i].last_modified_stamp = .Some(std.num.parse_u32(stamp) ?? continue)
+    }
+}

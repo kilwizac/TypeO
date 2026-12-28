@@ -1,0 +1,39 @@
+namespace typeo
+
+test "STEP sheet edges distinguish free, paired and conflicting uses within individual shells" {
+    let m = typeo_parasolid.decode_xt_to_brep(non_solid_xt(2u8).view_of())?
+    let .Some(full) = sheet_edges(m) else { assert false; return }
+    assert full.paired == 12u64 && full.boundary == 0u64 && full.conflicting == 0u64
+    assert full.shells_with_boundary == 0u64 && full.shortest_chord_mm == .Some(25.0f64)
+    let inverted = m.clone()
+    inverted.loops[0].coedges[0].forward = !inverted.loops[0].coedges[0].forward
+    let .Some(conflict) = sheet_edges(inverted) else { assert false; return }
+    assert conflict.conflicting == 1u64 && conflict.paired == 11u64
+    let removed = m.shells[0].faces.pop()?
+    let .Some(open) = sheet_edges(m) else { assert false; return }
+    assert open.paired == 8u64 && open.boundary == 4u64 && open.shells_with_boundary == 1u64
+    let extra = m.add_shell(typeo_core.Shell { faces: [removed], closed: false })
+    m.bodies[0].shells.push(extra)
+    let .Some(split) = sheet_edges(m) else { assert false; return }
+    assert split.paired == 8u64 && split.boundary == 8u64 && split.shells_with_boundary == 2u64
+    m.bodies[0].kind = .Solid
+    assert sheet_edges(m).is_none()
+}
+
+test "STEP sheet edge reports cover only retained sheets and never promote a paired skin" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("Pin.SLDPRT", mixed_part(2u8))?
+        let input = std.path.OsPath.from_str("Pin.SLDPRT")
+        let opts = typeo_export.StepOptions {}
+        let kept = StepReport { file_path: input.display_safe() }
+        let .Some(text) = prepare_step(input, ExchangeSelection {}, opts, 1.0f64, mut kept) else { assert false; return }
+        assert text.contains("SHELL_BASED_SURFACE_MODEL(") && kept.parts[0].solids == 1u64
+        assert !has_code(kept, "step.sheet_boundaries") && has_code(kept, "step.non_solid_bodies")
+        let .Some(edges) = kept.parts[0].sheet_edges else { assert false; return }
+        assert edges.paired == 12u64 && edges.boundary == 0u64
+        let strict = StepReport { file_path: input.display_safe() }
+        let selection = ExchangeSelection { prefer_solids: true, require_solids: true }
+        assert prepare_step(input, selection, opts, 1.0f64, mut strict).is_some()
+        assert strict.parts[0].sheet_edges.is_none() && strict.parts[0].omitted_sheets == 1u64
+    }
+}

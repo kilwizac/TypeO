@@ -1,0 +1,105 @@
+namespace typeo
+
+@derive(std.Json)
+priv struct BodyFile {
+    file: str
+    blob_index: u64
+    bytes: u64
+    faces: u64
+}
+
+@derive(std.Json)
+priv struct BodySet {
+    configuration: str
+    partition_index: u64
+    inactive_indices: Vec<u64> = []
+    bodies: Vec<BodyFile> = []
+}
+
+priv fn body_transmit(bytes: [u8], partition: bool) -> Option<u64> {
+    let xt = typeo_parasolid.parse_xt_with_limits(bytes, typeo_parasolid.DEFAULT_MAX_NODES, true) ?? return .None
+    if !(xt.header.format is .NeutralBinary) || xt.diagnostics.has_errors() { return .None }
+    xt.validate_pointers() ?? return .None
+    let root = xt.node_view(xt.root_index)?
+    if partition {
+        if !(xt.header.transmit_kind is .Partition) || xt.node_count() != 1u64
+            || root.node_type != typeo_parasolid.NT_WORLD { return .None }
+        for name in ["assembly", "body", "surface", "curve", "point"] {
+            if root.ptr(name) != 0u32 { return .None }
+        }
+        return .Some(0u64)
+    }
+    if !(xt.header.transmit_kind is .Part) || root.node_type != typeo_parasolid.NT_BODY
+        || root.ptr("ref_instance") != 0u32 || (root.ptr("shell") == 0u32 && root.ptr("region") == 0u32) {
+        return .None
+    }
+    let faces = 0u64
+    for node in xt.nodes {
+        if node.node_type == typeo_parasolid.NT_FACE { faces += 1u64 }
+        if node.node_type == typeo_parasolid.NT_ASSEMBLY || node.node_type == typeo_parasolid.NT_INSTANCE
+            || node.node_type == typeo_parasolid.NT_WORLD
+            || (node.node_type == typeo_parasolid.NT_BODY && node.index != xt.root_index) { return .None }
+    }
+    if faces == 0u64 { .None } else { .Some(faces) }
+}
+
+priv fn saved_body_set(
+    doc: typeo_sw.SwDocument, selected: [u64], configuration: Option<str>,
+) -> Option<BodySet> {
+    if !(doc.meta.file_kind is .Part) || selected.len() < 2u64 { return .None }
+    let name = configuration ?? doc.meta.active_configuration?
+    let slot: Option<u32> = .None
+    for cfg in doc.configuration_details {
+        if cfg.name != name { continue }
+        if slot.is_some() || cfg.source_index.is_some() || cfg.needs_update != .Some(false)
+            || cfg.parasolid_blob_count != selected.len() { return .None }
+        slot = .Some(cfg.index)
+    }
+    let index = slot?
+    let stem = "Config-${index}"
+    let primary = doc.parasolid_blobs[selected[0]]
+    if primary.config_name != name || primary.local_body_active.is_some()
+        || (primary.source_stream != "Contents/${stem}-Partition" && primary.source_stream != "${stem}-Partition")
+        || body_transmit(primary.bytes.view_of(), true).is_none() { return .None }
+    let local = doc.parasolid_blobs[selected[1]].source_stream
+    if local != "${stem}-FeatureBodies/LocalBodies" && local != "Contents/${stem}-FeatureBodies/LocalBodies" { return .None }
+    let result = BodySet { configuration: name.clone(), partition_index: selected[0] }
+    for i in selected[1u64..] {
+        let blob = doc.parasolid_blobs[i]
+        if blob.config_name != result.configuration || blob.source_stream != local { return .None }
+        if !blob.local_body_active? {
+            result.inactive_indices.push(i)
+            continue
+        }
+        let faces = body_transmit(blob.bytes.view_of(), false)?
+        result.bodies.push(BodyFile { file: "body-${i}.x_b", blob_index: i, bytes: blob.bytes.len(), faces })
+    }
+    if result.bodies.is_empty() { .None } else { .Some(move result) }
+}
+
+priv fn extract_body_set(
+    doc: typeo_sw.SwDocument, dir: std.path.OsPath, selected: [u64], configuration: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(saved) = saved_body_set(doc, selected, configuration) else {
+        std.sys.Stdio.eprintln("typeo extract-xt: --bodies-dir needs a part configuration explicitly marked up to date, an empty partition and a complete directory of current binary body transmits; use --all-dir for raw records")
+        return 1u8
+    }
+    let diag = typeo_core.DiagnosticLog.new()
+    warn_saved_revision(doc.meta, .Some(saved.configuration.clone()), mut diag)
+    emit_diagnostics_stderr(diag)
+    try {
+        let plan = ExtractionPlan {}
+        for body in saved.bodies { reserve_extraction(mut plan, body.blob_index, [body.file.clone()])? }
+        prepare_extraction(dir, plan)?
+        publish_transmits(dir, plan, doc.parasolid_blobs.view_of())?
+        let manifest = "${std.json.encode(saved)}\n"
+        write_new_output(dir.join_str("bodies.json"), std.bytes.of_str(manifest))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("typeo extract-xt: copied ${saved.bodies.len()} saved body transmit(s) into ${dir.display_safe()}; skipped the empty partition and ${saved.inactive_indices.len()} inactive record(s)")
+    0u8
+}

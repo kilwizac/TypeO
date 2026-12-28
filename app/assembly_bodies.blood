@@ -1,0 +1,116 @@
+namespace typeo
+
+pub struct VerifiedAssemblyBody {
+    pub instance: u32
+    pub parent: Option<u32>
+    pub stream: str
+    pub bytes: u64
+    pub model: typeo_core.BRepModel
+}
+
+priv fn edited_scene_node(
+    scene: typeo_core.SceneIR, parent: u32, inst: typeo_sw.AssemblyInstance,
+) -> Option<u32> {
+    let label = inst.occurrence_name()
+    let found: Option<u32> = .None
+    for id in scene.nodes[parent.to_u64()].children {
+        let node = scene.nodes[id.to_u64()]
+        if node.name != label { continue }
+        if found is .Some(_) || node.hidden || node.suppressed || node.transform != inst.transform
+            || node.config_name != .Some(inst.config_name.clone()) { return .None }
+        found = .Some(id)
+    }
+    found
+}
+
+priv fn edited_display_matches(
+    scene: typeo_core.SceneIR, tree: typeo_sw.AssemblyTree, target: typeo_sw.AssemblyBodyTarget,
+    model: typeo_core.BRepModel,
+) -> bool {
+    if scene.root_nodes.len() != 1u64 || !model.units_mm || model.vertices.is_empty() { return false }
+    let owner = scene.root_nodes[0]
+    if target.parent is .Some(parent) {
+        owner = edited_scene_node(scene, owner, tree.instances[parent.to_u64()]) ?? return false
+    }
+    let inst = tree.instances[target.instance.to_u64()]
+    let id = edited_scene_node(scene, owner, inst) ?? return false
+    let node = scene.nodes[id.to_u64()]
+    if node.mesh_indices.len() != 1u64 || !node.children.is_empty() { return false }
+    let mesh = scene.meshes[node.mesh_indices[0].to_u64()]
+    if mesh.triangle_count() == 0u64 || !mesh.validate()
+        || mesh.vertex_count() > 16_000_000u64 / model.vertices.len() { return false }
+    let factor = scene.units.to_mm_scale()
+    for vertex in model.vertices {
+        let found = for i in 0..mesh.vertex_count() {
+            let j = i * 3u64
+            let p = typeo_core.Vec3.new(mesh.positions[j], mesh.positions[j + 1u64], mesh.positions[j + 2u64])
+            if p.scale(factor).sub(vertex.point).norm_sq() <= 1.0e-8f64 {
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn assembly_solid(body: typeo_sw.AssemblyBody) -> Option<typeo_core.BRepModel> {
+    let xt = typeo_parasolid.parse_xt_with_limits(body.transmit.view_of(), 500_000u64) ?? return .None
+    if (body.partition && !(xt.header.transmit_kind is .Partition))
+        || (!body.partition && !(xt.header.transmit_kind is .Part))
+        || xt.nodes_of_type(typeo_parasolid.NT_BODY).len() != 1u64
+        || !xt.nodes_of_type(typeo_parasolid.NT_ASSEMBLY).is_empty()
+        || !xt.nodes_of_type(typeo_parasolid.NT_INSTANCE).is_empty() { return .None }
+    let model = typeo_parasolid.xt_to_brep(xt) ?? return .None
+    if model.diagnostics.has_errors() || model.diagnostics.warning_count() > 0u64
+        || model.bodies.len() != 1u64 || !(model.bodies[0].kind is .Solid)
+        || model.bodies[0].shells.is_empty() || model.faces.is_empty() || model.validate().has_errors() { return .None }
+    for shell in model.shells { if !shell.closed { return .None } }
+    .Some(move model)
+}
+
+priv fn verify_assembly_bodies(
+    bytes: [u8], tree: typeo_sw.AssemblyTree, mut diag: typeo_core.DiagnosticLog,
+) -> Vec<VerifiedAssemblyBody> {
+    let owners = 0u64
+    for d in diag.entries_view() {
+        if d.code == "sw.assembly_features" { owners += 1u64 }
+        if d.code == "sw.configuration_needs_update" { return [] }
+    }
+    if owners != 1u64 { return [] }
+    let extra = typeo_container.open_container_filtered(bytes, .AssemblyBodies { slot: tree.active_config_id }) ?? return []
+    if extra.diagnostics.has_errors() || extra.diagnostics.warning_count() != 0u64 { return [] }
+    let .Some(bodies) = typeo_sw.read_assembly_bodies(extra, tree) else {
+        diag.error("assembly.attachment_invalid", "saved replacement bodies do not match the attachment index")
+        return []
+    }
+    let display_diag = typeo_core.DiagnosticLog.new()
+    let scene = typeo_sw.build_scene(extra, [], .Some(tree), tree.top_file_path, mut display_diag, true)
+    if display_diag.has_errors() || display_diag.warning_count() > 0u64 {
+        for d in display_diag.entries_view() {
+            if d.code == "sw.tess_revision_mismatch" {
+                diag.error("assembly.revision_mismatch", "edited occurrence display and saved component revisions disagree")
+                return []
+            }
+        }
+        diag.error("assembly.attachment_display", "could not verify edited occurrences against the saved display data")
+        return []
+    }
+    let verified: Vec<VerifiedAssemblyBody> = []
+    for i in 0..bodies.len() {
+        let body = bodies[i]
+        let target = tree.body_targets[i]
+        let .Some(model) = assembly_solid(body) else {
+            diag.error("assembly.attachment_geometry", "'${body.stream}' is not a single supported closed solid")
+            return []
+        }
+        if !edited_display_matches(scene, tree, target, model) {
+            diag.error("assembly.attachment_mismatch", "saved vertices of '${body.stream}' do not match its occurrence display")
+            return []
+        }
+        verified.push(VerifiedAssemblyBody {
+            instance: body.instance, parent: target.parent, stream: body.stream.clone(),
+            bytes: body.transmit.len(), model: move model,
+        })
+    }
+    verified
+}

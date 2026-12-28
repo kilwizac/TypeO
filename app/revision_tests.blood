@@ -1,0 +1,79 @@
+namespace typeo
+
+priv const REVISION_CONFIG: str = "<swConfiguration swID='0' swName='Short' swModelRef='s'/>"
+priv const REVISION_MODEL: str = "<swModel id='s' swName='old/Pin.SLDPRT' swConfigurationId='0' swConfigurationName='Short' swLastModifiedStamp='37'/>"
+
+priv fn stamped_part(model: str = REVISION_MODEL, config: str = REVISION_CONFIG) -> Vec<u8> {
+    let xml = "<data>$config<swConfiguration swID='1' swName='Long' swModelRef='l'/>"
+    xml.push("<swModel id='l' swConfigurationId='1' swConfigurationName='Long' swLastModifiedStamp='42'/>$model</data>")
+    let w = std.bytes.Writer.new()
+    w.push_bytes(exchange_part())
+    e2e_push_modern_chunk(mut w, 3u8, "swXmlContents/Features", std.bytes.of_str(xml))
+    w.into_vec()
+}
+
+priv fn stamped_tree(stamp: str) -> str {
+    exchange_tree("Pin.SLDPRT").replace("swFileRef='c'", "swFileRef='c' swLastModifiedStamp='$stamp'")
+}
+
+test "strict STEP compares the referenced configuration stamp, not the active one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(stamped_tree("37")))?
+        let check = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--match-revisions", "--json"])?
+        assert dispatch_command(move check) == 0u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.ready && report.parts.len() == 1u64
+        assert report.parts[0].instances == 2u64
+        assert report.parts[0].expected_stamp == .Some(37u32)
+        assert report.parts[0].source_stamp == .Some(37u32)
+        assert !has_code(report, "assembly.revision_mismatch")
+    }
+}
+
+test "revision mismatch is reported and strict export preserves existing output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(stamped_tree("42")))?
+        let check = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--json"])?
+        assert dispatch_command(move check) == 0u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.ready && has_code(report, "assembly.revision_mismatch")
+        assert report.parts[0].expected_stamp == .Some(42u32)
+        assert report.parts[0].source_stamp == .Some(37u32)
+        std.sys.Fs.write("existing.step", b"original")?
+        let cmd = cli.parse<TypeoCmd>(["convert", "Cell.SLDASM", "--to", "step", "--match-revisions", "-o", "existing.step"])?
+        assert dispatch_command(move cmd) == 1u8
+        assert std.sys.Fs.read_text("existing.step")? == "original"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("assembly.revision_mismatch")
+    }
+}
+
+test "unknown, duplicate or mismatched revision metadata cannot satisfy strict STEP" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(stamped_tree("37")))?
+        let input = std.path.OsPath.from_str("Cell.SLDASM")
+        let strict = ExchangeSelection { match_revisions: true }
+        for part in [
+            exchange_part(),
+            stamped_part("$REVISION_MODEL$REVISION_MODEL"),
+            stamped_part(REVISION_MODEL, "$REVISION_CONFIG$REVISION_CONFIG"),
+            stamped_part(REVISION_MODEL.replace("'0'", "'1'")),
+            stamped_part(REVISION_MODEL.replace("Short", "Long")),
+            stamped_part(REVISION_MODEL.replace("37", "4294967296")),
+            stamped_part(REVISION_MODEL.replace("id='s'", "id='t'")),
+        ] {
+            std.sys.Fs.write("Pin.SLDPRT", part)?
+            let report = StepReport { file_path: "Cell.SLDASM" }
+            assert prepare_step(input, strict, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+            assert has_code(report, "assembly.revision_unknown")
+            assert report.parts[0].source_stamp is .None
+        }
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        let report = StepReport { file_path: "Cell.SLDASM" }
+        assert prepare_step(input, strict, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+        assert has_code(report, "assembly.revision_unknown")
+        assert report.parts[0].source_stamp == .Some(37u32)
+    }
+}

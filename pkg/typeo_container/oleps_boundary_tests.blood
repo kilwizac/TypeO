@@ -1,0 +1,36 @@
+namespace typeo_container
+
+test "OLEPS retains the canonical last alias of an ISolidWorksInformation dictionary" {
+    let dw = std.bytes.Writer.new()
+    dw.push_u32_le(2u32)
+    for name in ["Planche", "SW-Sheet Name"] {
+        dw.push_u32_le(2u32)
+        dw.push_u32_le(name.len().to_u32() + 1u32)
+        dw.push_bytes(std.bytes.of_str(name).view_of())
+        dw.push_u8(0u8)
+    }
+    let sec = build_oleps_section([0u32, 1u32, 2u32], [dw.into_vec(), enc_vt_i2(-535i16), enc_vt_lpstr(b"Page A\x00")])
+    let a = typeo_core.ContainerArchive.new(.Ole2V3)
+    a.add_stream("ISolidWorksInformation", build_oleps_stream([RAW_FMTID_USERDEFINED], [move sec]), false)
+    let sets = extract_ole_property_sets(a)
+    assert sets.len() == 1u64 && sets[0].source_stream == "ISolidWorksInformation"
+    let .Some(item) = sets[0].get_by_name("SW-Sheet Name") else { assert false; return }
+    assert item.value == typeo_core.PropertyValue.Text("Page A")
+}
+
+test "OLEPS rejects duplicate values, cross-property reads and section overlaps" {
+    let dup = build_oleps_section([2u32, 2u32], [enc_vt_i4(1i32), enc_vt_i4(2i32)])
+    let raw_dup = build_oleps_stream([RAW_FMTID_USERDEFINED], [move dup])
+    assert capture_oleps_err(raw_dup.view_of()) is .Some(_)
+    let over = enc_vt_lpstr(b"a\x00")
+    over[4] = 8u8
+    let sec = build_oleps_section([2u32, 3u32], [move over, enc_vt_i4(2i32)])
+    let raw_over = build_oleps_stream([RAW_FMTID_USERDEFINED], [move sec])
+    assert capture_oleps_err(raw_over.view_of()) is .Some(_)
+    let dual = build_dual_doc_summary()
+    for i in 0..4u64 { dual[64u64 + i] = dual[44u64 + i] }
+    assert capture_oleps_err(dual.view_of()) is .Some(_)
+    let truncated = build_dual_doc_summary()
+    truncated.truncate(truncated.len() - 1u64)
+    assert capture_oleps_err(truncated.view_of()) is .Some(_)
+}

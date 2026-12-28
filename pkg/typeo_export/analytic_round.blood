@@ -1,0 +1,246 @@
+namespace typeo_export
+
+priv struct RoundPatch {
+    lower: Vec<StripPoint>
+    upper: Vec<StripPoint> = []
+    left: Vec<StripPoint> = []
+    right: Vec<StripPoint> = []
+    ref_dir: typeo_core.Vec3
+    azimuth: f64
+    sweep: f64
+    transverse: bool = false
+    phase: f64 = 0.0f64
+}
+
+priv fn profile_delta(a: StripPoint, b: StripPoint) -> f64 {
+    let d = b.profile - a.profile
+    if d > std.f64.PI { d - std.f64.TAU }
+    else if d < -std.f64.PI { d + std.f64.TAU }
+    else { d }
+}
+
+priv fn latitude(rim: [StripPoint]) -> bool {
+    for point in rim {
+        if profile_delta(point, rim[0]).abs() > 1.0e-8f64 { return false }
+    }
+    true
+}
+
+priv fn round_pipe(
+    points: [StripPoint], ends: [u32], axis: typeo_core.Vec3, minor: f64, same_sense: bool,
+) -> Option<RoundPatch> {
+    let mid = ends[0].to_u64()
+    let clockwise = profile_delta(points[0], points[1]) < 0.0f64
+    if clockwise == (profile_delta(points[mid], points[mid + 1u64]) < 0.0f64) { return .None }
+    let first_left = clockwise == same_sense
+    let left = if first_left { points[0] } else { points[mid] }
+    let right = if first_left { points[mid] } else { points[0] }
+    let sweep = strip_delta(axis, left, right)
+    if sweep < 0.0f64 { sweep += std.f64.TAU }
+    if !(sweep > 0.0f64 && sweep < std.f64.TAU) { return .None }
+    let sections: Vec<StripPoint> = []
+    for i in 0..points.len() {
+        let p = points[i]
+        let end = if i < mid { points[0] } else { points[mid] }
+        if strip_delta(axis, end, p).abs() > 1.0e-8f64 { return .None }
+        let (s, c) = p.profile.sin_cos()
+        sections.push(StripPoint {
+            index: p.index, radial: typeo_core.Vec3.new(c, s, 0.0f64), radius: minor, height: 0.0f64,
+        })
+    }
+    let z = typeo_core.VEC3_Z
+    let (a, b) = strip_rims(sections.view_of(), ends, z)?
+    let phase = points[a[0].index.to_u64()].profile
+    let offset = strip_delta(z, a[0], b[0])
+    let _ = unwrap_strip(mut a, z, 0.0f64, true)?
+    let _ = unwrap_strip(mut b, z, offset, true)?
+    let (lower, upper) = if first_left { (move a, move b) } else { (move b, move a) }
+    .Some(RoundPatch {
+        lower, upper, ref_dir: left.radial, azimuth: std.f64.TAU, sweep, transverse: true, phase,
+    })
+}
+
+priv fn round_band(
+    points: [StripPoint], ends: [u32], axis: typeo_core.Vec3, same_sense: bool, sphere: bool,
+) -> Option<RoundPatch> {
+    let mid = ends[0].to_u64()
+    let first_lower = (strip_delta(axis, points[0], points[1]) > 0.0f64) == same_sense
+    let second_lower = (strip_delta(axis, points[mid], points[mid + 1u64]) > 0.0f64) == same_sense
+    if first_lower == second_lower { return .None }
+    let (a, b) = strip_rims(points, ends, axis)?
+    if !latitude(a.view_of()) || !latitude(b.view_of()) { return .None }
+    let ref_dir = a[0].radial
+    let offset = strip_delta(axis, a[0], b[0])
+    let _ = unwrap_strip(mut a, axis, 0.0f64, true)?
+    let _ = unwrap_strip(mut b, axis, offset, true)?
+    let sweep = if first_lower { b[0].profile - a[0].profile } else { a[0].profile - b[0].profile }
+    if !sphere && sweep < 0.0f64 { sweep += std.f64.TAU }
+    if !(sweep > 0.0f64 && sweep < std.f64.TAU) { return .None }
+    if first_lower {
+        .Some(RoundPatch { lower: move a, upper: move b, ref_dir, azimuth: std.f64.TAU, sweep })
+    } else {
+        .Some(RoundPatch { lower: move b, upper: move a, ref_dir, azimuth: std.f64.TAU, sweep })
+    }
+}
+
+priv fn round_sector(move points: Vec<StripPoint>, axis: typeo_core.Vec3, same_sense: bool) -> Option<RoundPatch> {
+    if !same_sense { points.reverse() }
+    let n = points.len()
+    let runs: Vec<u64> = []
+    let kind: Vec<u8> = []
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1u64) % n]
+        let u = strip_delta(axis, a, b)
+        let v = profile_delta(a, b)
+        if u.abs() > 1.0e-9f64 && v.abs() <= 1.0e-9f64 {
+            kind.push(if u > 0.0f64 { 0u8 } else { 2u8 })
+        } else if v.abs() > 1.0e-9f64 && u.abs() <= 1.0e-9f64 {
+            kind.push(if v > 0.0f64 { 1u8 } else { 3u8 })
+        } else { return .None }
+    }
+    let start = for i in 0..n {
+        if kind[i] == 0u8 && kind[(i + n - 1u64) % n] == 3u8 { break i }
+    } else { return .None }
+    let rotated: Vec<StripPoint> = []
+    for i in 0..n {
+        let k = (start + i) % n
+        if i == 0u64 || kind[k] != kind[(k + n - 1u64) % n] {
+            if kind[k].to_u64() != runs.len() { return .None }
+            runs.push(i)
+        }
+        rotated.push(points[k])
+    }
+    if runs.len() != 4u64 || runs[2] - runs[1] != n - runs[3] { return .None }
+    let lower: Vec<StripPoint> = []
+    let upper: Vec<StripPoint> = []
+    let left: Vec<StripPoint> = []
+    let right: Vec<StripPoint> = []
+    for i in 0..(runs[1] + 1u64) { lower.push(rotated[i]) }
+    for i in 0..(runs[3] - runs[2] + 1u64) { upper.push(rotated[runs[3] - i]) }
+    let sweep = 0.0f64
+    for i in 0..(runs[2] - runs[1] + 1u64) {
+        left.push(rotated[(n - i) % n])
+        right.push(rotated[runs[1] + i])
+        if profile_delta(left[i], right[i]).abs() > 1.0e-8f64 { return .None }
+        if i > 0u64 {
+            let step = profile_delta(left[i - 1u64], left[i])
+            if !(step > 0.0f64 && step < std.f64.PI * 0.5f64) { return .None }
+            sweep += step
+        }
+    }
+    if sweep >= std.f64.TAU || !latitude(lower.view_of()) || !latitude(upper.view_of()) { return .None }
+    let azimuth = unwrap_strip(mut lower, axis, 0.0f64, false)?
+    let other = unwrap_strip(mut upper, axis, 0.0f64, false)?
+    if (azimuth - other).abs() > 1.0e-8f64 { return .None }
+    let ref_dir = lower[0].radial
+    .Some(RoundPatch { lower, upper, left, right, ref_dir, azimuth, sweep })
+}
+
+priv fn sphere_cap(points: [StripPoint], axis: typeo_core.Vec3) -> Option<RoundPatch> {
+    let lower = strip_chain(points, 0u64, points.len(), axis)?
+    let start = lower[0]
+    if !latitude(lower.view_of()) { return .None }
+    lower.push(start)
+    let _ = unwrap_strip(mut lower, axis, 0.0f64, true)?
+    .Some(RoundPatch {
+        lower, ref_dir: start.radial, azimuth: std.f64.TAU, sweep: 0.5f64 * std.f64.PI - start.profile,
+    })
+}
+
+priv fn facet_round(
+    mut sampled: SampledEdges, mut boundary: FaceBoundary, frame: typeo_core.Axis2Placement3D,
+    major: f64, minor: f64, same_sense: bool,
+) -> Option<FaceFacets> {
+    if !frame.origin.is_finite() || !minor.is_finite() || !major.is_finite() || minor <= 0.0f64
+        || boundary.ends.len() > 2u64 { return .None }
+    let axis = frame.axis.normalize()?
+    let sphere = major == 0.0f64
+    let count = boundary.ids.len()
+    if sphere && boundary.ends.len() == 1u64 {
+        let a = sampled.points[boundary.ids[0].to_u64()]
+        let b = sampled.points[boundary.ids[count / 3u64].to_u64()]
+        let c = sampled.points[boundary.ids[2u64 * count / 3u64].to_u64()]
+        axis = b.sub(a).cross(c.sub(a)).normalize()?
+        if !same_sense { axis = axis.neg() }
+    }
+    let points: Vec<StripPoint> = []
+    let normals: Vec<typeo_core.Vec3> = []
+    for i in 0..count {
+        let p = sampled.points[boundary.ids[i].to_u64()].sub(frame.origin)
+        let height = p.dot(axis)
+        let ray = p.sub(axis.scale(height))
+        let radial = ray.normalize()?
+        let radius = ray.norm()
+        let meridian = p.sub(radial.scale(major))
+        if (meridian.norm() - minor).abs() > 0.05f64 * sampled.error { return .None }
+        let normal = meridian.normalize()?
+        normals.push(if same_sense { normal } else { normal.neg() })
+        let profile = std.f64.atan2(height, radius - major)
+        points.push(StripPoint { index: i.to_u32(), radial, radius, height, profile })
+    }
+    let patch = if !sphere && boundary.ends.len() == 2u64 && strip_delta(axis, points[0], points[1]).abs() <= 1.0e-9f64 {
+        round_pipe(points.view_of(), boundary.ends.view_of(), axis, minor, same_sense)?
+    } else if boundary.ends.len() == 2u64 {
+        round_band(points.view_of(), boundary.ends.view_of(), axis, same_sense, sphere)?
+    } else if sphere {
+        sphere_cap(points.view_of(), axis)?
+    } else {
+        round_sector(move points, axis, same_sense)?
+    }
+    let closed = patch.left.is_empty()
+    let (row_radius, col_radius) = if patch.transverse { (major + minor, minor) } else { (minor, major + minor) }
+    let forward = same_sense != patch.transverse
+    let rows = if closed { arc_segments(row_radius, patch.sweep, 0.35f64 * sampled.error)? }
+        else { patch.left.len() - 1u64 }
+    let cols = arc_segments(col_radius, patch.azimuth, 0.35f64 * sampled.error)?
+    if rows * cols > sampled.triangles_left || rows * cols > 250_000u64 { return .None }
+    let start = patch.lower[0].profile
+    let y = axis.cross(patch.ref_dir)
+    let old = move patch.lower
+    let triangles: Vec<u32> = []
+    let previous = start
+    for j in 1..(rows + 1u64) {
+        let v = if closed { start + patch.sweep * j.to_f64() / rows.to_f64() } else { patch.left[j].profile }
+        let cost = row_radius * (1.0f64 - (0.5f64 * (v - previous)).cos().abs())
+        let allowance = 0.9f64 * sampled.error - cost
+        if allowance <= 0.0f64 { return .None }
+        if j == rows {
+            if patch.upper.is_empty() {
+                let apex = add_facet_point(mut sampled, mut boundary, frame.origin.add(axis.scale(minor)))?
+                normals.push(if same_sense { axis } else { axis.neg() })
+                pole_fan(old.view_of(), apex, same_sense, mut triangles)
+            } else if !zip_strip(old.view_of(), patch.upper.view_of(), forward, allowance, mut triangles) {
+                return .None
+            }
+            break
+        }
+        let row: Vec<StripPoint> = []
+        for i in 0..(cols + 1u64) {
+            let angle = patch.azimuth * i.to_f64() / cols.to_f64()
+            let (u, profile) = if patch.transverse { (v, patch.phase + angle) } else { (angle, v) }
+            let (sv, cv) = profile.sin_cos()
+            let height = minor * sv
+            let radius = major + minor * cv
+            if !(radius > 0.0f64) { return .None }
+            let (su, cu) = u.sin_cos()
+            let radial = patch.ref_dir.scale(cu).add(y.scale(su))
+            let index = if !closed && i == 0u64 {
+                patch.left[j].index
+            } else if !closed && i == cols {
+                patch.right[j].index
+            } else if closed && i == cols {
+                row[0].index
+            } else {
+                let normal = radial.scale(cv).add(axis.scale(sv))
+                normals.push(if same_sense { normal } else { normal.neg() })
+                add_facet_point(mut sampled, mut boundary, frame.origin.add(radial.scale(radius)).add(axis.scale(height)))?
+            }
+            row.push(StripPoint { index, radial, radius: if patch.transverse { minor } else { radius }, height, angle })
+        }
+        if !zip_strip(old.view_of(), row.view_of(), forward, allowance, mut triangles) { return .None }
+        old = move row
+        previous = v
+    }
+    .Some(FaceFacets { normals, triangles })
+}

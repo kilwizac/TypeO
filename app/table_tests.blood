@@ -1,0 +1,71 @@
+namespace typeo
+
+priv fn authored_table() -> str {
+    let xml = "<Table Table_Type='BOM' Display_Name='物料表 &amp; notes' Num_Rows='2' Num_Cols='2' ReferencedDocument='D:\\old\\Cell.SLDASM'>"
+    xml.push("<Row RowNum='0'><Column ColNum='0'><Cell><Text_Element Text='Part, name'/></Cell></Column>")
+    xml.push("<Column ColNum='1'><Cell><Charformat/><Text_Element Text='Qty'/></Cell></Column></Row>")
+    xml.push("<Row RowNum='1'><Column ColNum='0'><Cell><Text_Element Text='M6 &quot;A&quot;'/><Text_Element Text='Écrou'/></Cell></Column>")
+    xml.push("<Column ColNum='1'><Cell><CellProps/></Cell></Column></Row>")
+    xml.push("<ReferenceConfigurations><Configuration Name='Two'/></ReferenceConfigurations></Table>")
+    xml
+}
+
+priv fn table_fixture(content: str) -> Vec<u8> {
+    exchange_document([("swXmlContents/Tables", std.bytes.of_str("<Tables>$content</Tables>"))])
+}
+
+test "saved table inspection preserves text runs and exports a literal quoted grid without assembly references" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Cell.SLDASM", table_fixture(authored_table()))?
+        let inspect = cli.parse<TypeoCmd>(["inspect", "Cell.SLDASM", "--json"])?
+        assert dispatch_command(move inspect) == 0u8
+        let report = std.json.decode<InspectReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.bom_total_instances == 0u32 && report.saved_tables.len() == 1u64
+        let t = report.saved_tables[0]
+        assert t.rectangular && t.kind == "BOM" && t.name == "物料表 & notes"
+        assert t.reference_document == .Some("Cell.SLDASM") && t.configurations[0] == "Two"
+        assert t.rows[1].cells[0].runs.len() == 2u64 && t.rows[1].cells[1].runs.is_empty()
+        let cmd = cli.parse<TypeoCmd>(["table", "Cell.SLDASM", "--index", "0", "-o", "items.csv"])?
+        assert dispatch_command(move cmd) == 0u8
+        let text = std.sys.Fs.read_text("items.csv")?
+        assert text == "\"Part, name\",Qty\r\n\"M6 \"\"A\"\"\nÉcrou\",\r\n"
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        assert run_table(file, 1u32, .Some(std.path.OsPath.from_str("items.csv"))) == 1u8
+        assert std.sys.Fs.read_text("items.csv")? == text
+        assert run_table(file, 0u32, .Some(file.clone())) == 1u8
+    }
+}
+
+test "irregular table coordinates stay inspectable but never become misleading CSV" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Page.SLDDRW")
+        std.sys.Fs.write("keep.csv", b"old")?
+        let xml = authored_table()
+        for changed in [
+            xml.replace("Num_Cols='2'", "Num_Cols='4294967295'"),
+            xml.replace("RowNum='1'", "RowNum='0'"),
+            xml.replace("ColNum='1'", "ColNum='14'"),
+            xml.replace("<CellProps/>", "<Bitmap/>"),
+        ] {
+            let bytes = table_fixture(changed)
+            let loaded = load_sw_from_bytes(bytes.view_of(), "Page.SLDDRW")?
+            assert !loaded.doc.saved_tables[0].rectangular
+            std.sys.Fs.write("Page.SLDDRW", bytes)?
+            assert run_table(file, 0u32, .Some(std.path.OsPath.from_str("keep.csv"))) == 1u8
+            assert std.sys.Fs.read_text("keep.csv")? == "old"
+        }
+    }
+}
+
+test "malformed table records cannot shift the native index of a later valid table" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let xml = authored_table()
+        let bytes = table_fixture("<Table/>$xml")
+        let loaded = load_sw_from_bytes(bytes.view_of(), "Cell.SLDPRT")?
+        assert loaded.doc.saved_tables.len() == 1u64 && loaded.doc.saved_tables[0].index == 1u32
+        std.sys.Fs.write("Cell.SLDPRT", bytes)?
+        let file = std.path.OsPath.from_str("Cell.SLDPRT")
+        assert run_table(file, 0u32, .None) == 1u8 && run_table(file, 1u32, .None) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("\"Part, name\",Qty")
+    }
+}

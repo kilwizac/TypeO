@@ -189,10 +189,13 @@ priv fn solve_banded_vec3(
     .Some(sol)
 }
 
-/// Attempts smooth C2 cubic B-spline global interpolation (Piegl & Tiller §9.2.1) with chord-length
-/// parameters and averaged knots. Returns `.None` if `pts` has fewer than 4 points, contains sharp
-/// corners/kinks, is ill-conditioned, or exhibits overshoot relative to segment chords.
-priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: f64) -> Option<typeo_core.Curve3D> {
+/// Interpolates chord-length samples using averaged knots, or one knot per sample and two
+/// derivative constraints when a common seam tangent is known. Rejects kinks and overshoot.
+priv fn try_build_chord_cubic_bspline(
+    pts: [typeo_core.Vec3],
+    max_overshoot_mm: f64,
+    seam_tangent: Option<typeo_core.Vec3>,
+) -> Option<typeo_core.Curve3D> {
     if pts.len() < 3u64 || pts.len() > 1024u64 { return .None }
 
     let rough_total: f64 = 0.0f64
@@ -268,13 +271,13 @@ priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: 
         })
     }
 
-    // Averaged clamped cubic knot vector (Piegl & Tiller Eq. 9.8).
-    let distinct_k: Vec<f64> = Vec.with_capacity(n - 2u64)
-    let mults: Vec<u32> = Vec.with_capacity(n - 2u64)
+    let n_poles = if seam_tangent.is_some() { n + 2u64 } else { n }
+    let distinct_k: Vec<f64> = Vec.with_capacity(n_poles - 2u64)
+    let mults: Vec<u32> = Vec.with_capacity(n_poles - 2u64)
     distinct_k.push(0.0f64)
     mults.push(4u32)
-    for j in 1u64..n - 3u64 {
-        let uk = (t[j] + t[j + 1u64] + t[j + 2u64]) / 3.0f64
+    for j in 1u64..n_poles - 3u64 {
+        let uk = if seam_tangent.is_some() { t[j] } else { (t[j] + t[j + 1u64] + t[j + 2u64]) / 3.0f64 }
         if uk <= distinct_k[distinct_k.len() - 1u64] + 1.0e-12f64 || uk >= 1.0f64 - 1.0e-12f64 {
             return .None
         }
@@ -285,34 +288,41 @@ priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: 
     mults.push(4u32)
 
     let flat = expand_flat_knots(distinct_k.view_of(), mults.view_of())?
-    if flat.len() != n + 4u64 { return .None }
+    if flat.len() != n_poles + 4u64 { return .None }
 
     // Assemble banded collocation matrix N_{j,3}(t_i) * P_j = Q_i.
     let half_bw: u64 = 4u64
     let stride = 3u64 * half_bw + 1u64
-    let band: Vec<f64> = Vec.filled(n * stride, 0.0f64)
-    let rhs: Vec<typeo_core.Vec3> = Vec.with_capacity(n)
-    for i in 0..n { rhs.push(q[i]) }
-
-    for i in 0..n {
-        if i == 0u64 {
-            band[half_bw] = 1.0f64
-        } else if i == n - 1u64 {
-            band[i * stride + half_bw] = 1.0f64
-        } else {
-            let (first_c, bvals) = cubic_basis_at(flat.view_of(), n, t[i])
-            for j in 0..4u64 {
-                let col = first_c + j
-                if col + half_bw < i || col > i + half_bw { return .None }
-                band[i * stride + (col + half_bw - i)] = bvals[j]
-            }
+    let band: Vec<f64> = Vec.filled(n_poles * stride, 0.0f64)
+    let rhs: Vec<typeo_core.Vec3> = Vec.filled(n_poles, typeo_core.VEC3_ZERO)
+    band[half_bw] = 1.0f64
+    band[(n_poles - 1u64) * stride + half_bw] = 1.0f64
+    rhs[0] = q[0]
+    rhs[n_poles - 1u64] = q[n - 1u64]
+    let extra_row = if seam_tangent is .Some(tangent) {
+        band[stride + half_bw] = 1.0f64
+        band[(n_poles - 2u64) * stride + half_bw] = 1.0f64
+        rhs[1] = q[0].add(tangent.scale(t[1] * total / 3.0f64))
+        rhs[n_poles - 2u64] = q[n - 1u64].sub(tangent.scale((1.0f64 - t[n - 2u64]) * total / 3.0f64))
+        1u64
+    } else {
+        0u64
+    }
+    for i in 1u64..n - 1u64 {
+        let row = i + extra_row
+        rhs[row] = q[i]
+        let (first_c, bvals) = cubic_basis_at(flat.view_of(), n_poles, t[i])
+        for j in 0..4u64 {
+            let col = first_c + j
+            if col + half_bw < row || col > row + half_bw { return .None }
+            band[row * stride + (col + half_bw - row)] = bvals[j]
         }
     }
 
-    let poles = solve_banded_vec3(n, mut band, half_bw, mut rhs)?
+    let poles = solve_banded_vec3(n_poles, mut band, half_bw, mut rhs)?
     // Enforce bit-exact endpoints.
     poles[0] = q[0]
-    poles[n - 1u64] = q[n - 1u64]
+    poles[n_poles - 1u64] = q[n - 1u64]
 
     // Verify zero ringing/overshoot on every segment midpoint.
     for i in 0..n - 1u64 {
@@ -325,7 +335,7 @@ priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: 
         if pm.dist(chord_mid) > allowed { return .None }
     }
 
-    let closed = poles[0].dist(poles[n - 1u64]) <= 1.0e-7f64 && total > 1.0e-6f64
+    let closed = poles[0].dist(poles[n_poles - 1u64]) <= 1.0e-7f64 && total > 1.0e-6f64
     .Some(typeo_core.Curve3D.BSplineCurve {
         degree: 3u32,
         control_points: poles,
@@ -342,7 +352,7 @@ priv fn try_build_chord_cubic_bspline(pts: [typeo_core.Vec3], max_overshoot_mm: 
 /// falling back cleanly to exact degree-1 chord-length `BSplineCurve` otherwise.
 pub fn build_chord_bspline_curve(pts: [typeo_core.Vec3], prefer_cubic: bool) -> Option<typeo_core.Curve3D> {
     if prefer_cubic {
-        if try_build_chord_cubic_bspline(pts, 4.0f64 * INTERSECTION_CHORD_TOL_MM) is .Some(cubic) {
+        if try_build_chord_cubic_bspline(pts, 4.0f64 * INTERSECTION_CHORD_TOL_MM, .None) is .Some(cubic) {
             return .Some(cubic)
         }
     }
@@ -909,6 +919,171 @@ priv fn unwrap_intersection_curve(doc: XtDocument, curve_idx: u32) -> Option<(u3
     .None
 }
 
+/// A regular closed intersection has a shared tangent parallel to N0 × N1. Do not impose
+/// one on a grazing intersection, a tolerant endpoint off the surfaces, or a corner.
+priv fn intersection_seam_tangent(
+    doc: XtDocument,
+    s0: SurfEval,
+    s1: SurfEval,
+    pts: [typeo_core.Vec3],
+) -> Option<typeo_core.Vec3> {
+    let n = pts.len()
+    if n < 4u64 || pts[0].dist(pts[n - 1u64]) > 1.0e-7f64 { return .None }
+    let q0 = s0.project_point(doc, pts[0])?
+    let q1 = s1.project_point(doc, pts[0])?
+    if std.f64.max(q0.distance, q1.distance) > 1.0e-7f64 { return .None }
+    let tangent = q0.normal.cross(q1.normal)
+    if tangent.norm_sq() < 1.0e-6f64 { return .None }
+    let dir = tangent.normalize()?
+    let first = pts[1].sub(pts[0]).normalize()?
+    let last = pts[n - 1u64].sub(pts[n - 2u64]).normalize()?
+    if dir.dot(first) < 0.0f64 { dir = dir.scale(-1.0f64) }
+    if dir.dot(first) < 0.98f64 || dir.dot(last) < 0.98f64 { return .None }
+    .Some(dir)
+}
+
+priv fn taper_samples(curve: typeo_core.Curve3D) -> Option<[typeo_core.Vec3; 5]> {
+    let .BSplineCurve { degree: 3u32, control_points, knots, mults, rational: false, closed: false, .. } = curve else {
+        return .None
+    }
+    let n = control_points.len()
+    if n < 4u64 || mults.is_empty() || mults[0] != 4u32 || mults[mults.len() - 1u64] != 4u32 { return .None }
+    let flat = expand_flat_knots(knots.view_of(), mults.view_of())?
+    if flat.len() != n + 4u64 || flat[3] != 0.0f64 || flat[n] != 1.0f64 { return .None }
+    .Some([
+        control_points[0],
+        eval_cubic_bspline(flat.view_of(), control_points.view_of(), 0.25f64),
+        eval_cubic_bspline(flat.view_of(), control_points.view_of(), 0.5f64),
+        eval_cubic_bspline(flat.view_of(), control_points.view_of(), 0.75f64),
+        control_points[n - 1u64],
+    ])
+}
+
+/// Opposing trims of a narrow planar taper can cross when discretized from opposite ends.
+/// Keep their chord-length parameters running together, without moving the intersection
+/// or changing either edge's traversal. Only the per-edge INTERSECTION fit is reparameterized.
+priv fn align_tapered_intersection(
+    mut model: typeo_core.BRepModel,
+    a: typeo_core.CoEdge,
+    b: typeo_core.CoEdge,
+) {
+    let ea = model.edges[a.edge.to_u64()]
+    let eb = model.edges[b.edge.to_u64()]
+    if (ea.same_sense == a.forward) != (eb.same_sense == b.forward) { return }
+    let .Some(ca) = ea.curve else { return }
+    let .Some(cb) = eb.curve else { return }
+    let .ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fit) } = model.curves_3d[ca.to_u64()] else { return }
+    if !(model.curves_3d[cb.to_u64()] is .BSplineCurve { .. }) { return }
+    let (a0, a1) = if a.forward { (ea.start_vertex, ea.end_vertex) } else { (ea.end_vertex, ea.start_vertex) }
+    let (b0, b1) = if b.forward { (eb.start_vertex, eb.end_vertex) } else { (eb.end_vertex, eb.start_vertex) }
+    let (u, v) = if a1 == b0 { (a0, b1) } else if a0 == b1 { (a1, b0) } else { return }
+    let tol = ea.tolerance + eb.tolerance
+    if !tol.is_finite() || model.vertices[u.to_u64()].point.dist(model.vertices[v.to_u64()].point) > tol { return }
+    let .Some(pa) = taper_samples(model.curves_3d[fit.to_u64()]) else { return }
+    let .Some(pb) = taper_samples(model.curves_3d[cb.to_u64()]) else { return }
+    if pa[0].dist(pa[4]) <= tol { return }
+    for i in 0..5u64 {
+        if !pa[i].is_finite() || !pb[4u64 - i].is_finite() || pa[i].dist(pb[4u64 - i]) > tol { return }
+    }
+    reverse_intersection_fit(mut model, a.edge, fit)
+}
+
+/// Reverse only the private cubic carrier and its edge sense; all coedges still traverse the
+/// same subarc in the same direction.
+priv fn reverse_intersection_fit(
+    mut model: typeo_core.BRepModel,
+    edge: typeo_core.EdgeId,
+    fit: typeo_core.Curve3DId,
+) {
+    let .BSplineCurve { degree: 3u32, control_points, knots, mults, rational: false, closed: false, .. } =
+        model.curves_3d[fit.to_u64()] else { return }
+    if knots.len() < 2u64 || knots.len() != mults.len() || knots[0] != 0.0f64 || knots[knots.len() - 1u64] != 1.0f64 {
+        return
+    }
+    let pts: Vec<typeo_core.Vec3> = Vec.with_capacity(control_points.len())
+    for i in 0..control_points.len() { pts.push(control_points[control_points.len() - 1u64 - i]) }
+    let ks: Vec<f64> = Vec.with_capacity(knots.len())
+    let ms: Vec<u32> = Vec.with_capacity(mults.len())
+    for i in 0..knots.len() {
+        let j = knots.len() - 1u64 - i
+        let k = 1.0f64 - knots[j]
+        if !k.is_finite() || (i != 0u64 && k <= ks[i - 1u64]) { return }
+        ks.push(k)
+        ms.push(mults[j])
+    }
+    model.curves_3d[fit.to_u64()] = typeo_core.Curve3D.BSplineCurve {
+        degree: 3u32, control_points: pts, weights: [], knots: ks, mults: ms, closed: false, rational: false,
+    }
+    model.edges[edge.to_u64()].same_sense = !model.edges[edge.to_u64()].same_sense
+}
+
+priv fn axial_intersection_end(
+    model: typeo_core.BRepModel,
+    edge: typeo_core.Edge,
+    apex: typeo_core.Vec3,
+    axis: typeo_core.Vec3,
+    at_start: bool,
+) -> Option<(typeo_core.Curve3DId, f64)> {
+    if edge.start_vertex == edge.end_vertex { return .None }
+    let cid = edge.curve?
+    let .ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fit) } = model.curves_3d[cid.to_u64()] else { return .None }
+    let .BSplineCurve { degree: 3u32, control_points, mults, rational: false, closed: false, .. } =
+        model.curves_3d[fit.to_u64()] else { return .None }
+    let n = control_points.len()
+    if n < 4u64 || mults.len() < 2u64 || mults[0] != 4u32 || mults[mults.len() - 1u64] != 4u32 { return .None }
+    let (a, b) = if at_start { (0u64, 1u64) } else { (n - 1u64, n - 2u64) }
+    if control_points[a] != apex { return .None }
+    let tangent = control_points[b].sub(apex)
+    let along = tangent.dot(axis)
+    let transverse = tangent.cross(axis).norm()
+    if !along.is_finite() || !transverse.is_finite() || along.abs() <= INTERSECTION_CHORD_TOL_MM
+        || transverse > INTERSECTION_CHORD_TOL_MM || transverse > 1.0e-5f64 * along.abs() { return .None }
+    .Some((fit, along))
+}
+
+/// At a cusp, two distinct trims leave the same vertex tangent to the same generator.
+/// Start both parameterizations there so discretization along the rims begins together.
+priv fn align_extrusion_cusp(
+    mut model: typeo_core.BRepModel,
+    axis: typeo_core.Vec3,
+    a: typeo_core.CoEdge,
+    b: typeo_core.CoEdge,
+) {
+    let ea = model.edges[a.edge.to_u64()]
+    let eb = model.edges[b.edge.to_u64()]
+    let incoming = ea.same_sense == a.forward
+    if incoming != (eb.same_sense == b.forward) || a.edge == b.edge { return }
+    let apex = if a.forward { ea.end_vertex } else { ea.start_vertex }
+    if apex != (if b.forward { eb.start_vertex } else { eb.end_vertex }) { return }
+    let p = model.vertices[apex.to_u64()].point
+    let .Some((fa, da)) = axial_intersection_end(model, ea, p, axis, !incoming) else { return }
+    let .Some((fb, db)) = axial_intersection_end(model, eb, p, axis, incoming) else { return }
+    if fa == fb || da * db <= 0.0f64 { return }
+    if incoming { reverse_intersection_fit(mut model, a.edge, fa) } else { reverse_intersection_fit(mut model, b.edge, fb) }
+}
+
+priv fn align_loop_intersections(mut model: typeo_core.BRepModel, surface: typeo_core.SurfaceId, lid: typeo_core.LoopId) {
+    let axis: Option<typeo_core.Vec3> = match model.surfaces[surface.to_u64()] {
+        .Plane { .. } => .None,
+        .LinearExtrusion { section, direction } if model.curves_3d[section.to_u64()] is .Ellipse { .. } => {
+            let .Some(dir) = direction.normalize() else { return }
+            .Some(dir)
+        },
+        _ => return,
+    }
+    let n = model.loops[lid.to_u64()].coedges.len()
+    for i in 0..n {
+        let a = model.loops[lid.to_u64()].coedges[i]
+        let b = model.loops[lid.to_u64()].coedges[(i + 1u64) % n]
+        if axis is .Some(dir) {
+            align_extrusion_cusp(mut model, dir, a, b)
+        } else {
+            align_tapered_intersection(mut model, a, b)
+            align_tapered_intersection(mut model, b, a)
+        }
+    }
+}
+
 /// Builds a per-edge trimmed, `S0 ∩ S1`-refined, chord-length `BSplineCurve` wrapped in
 /// `Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback }` for an `NT_INTERSECTION` edge.
 priv fn build_intersection_curve_for_edge(
@@ -917,6 +1092,7 @@ priv fn build_intersection_curve_for_edge(
     combined_sense: u8,
     edge_ends: Option<(typeo_core.Vec3, typeo_core.Vec3)>,
     mut ctx: BrepCtx,
+    contact_limits: Option<(typeo_core.Vec3, f64, typeo_core.Vec3, f64)> = .None,
 ) -> typeo_core.Curve3DId {
     let fallback: Option<typeo_core.Curve3DId> = if read_intersection_seed_mm(doc, inter_idx) is .Some((raw, chord_err_mm)) {
         // Trim per-edge in INTERSECTION's forward direction (when combined_sense == '-', the edge
@@ -930,10 +1106,17 @@ priv fn build_intersection_curve_for_edge(
         }
 
         // Refine onto BLEND_BOUND contact surface (Law 5) or surface[0] ∩ surface[1] via cached SurfEval.
+        let seam_tangent: Option<typeo_core.Vec3> = .None
+        let fitted: Option<typeo_core.Curve3D> = .None
         let refined: Vec<typeo_core.Vec3> = if doc.node_view(inter_idx) is .Some(inode) {
             let s0_idx = inode.ptr_at("surface", 0u64)
             let s1_idx = inode.ptr_at("surface", 1u64)
             if try_refine_blend_bound_points(doc, mut ctx.blend_cache, s0_idx, s1_idx, trimmed.view_of(), chord_err_mm, edge_ends.is_some()) is .Some(bb_pts) {
+                if contact_limits is .Some(limits)
+                    && doc.node_view(s0_idx) is .Some(s0) && doc.node_view(s1_idx) is .Some(s1)
+                    && (s0.node_type == NT_PLANE || s1.node_type == NT_PLANE) {
+                    fitted = fit_tolerant_contact(raw.view_of(), bb_pts.view_of(), limits)
+                }
                 bb_pts
             } else {
                 let active = make_visited_set()
@@ -943,7 +1126,11 @@ priv fn build_intersection_curve_for_edge(
                     let s0_v = ctx.blend_cache.surfs.get_view(s0_idx)
                     let s1_v = ctx.blend_cache.surfs.get_view(s1_idx)
                     match (s0_v, s1_v) {
-                        (.Some(s0), .Some(s1)) => refine_intersection_points(doc, s0, s1, trimmed.view_of(), chord_err_mm),
+                        (.Some(s0), .Some(s1)) => {
+                            let pts = refine_intersection_points(doc, s0, s1, trimmed.view_of(), chord_err_mm)
+                            seam_tangent = intersection_seam_tangent(doc, s0, s1, pts.view_of())
+                            pts
+                        },
                         _ => trimmed,
                     }
                 } else {
@@ -954,7 +1141,11 @@ priv fn build_intersection_curve_for_edge(
             trimmed
         }
 
-        if build_chord_bspline_curve(refined.view_of(), true) is .Some(c3d) {
+        if seam_tangent.is_some() {
+            fitted = try_build_chord_cubic_bspline(refined.view_of(), 4.0f64 * INTERSECTION_CHORD_TOL_MM, seam_tangent)
+        }
+        if fitted is .None { fitted = build_chord_bspline_curve(refined.view_of(), true) }
+        if fitted is .Some(c3d) {
             .Some(ctx.model.add_curve_3d(move c3d))
         } else {
             .None

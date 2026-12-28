@@ -1,0 +1,32 @@
+namespace typeo
+
+test "saved geometry warns on a display revision disagreement without substituting the display" {
+    provide { std.sys.MemFs } {
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let opts = typeo_export.StepOptions {}
+        std.sys.Fs.write("Pin.SLDPRT", display_part(42u8, 42u8))?
+        let current = StepReport { file_path: file.display_safe() }
+        let .Some(step) = prepare_step(file, ExchangeSelection {}, opts, 1.0f64, mut current) else { assert false; return }
+        assert !has_code(current, "sw.saved_revision_disagreement")
+        std.sys.Fs.write("Pin.SLDPRT", display_part(42u8, 37u8))?
+        let stale = StepReport { file_path: file.display_safe() }
+        assert prepare_step(file, ExchangeSelection {}, opts, 1.0f64, mut stale) == .Some(step)
+        assert has_code(stale, "sw.saved_revision_disagreement")
+        let other = StepReport { file_path: file.display_safe() }
+        let selection = ExchangeSelection { configuration: .Some("Short") }
+        assert prepare_step(file, selection, opts, 1.0f64, mut other) is .Some(_)
+        assert !has_code(other, "sw.saved_revision_disagreement")
+    }
+}
+
+test "a matched assembly stamp does not conceal an active part display disagreement" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", display_part(42u8, 37u8))?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(stamped_tree("42").replace("Short", "Long")))?
+        let check = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--match-revisions", "--json"])?
+        assert dispatch_command(move check) == 0u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.ready && report.solid_bodies == 2u64
+        assert has_code(report, "sw.saved_revision_disagreement") && !has_code(report, "assembly.revision_mismatch")
+    }
+}

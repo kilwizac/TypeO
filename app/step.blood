@@ -1,0 +1,734 @@
+namespace typeo
+
+@derive(Eq, Show, std.Json)
+pub struct StepPartReport {
+    pub reference: str
+    pub configuration: Option<str>
+    pub expected_stamp: Option<u32> = .None
+    pub source_stamp: Option<u32> = .None
+    pub assembly_body: Option<str> = .None
+    pub edited_occurrence: Option<str> = .None
+    pub source: Option<str>
+    pub embedded: bool = false
+    pub owner: Option<str> = .None
+    pub owner_embedded: bool = false
+    pub instances: u64 = 1u64
+    pub bodies: u64 = 0u64
+    pub solids: u64 = 0u64
+    pub omitted_sheets: u64 = 0u64
+    pub faces: u64 = 0u64
+    pub edges: u64 = 0u64
+    pub sheet_edges: Option<SheetEdges> = .None
+    pub max_source_tolerance_mm: Option<f64> = .None
+    pub bend: Option<typeo_sw.BendLengths> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StepReport {
+    pub file_path: str
+    pub configuration: Option<str> = .None
+    pub ready: bool = false
+    pub step_bytes: u64 = 0u64
+    pub max_source_tolerance_mm: Option<f64> = .None
+    pub step_uncertainty_mm: Option<f64> = .None
+    pub part_instances: u64 = 0u64
+    pub subassembly_instances: u64 = 0u64
+    pub solid_bodies: u64 = 0u64
+    pub non_solid_bodies: u64 = 0u64
+    pub omitted_sheets: u64 = 0u64
+    pub verified_bend_instances: u64 = 0u64
+    pub adjusted_bend_instances: u64 = 0u64
+    pub sheet_boundary_edges: u64 = 0u64
+    pub suppressed: u64 = 0u64
+    pub parts: Vec<StepPartReport> = []
+    pub diagnostics: typeo_core.DiagnosticLog = typeo_core.DiagnosticLog.new()
+}
+
+priv fn exact_options(configuration: Option<str>) -> typeo_sw.ParseOptions {
+    typeo_sw.ParseOptions {
+        need_scene: false, need_thumbnail: false, need_bom: false,
+        need_parasolid: true, assembly_configuration: configuration.clone(),
+    }
+}
+
+priv fn collect_occurrences(
+    slots: [Option<typeo_export.StepOccurrence>],
+    ids: [u32],
+) -> Vec<typeo_export.StepOccurrence> {
+    let children: Vec<typeo_export.StepOccurrence> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if slots[id.to_u64()] is .Some(occ) { children.push(occ.clone()) }
+    }
+    children
+}
+
+priv fn plan_assembly(
+    file: std.path.OsPath,
+    tree: typeo_sw.AssemblyTree,
+    archive: typeo_core.ContainerArchive,
+    overrides: [VerifiedAssemblyBody],
+    selection: ExchangeSelection,
+    name: str,
+    scale: f64,
+    mut report: StepReport,
+) -> Vec<typeo_export.StepAssemblyGroup> needs { std.sys.Fs } {
+    let resolver = new_part_resolver(file, selection, mut report.diagnostics)
+    resolver.embedded = embedded_streams(archive)
+    let part_ids: std.SecureMap<str, u64> = reference_map()
+    let group_ids: std.SecureMap<str, u64> = reference_map()
+    let slots: Vec<Option<typeo_export.StepOccurrence>> = Vec.with_capacity(tree.instances.len())
+    let groups: Vec<typeo_export.StepAssemblyGroup> = []
+    let parents = Vec.filled(tree.instances.len(), tree.instances.len())
+    let assembly_stems = Vec.filled(tree.instances.len(), "")
+    let envelopes = 0u64
+    for i in 0..tree.instances.len() {
+        if tree.instances[i].envelope && !tree.instances[i].suppressed { envelopes += 1u64 }
+        if tree.instances[i].children.is_empty() { continue }
+        assembly_stems[i] = std.text.lower(typeo_sw.path_stem(tree.instances[i].file_path))
+        for child in tree.instances[i].children { parents[child.to_u64()] = i }
+    }
+    if envelopes > 0u64 {
+        report.diagnostics.warn(
+            "assembly.envelope_geometry",
+            "STEP includes geometry for $envelopes reference envelope(s) without their envelope status; check imported quantities and mass properties",
+        )
+    }
+    assembly_stems.push(std.text.lower(typeo_sw.path_stem(tree.top_file_path)))
+    for i in 0..tree.instances.len() {
+        let inst = tree.instances[i]
+        if inst.suppressed {
+            report.suppressed += 1u64
+            slots.push(.None)
+            continue
+        }
+        let label = inst.occurrence_name()
+        let placement_mm = inst.transform.scaled_translation(1000.0f64 * scale)
+        if !inst.has_transform || !placement_mm.is_rigid_placement() {
+            report.diagnostics.error("assembly.invalid_placement", "'$label' has no usable right-handed rigid transform")
+        }
+        let kind = typeo_core.SwFileKind.from_path(inst.file_path)
+        let component: typeo_export.StepComponent = if !inst.children.is_empty() {
+            report.subassembly_instances += 1u64
+            let group_key = "model:${inst.model_ref}"
+            for body in overrides {
+                if body.parent == .Some(i.to_u32()) { group_key = "edited:$i" }
+            }
+            let index = if group_ids.get_cloned_str(group_key) is .Some(id) {
+                id
+            } else {
+                let children = collect_occurrences(slots.view_of(), inst.children.view_of())
+                if children.is_empty() {
+                    report.diagnostics.error("assembly.empty_group", "'$label' has no exportable children")
+                }
+                let id = groups.len()
+                let group_name = typeo_sw.path_stem(inst.file_path)
+                groups.push(typeo_export.StepAssemblyGroup { name: move group_name, children: move children })
+                group_ids.insert(move group_key, id)
+                id
+            }
+            .Assembly { index }
+        } else if kind is .Part {
+            report.part_instances += 1u64
+            let .Some(owner_index) = part_archive(
+                inst, parents[i], parents.view_of(), assembly_stems.view_of(), resolver, mut report.diagnostics,
+            ) else { return [] }
+            let key = part_identity(inst)
+            if owner_index < tree.instances.len() {
+                let owner = tree.instances[owner_index]
+                let path = std.text.lower(owner.file_path.replace("\\", "/"))
+                key = "owner:${path.len()}:$path:${owner.virtual_component}:$key"
+            }
+            let stream: Option<str> = .None
+            let occurrence: Option<str> = .None
+            for body in overrides {
+                if body.instance.to_u64() != i { continue }
+                key = "edited:$i"
+                stream = .Some(body.stream.clone())
+                occurrence = if body.parent is .Some(parent) {
+                    .Some("${tree.instances[parent.to_u64()].occurrence_name()}/$label")
+                } else { .Some(label.clone()) }
+            }
+            let index = if part_ids.get_cloned_str(key) is .Some(id) {
+                report.parts[id].instances += 1u64
+                id
+            } else {
+                let id = report.parts.len()
+                if id >= 4096u64 {
+                    report.diagnostics.error("assembly.part_limit", "more than 4096 distinct part configurations")
+                    return []
+                }
+                let configuration: Option<str> = if inst.config_name.is_empty() { .None } else { .Some(inst.config_name.clone()) }
+                let part = StepPartReport {
+                    reference: typeo_sw.path_basename(inst.file_path),
+                    configuration,
+                    expected_stamp: inst.last_modified_stamp,
+                    assembly_body: move stream,
+                    edited_occurrence: move occurrence,
+                    source: .None,
+                }
+                resolve_part(mut resolver, tree, i, owner_index, mut part, mut report.diagnostics)
+                report.parts.push(move part)
+                part_ids.insert(move key, id)
+                id
+            }
+            .Part { index }
+        } else {
+            report.diagnostics.error("assembly.incomplete_reference", "no part file or saved child tree for '$label'")
+            slots.push(.None)
+            continue
+        }
+        slots.push(.Some(typeo_export.StepOccurrence { name: move label, component, placement_mm: move placement_mm }))
+    }
+    let roots = collect_occurrences(slots.view_of(), tree.root_instances.view_of())
+    if roots.is_empty() || report.parts.is_empty() {
+        report.diagnostics.error("assembly.empty", "no unsuppressed part instances in '${tree.active_config_name}'")
+    }
+    groups.push(typeo_export.StepAssemblyGroup { name: name.clone(), children: move roots })
+    groups
+}
+
+priv fn exact_diagnostic(d: typeo_core.Diagnostic) -> typeo_core.Diagnostic {
+    let copy = d.clone()
+    if !(d.severity is .Warning) { return copy }
+    if d.code.starts_with("sw.parasolid_") || d.code == "sw.asm_cycle" || d.code == "sw.assembly_features"
+        || d.code == "sw.configuration_needs_update" || d.code == "PARASOLID_FACE_NO_SURFACE"
+        || d.code == "PARASOLID_SURFACE_DEPTH" || d.code == "PARASOLID_DEGENERATE_WEIGHT"
+        || (d.code.starts_with("PARASOLID_") && d.code.ends_with("_CYCLE")) {
+        copy.severity = .Error
+    } else if (d.code.starts_with("modern.") || d.code == "cfb.invalid_zlb" || d.code == "cfb.duplicate_zlb")
+        && d.stream_path is .Some(stream) {
+        let full = typeo_core.ascii_lower(typeo_core.normalize_stream_path(stream))
+        let end = if full.ends_with("__zlb") { full.len() - 5u64 } else { full.len() }
+        let path: view str = full[0u64..end]
+        if path.contains("config-") || path.ends_with("localbodies") || path.ends_with("cmgrhdr2")
+            || path.ends_with("compinstancetree") || path.ends_with("keywords")
+            || path.starts_with("importedcomp/") || path.starts_with("virtualcomp/") {
+            copy.severity = .Error
+        }
+    }
+    copy
+}
+
+priv fn max_topology_tolerance_mm(model: typeo_core.BRepModel) -> Option<f64> {
+    let peak = model.vertex_loop_tolerance
+    if !peak.is_finite() || peak < 0.0f64 { return .None }
+    for v in model.vertices {
+        if !v.tolerance.is_finite() || v.tolerance < 0.0f64 { return .None }
+        peak = std.f64.max(peak, v.tolerance)
+    }
+    for e in model.edges {
+        if !e.tolerance.is_finite() || e.tolerance < 0.0f64 { return .None }
+        peak = std.f64.max(peak, e.tolerance)
+    }
+    if !model.units_mm { peak *= 1000.0f64 }
+    if peak.is_finite() { .Some(peak) } else { .None }
+}
+
+priv fn bend_mm(value: f64) -> f64 {
+    (value * 1.0e7f64).round() / 1.0e7f64
+}
+
+priv fn check_bend(
+    mut model: typeo_core.BRepModel, evidence: BendEvidence, apply: bool,
+    mut part: StepPartReport, mut diag: typeo_core.DiagnosticLog,
+) -> Option<()> {
+    if evidence is .Absent { return .Some(()) }
+    if evidence is .Candidate(candidate) && part.assembly_body.is_none() {
+        part.bend = typeo_sw.reconcile_bend(mut model, candidate, apply)
+    }
+    let .Some(b) = part.bend else {
+        let detail = "cannot verify the sketch constraints, length evidence and unedited hollow return-bend geometry"
+        if apply {
+            diag.error("step.bend_unverified", detail)
+            return .None
+        }
+        diag.warn("sw.bend_unverified", "$detail; kept the saved geometry")
+        return .Some(())
+    }
+    let detail = "${b.target}: saved ${bend_mm(b.saved_mm)} mm, evaluated ${bend_mm(b.evaluated_mm)} mm using ${b.input}"
+    if b.applied_delta_mm != 0.0f64 {
+        diag.warn("step.bend_adjusted", "$detail; moved the bend by ${bend_mm(b.applied_delta_mm)} mm by request. External references and mates were not rebuilt")
+    } else if (b.evaluated_mm - b.saved_mm).abs() > 1.0e-7f64 {
+        let advice = if b.corroborated { "Verify in SOLIDWORKS or inspect --resolve-bends" }
+            else { "Conflicting saved values block --resolve-bends; verify in SOLIDWORKS" }
+        diag.warn("sw.bend_equation_pending", "$detail; kept the saved geometry. $advice")
+    }
+    .Some(())
+}
+
+priv fn warn_saved_revision(
+    meta: typeo_core.DocumentMeta, configuration: Option<str>, mut diag: typeo_core.DiagnosticLog,
+) {
+    if configuration == meta.active_configuration
+        && meta.model_stamp is .Some(model) && meta.display_stamp is .Some(display) && model != display {
+        diag.warn(
+            "sw.saved_revision_disagreement",
+            "display stamp $display differs from document stamp $model; saved bodies can differ from a native rebuild, verify dimensions in SOLIDWORKS",
+        )
+    }
+}
+
+priv fn decode_part(
+    doc: typeo_sw.SwDocument,
+    scale: f64,
+    selection: ExchangeSelection,
+    mut part: StepPartReport,
+    mut diag: typeo_core.DiagnosticLog,
+    overrides: [VerifiedAssemblyBody],
+    bend: BendEvidence = .Absent,
+) -> Option<typeo_core.BRepModel> {
+    if diag.has_errors() { return .None }
+    if doc.assembly is .Some(_) || doc.meta.file_kind is .Drawing | .Assembly {
+        diag.error("step.not_part", "expected a part document containing saved geometry")
+        return .None
+    }
+    if doc.parasolid_blobs.is_empty() {
+        diag.error("parasolid.no_geometry", "no embedded Parasolid B-Rep data found")
+        return .None
+    }
+    if part.configuration is .None { part.configuration = doc.meta.active_configuration.clone() }
+    if part.configuration is .None { part.configuration = .Some(doc.parasolid_blobs[0].config_name.clone()) }
+    warn_saved_revision(doc.meta, part.configuration, mut diag)
+    for cfg in doc.configuration_details {
+        if part.configuration is .Some(name) && name == cfg.name {
+            part.source_stamp = cfg.last_modified_stamp
+            if cfg.needs_update == .Some(true) {
+                if part.assembly_body is .Some(_) {
+                    diag.error("assembly.stale_source", "cannot verify an assembly edit against a configuration requiring rebuild")
+                    return .None
+                }
+                diag.warn("step.saved_part_needs_update", "using saved bodies for '$name'; SOLIDWORKS marks this part configuration for rebuild")
+            }
+        }
+    }
+    let match_revisions = selection.match_revisions || part.assembly_body.is_some()
+    if part.expected_stamp is .Some(expected) && part.source_stamp is .Some(actual) {
+        if expected != actual {
+            let name = part.configuration ?? "unspecified"
+            let detail = "assembly records stamp $expected for '$name'; resolved part has stamp $actual"
+            if match_revisions {
+                diag.error("assembly.revision_mismatch", detail)
+                return .None
+            }
+            diag.warn("assembly.revision_mismatch", detail)
+        }
+    } else if match_revisions {
+        diag.error("assembly.revision_unknown", "cannot verify both saved modification stamps for this part configuration")
+        return .None
+    }
+    let model = try {
+        decode_active_configuration(doc, mut diag, part.configuration)?
+    } catch {
+        e => {
+            if !diag.has_errors() { diag.error("parasolid.decode_failed", std.text.show(e)) }
+            return .None
+        },
+    }
+    if diag.has_errors() { return .None }
+    if model.bodies.is_empty() {
+        diag.error("parasolid.empty_model", "decoded Parasolid stream(s) contained no exportable B-Rep bodies")
+        return .None
+    }
+    if part.assembly_body is .Some(path) {
+        let applied = false
+        for body in overrides {
+            if body.stream != path { continue }
+            if model.bodies.len() != 1u64 || !(model.bodies[0].kind is .Solid)
+                || model.bodies[0].shells.is_empty() || !model.units_mm
+                || body.model.vertex_overlap(model) < 0.5f64 { break }
+            let closed = true
+            for shell in model.shells { if !shell.closed { closed = false } }
+            if !closed { break }
+            model = body.model.clone()
+            let label = part.edited_occurrence ?? part.reference
+            diag.push(typeo_core.Diagnostic.info("assembly.saved_edit", "using the saved assembly body for '$label'").with_stream(path.clone()))
+            applied = true
+            break
+        }
+        if !applied {
+            diag.error("assembly.attachment_source", "saved replacement '$path' cannot be verified against a single matching part solid")
+            return .None
+        }
+    }
+    if part.configuration == doc.meta.active_configuration {
+        check_bend(mut model, bend, selection.resolve_bends, mut part, mut diag)?
+    }
+    part.bodies = model.bodies.len()
+    part.faces = model.faces.len()
+    part.edges = model.edges.len()
+    for body in model.bodies {
+        if body.shells.is_empty() {
+            diag.error("parasolid.body_without_shell", "a body has no exportable shells")
+            return .None
+        }
+        let solid = body.kind is .Solid
+        for id in body.shells {
+            if id.to_u64() >= model.shells.len() || !model.shells[id.to_u64()].closed { solid = false }
+        }
+        if solid { part.solids += 1u64 }
+    }
+    let .Some(peak) = max_topology_tolerance_mm(model) else {
+        diag.error("step.invalid_source_tolerance", "decoded an invalid vertex or edge tolerance")
+        return .None
+    }
+    part.max_source_tolerance_mm = .Some(peak)
+    if selection.max_source_tolerance is .Some(limit) && peak > limit {
+        diag.error("step.source_tolerance_exceeded", "decoded topology tolerance $peak mm exceeds the source limit of $limit mm")
+        return .None
+    }
+    if selection.prefer_solids && part.solids > 0u64 && part.solids < part.bodies {
+        let retained: Vec<typeo_core.BRepBody> = []
+        for body in move model.bodies {
+            if body.kind is .Sheet {
+                part.omitted_sheets += 1u64
+            } else {
+                retained.push(move body)
+            }
+        }
+        model.bodies = move retained
+        if part.omitted_sheets > 0u64 {
+            diag.warn("step.sheets_omitted", "omitted sheets by request: ${part.omitted_sheets}; retained ${part.solids} closed solid(s)")
+        }
+    }
+    if part.solids < model.bodies.len() {
+        part.sheet_edges = sheet_edges(model)
+        if part.sheet_edges is .Some(edges) {
+            if edges.boundary > 0u64 {
+                diag.warn("step.sheet_boundaries", "${edges.boundary} free edges across ${edges.shells_with_boundary} sheet shells; receivers may sew surfaces or alter trims")
+            }
+            if edges.conflicting > 0u64 {
+                diag.warn("step.sheet_incidence", "${edges.conflicting} sheet edges have repeated or inconsistent uses; check the imported faces")
+            }
+        }
+        let detail = "${model.bodies.len() - part.solids} of ${model.bodies.len()} bodies are not closed solids"
+        if selection.require_solids {
+            diag.error("step.non_solid_bodies", detail)
+        } else {
+            diag.warn("step.non_solid_bodies", detail)
+        }
+    }
+    if diag.has_errors() { return .None }
+    scale_brep_model(mut model, scale)
+    .Some(move model)
+}
+
+priv fn read_component(
+    archive: typeo_core.ContainerArchive,
+    part: StepPartReport,
+    mut remaining: u64,
+    mut diag: typeo_core.DiagnosticLog,
+    display: bool = false,
+) -> Option<LoadedSw> needs { std.sys.Fs } {
+    let .Some(path) = part.source else { return .None }
+    try {
+        let bytes = std.bytes.Bytes.new()
+        let data: [u8] = if part.embedded {
+            let .Some(raw) = archive.get_bytes(path) else {
+                diag.error("assembly.missing_payload", "could not extract '$path'")
+                return .None
+            }
+            raw
+        } else {
+            bytes = std.sys.Fs.read_regular_bounded_nofollow(path, remaining)?
+            bytes.view_of()
+        }
+        if data.len() > remaining {
+            diag.error("assembly.byte_limit", "assembly input exceeds the cumulative component limit")
+            return .None
+        }
+        remaining -= data.len()
+        let options = exact_options(.None)
+        options.need_scene = display
+        let filter = if display { typeo_container.StreamFilter.Inspect } else { typeo_container.StreamFilter.BRep }
+        .Some(load_sw_from_bytes(data, part.reference, filter, options)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            diag.error("assembly.read_failed", "cannot read regular part file '$path': ${kind.message()}")
+            .None
+        },
+        e => {
+            diag.error("assembly.container_error", "cannot open '$path': ${std.text.show(e)}")
+            .None
+        },
+    }
+}
+
+priv fn load_component(
+    archive: typeo_core.ContainerArchive,
+    mut part: StepPartReport,
+    mut last_owner: Option<VirtualOwner>,
+    mut remaining: u64,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<LoadedSw> needs { std.sys.Fs } {
+    let .Some(path) = part.owner else { return read_component(archive, part, mut remaining, mut diag) }
+    if !(last_owner is .Some(owner) && owner.path == path && owner.embedded == part.owner_embedded) {
+        last_owner = virtual_owner(archive, path, part.owner_embedded, mut remaining, mut diag)
+    }
+    let .Some(owner) = last_owner else { return .None }
+    if owner.parts.get_cloned_str(std.text.lower(part.reference)) != .Some(true) {
+        diag.error("assembly.virtual_owner_mismatch", "'$path' does not list a unique '${part.reference}'")
+        return .None
+    }
+    let .Some(requested) = part.source else { return .None }
+    part.source = embedded_source(owner.streams, requested, mut diag)
+    read_component(owner.archive, part, mut remaining, mut diag)
+}
+
+priv fn assembly_step(
+    file: std.path.OsPath,
+    loaded: LoadedSw,
+    selection: ExchangeSelection,
+    opts: typeo_export.StepOptions,
+    scale: f64,
+    mut report: StepReport,
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(tree) = loaded.doc.assembly else {
+        report.diagnostics.error("assembly.missing_tree", "no usable saved assembly tree")
+        return .None
+    }
+    if !loaded.doc.parasolid_blobs.is_empty() {
+        report.diagnostics.error("assembly.local_geometry", "cannot combine assembly-local bodies with external parts")
+        return .None
+    }
+    let overrides = loaded.assembly_bodies.view_of()
+    let groups = plan_assembly(file, tree, loaded.archive, overrides, selection, opts.product_name, scale, mut report)
+    if report.diagnostics.has_errors() { return .None }
+    let remaining = typeo_container.DEFAULT_MAX_ARCHIVE_BYTES
+    let xt_left = 536_870_912u64
+    for body in overrides { xt_left -= body.bytes }
+    let topology_left = 5_000_000u64
+    let last_owner: Option<VirtualOwner> = .None
+    let parts: Vec<typeo_export.StepAssemblyPart> = Vec.with_capacity(report.parts.len())
+    for part in mut report.parts {
+        let diag = typeo_core.DiagnosticLog.new()
+        if load_component(loaded.archive, mut part, mut last_owner, mut remaining, mut diag) is .Some(child) {
+            for blob in child.doc.parasolid_blobs {
+                if blob.bytes.len() > xt_left {
+                    report.diagnostics.error("assembly.transmit_limit", "combined component Parasolid payloads exceed 512 MiB")
+                    return .None
+                }
+                xt_left -= blob.bytes.len()
+            }
+            for d in child.doc.diagnostics.entries_view() {
+                if !(d.severity is .Info) { diag.push(exact_diagnostic(d)) }
+            }
+            if part.configuration is .None && child.doc.meta.configurations.len() > 1u64 {
+                diag.error("assembly.unspecified_configuration", "the reference does not specify which part configuration to use")
+            }
+            if decode_part(child.doc, scale, selection, mut part, mut diag, overrides, child.bend) is .Some(model) {
+                let count = model.bodies.len() + model.shells.len() + model.faces.len() + model.loops.len()
+                    + model.edges.len() + model.vertices.len() + model.surfaces.len() + model.curves_3d.len()
+                for ring in model.loops { count += ring.coedges.len() }
+                if count > topology_left {
+                    report.diagnostics.error("assembly.topology_limit", "combined part definitions exceed five million B-Rep records")
+                    return .None
+                }
+                topology_left -= count
+                let stem = typeo_sw.path_stem(part.reference)
+                let name = if part.edited_occurrence is .Some(occurrence) {
+                    "$stem [assembly edit: $occurrence]"
+                } else if child.doc.meta.configurations.len() > 1u64 && part.configuration is .Some(cfg) {
+                    "$stem [$cfg]"
+                } else {
+                    stem
+                }
+                parts.push(typeo_export.StepAssemblyPart { name, model: move model })
+            }
+        }
+        for d in move diag.entries {
+            d.message = "${part.reference}: ${d.message}"
+            report.diagnostics.push(move d)
+        }
+    }
+    if report.diagnostics.has_errors() || parts.len() != report.parts.len() { return .None }
+    try {
+        let (text, uncertainty) = typeo_export.export_step_hierarchy_with_uncertainty(parts.view_of(), groups.view_of(), opts)?
+        report.step_uncertainty_mm = .Some(uncertainty)
+        .Some(move text)
+    } catch {
+        e => {
+            report.diagnostics.error("step.export_failed", std.text.show(e))
+            .None
+        },
+    }
+}
+
+priv fn prepare_step(
+    file: std.path.OsPath,
+    selection: ExchangeSelection,
+    opts: typeo_export.StepOptions,
+    scale: f64,
+    mut report: StepReport,
+) -> Option<str> needs { std.sys.Fs } {
+    report.configuration = selection.configuration.clone()
+    let loaded = try {
+        load_sw_from_path(file, typeo_container.StreamFilter.BRep, exact_options(selection.configuration))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            report.diagnostics.error("step.read_failed", "cannot open '$path': ${kind.message()}")
+            return .None
+        },
+        e => {
+            report.diagnostics.error("step.container_error", std.text.show(e))
+            return .None
+        },
+    }
+    if report.configuration is .None { report.configuration = loaded.doc.meta.active_configuration.clone() }
+    for d in loaded.doc.diagnostics.entries_view() {
+        if d.code == "sw.assembly_features" && !loaded.assembly_bodies.is_empty() { continue }
+        report.diagnostics.push(exact_diagnostic(d))
+    }
+    if report.diagnostics.has_errors() { return .None }
+    if loaded.doc.meta.file_kind is .Assembly {
+        if selection.resolve_bends && !selection.match_revisions {
+            let strict = selection.clone()
+            strict.match_revisions = true
+            return assembly_step(file, loaded, strict, opts, scale, mut report)
+        }
+        return assembly_step(file, loaded, selection, opts, scale, mut report)
+    }
+    if selection.no_local || selection.match_revisions || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty() {
+        report.diagnostics.error("step.not_assembly", "--no-local, --search-dir, --map-part and --match-revisions require an assembly")
+        return .None
+    }
+    let part = StepPartReport {
+        reference: typeo_sw.path_basename(report.file_path),
+        configuration: selection.configuration.clone(),
+        source: .Some(report.file_path.clone()),
+    }
+    let result = decode_part(loaded.doc, scale, selection, mut part, mut report.diagnostics, [], loaded.bend)
+    report.configuration = part.configuration.clone()
+    report.part_instances = 1u64
+    report.parts.push(move part)
+    let .Some(model) = move result else { return .None }
+    if report.diagnostics.has_errors() { return .None }
+    try {
+        let (text, uncertainty) = typeo_export.export_step_with_uncertainty(model, opts)?
+        report.step_uncertainty_mm = .Some(uncertainty)
+        .Some(move text)
+    } catch {
+        e => {
+            report.diagnostics.error("step.export_failed", std.text.show(e))
+            .None
+        },
+    }
+}
+
+priv fn format_step_report(report: StepReport) -> str {
+    let status = if report.ready { "ready" } else { "blocked" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("STEP: $status — ${report.file_path}\n")
+    if report.configuration is .Some(cfg) { out.push_str("Configuration: $cfg\n") }
+    out.push_str("${report.parts.len()} part definition(s), ${report.part_instances} part instance(s), ${report.subassembly_instances} subassembly instance(s), ${report.suppressed} suppressed\n")
+    out.push_str("Decoded bodies including repeats: ${report.solid_bodies} solid, ${report.non_solid_bodies} non-solid\n")
+    if report.max_source_tolerance_mm is .Some(peak) { out.push_str("Largest decoded edge or vertex tolerance: $peak mm\n") }
+    if report.step_uncertainty_mm is .Some(u) { out.push_str("STEP context uncertainty: $u mm\n") }
+    if report.omitted_sheets > 0u64 { out.push_str("Sheets omitted by request including repeats: ${report.omitted_sheets}\n") }
+    if report.sheet_boundary_edges > 0u64 {
+        out.push_str("Free sheet edges including repeats: ${report.sheet_boundary_edges}\n")
+    }
+    if report.verified_bend_instances > 0u64 {
+        out.push_str("Return bends including repeats: ${report.verified_bend_instances} verified, ${report.adjusted_bend_instances} adjusted\n")
+    }
+    for p in report.parts {
+        let source = p.source ?? "unresolved"
+        let cfg = p.configuration ?? "unspecified"
+        out.push_str("  ${p.instances}x ${p.reference} [$cfg] -> ")
+        if p.owner is .Some(owner) { out.push_str("$owner :: ") }
+        out.push_str(source)
+        if p.expected_stamp is .Some(expected) { out.push_str(" [expected stamp $expected]") }
+        if p.source_stamp is .Some(actual) { out.push_str(" [source stamp $actual]") }
+        if p.assembly_body is .Some(stream) && p.edited_occurrence is .Some(label) {
+            out.push_str(" [assembly edit $label: $stream]")
+        }
+        if p.bodies > 0u64 { out.push_str(" (${p.solids}/${p.bodies} solid, ${p.faces} faces)") }
+        if p.sheet_edges is .Some(edges) { out.push_str(" [${edges.boundary} free sheet edges]") }
+        if p.max_source_tolerance_mm is .Some(peak) { out.push_str(" [tolerance $peak mm]") }
+        if p.bend is .Some(b) {
+            out.push_str(" [${b.target}: saved ${bend_mm(b.saved_mm)}, evaluated ${bend_mm(b.evaluated_mm)}, applied delta ${bend_mm(b.applied_delta_mm)} mm]")
+        }
+        out.push_byte('\n')
+    }
+    if report.ready { out.push_str("STEP encoded in memory: ${report.step_bytes} bytes. No kernel shape check performed.\n") }
+    out.into_str_lossy()
+}
+
+priv fn run_step(
+    file: std.path.OsPath,
+    output: Option<std.path.OsPath>,
+    selection: ExchangeSelection,
+    opts: typeo_export.StepOptions,
+    scale: f64,
+    json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if selection.max_source_tolerance is .Some(limit) && (!limit.is_finite() || limit <= 0.0f64) {
+        std.sys.Stdio.eprintln("typeo: --max-source-tolerance requires a positive finite number in millimeters")
+        return 2u8
+    }
+    let report = StepReport { file_path: file.display_safe() }
+    let result = prepare_step(file, selection, opts, scale, mut report)
+    for part in report.parts {
+        if part.sheet_edges is .Some(edges) {
+            report.sheet_boundary_edges += part.instances * edges.boundary
+        }
+        if part.bend is .Some(b) {
+            if b.corroborated { report.verified_bend_instances += part.instances }
+            if b.applied_delta_mm != 0.0f64 { report.adjusted_bend_instances += part.instances }
+        }
+        report.solid_bodies += part.instances * part.solids
+        report.non_solid_bodies += part.instances * (part.bodies - part.solids)
+        report.omitted_sheets += part.instances * part.omitted_sheets
+        if part.max_source_tolerance_mm is .Some(peak) {
+            report.max_source_tolerance_mm = .Some(std.f64.max(peak, report.max_source_tolerance_mm ?? 0.0f64))
+            if report.step_uncertainty_mm is .Some(u) && peak * scale > u {
+                report.diagnostics.warn("step.loose_topology", "${part.reference}: decoded tolerance $peak mm exceeds STEP uncertainty $u mm after scaling; check the receiving kernel")
+            }
+        }
+    }
+    if result.is_some() && selection.resolve_bends && report.verified_bend_instances == 0u64 {
+        report.diagnostics.error("step.no_verified_bend", "--resolve-bends requires at least one verified hollow return-bend equation")
+        result = .None
+    }
+    if result is .Some(step) {
+        report.ready = true
+        report.step_bytes = step.len()
+    }
+    if !json { emit_diagnostics_stderr(report.diagnostics) }
+    if output is .Some(path) {
+        let .Some(step) = move result else {
+            std.sys.Stdio.eprintln("typeo convert: STEP export failed for ${report.file_path}; no file was written")
+            return 1u8
+        }
+        if std.sys.Fs.exists_os(path) ?? false {
+            for part in report.parts {
+                if !part.owner_embedded && part.owner is .Some(source) && same_file(path, std.path.OsPath.from_str(source)) {
+                    std.sys.Stdio.eprintln("typeo convert: refusing to replace virtual part owner '$source'")
+                    return 1u8
+                }
+                if !part.embedded && part.source is .Some(source) && same_file(path, std.path.OsPath.from_str(source)) {
+                    std.sys.Stdio.eprintln("typeo convert: refusing to replace input part '$source'")
+                    return 1u8
+                }
+            }
+        }
+        try {
+            write_output_bytes(path, step, file)?
+        } catch {
+            std.sys.IoError { kind, path: dest } => {
+                std.sys.Stdio.eprintln("typeo convert: write failed ($dest): ${kind.message()}")
+                return 1u8
+            },
+        }
+    } else {
+        let text = if json { "${std.json.encode(report)}\n" } else { format_step_report(report) }
+        try {
+            std.sys.Stdio.write_out(text)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("typeo check: stdout write failed: ${kind.message()}")
+                return 1u8
+            },
+        }
+    }
+    if report.ready { 0u8 } else { 1u8 }
+}

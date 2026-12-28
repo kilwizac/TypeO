@@ -8,15 +8,26 @@ namespace typeo_sw
 @derive(Eq, Show)
 pub struct AssemblyInstance {
     pub name: str
+    pub reference_number: str = ""
+    pub component_id: str = ""
+    pub last_modified_stamp: Option<u32> = .None
     pub model_ref: str
     pub file_path: str
     pub config_name: str
     pub component_ref: str = ""
     pub transform: typeo_core.Mat4 = typeo_core.Mat4.identity()
+    pub has_transform: bool = false
+    pub virtual_component: bool = false
+    pub flexible: bool = false
+    pub envelope: bool = false
     pub suppressed: bool = false
     pub hidden: bool = false
     pub exclude_from_bom: bool = false
     pub children: Vec<u32> = []
+}
+
+pub fn AssemblyInstance.occurrence_name(inst: AssemblyInstance) -> str {
+    if inst.reference_number.is_empty() { inst.name.clone() } else { "${inst.name}-${inst.reference_number}" }
 }
 
 /// Parsed assembly hierarchy from `swXmlContents/COMPINSTANCETREE`.
@@ -27,11 +38,17 @@ pub struct AssemblyTree {
     pub active_config_id: u32 = 0u32
     /// `(file_id, raw_sw_path)` entries from `<swHeader>/<swFile>`.
     pub files: Vec<(str, str)> = []
-    /// `(config_id, config_name)` entries discovered on top-level `<swModel>` nodes.
+    /// Saved root `(config_id, config_name)` bindings, including flexible snapshots.
     pub top_configs: Vec<(u32, str)> = []
     pub instances: Vec<AssemblyInstance> = []
     pub root_instances: Vec<u32> = []
+    pub body_targets: Vec<AssemblyBodyTarget> = []
+    pub truncated: bool = false
 }
+
+priv const MAX_ASSEMBLY_DEPTH: u64 = 64u64
+priv const MAX_ASSEMBLY_INSTANCES: u64 = 100_000u64
+priv const MAX_ASSEMBLY_TEXT: u64 = 32u64 * 1024u64 * 1024u64
 
 /// Domain-separated SipKey for pure `caps: []` assembly/BOM lookup tables.
 priv const SW_ASM_SIP_KEY: [u8; 16] = [
@@ -61,36 +78,48 @@ priv fn parse_sw_bool(val: str) -> bool {
 /// - `arr[12]`: uniform scale (treated as `1.0` if `0.0`)
 /// - `arr[13..16]`: unused (`0, 0, 0`)
 pub fn parse_sw_transform(text: str) -> Option<typeo_core.Mat4> {
-    let nums = parse_f64_list(text)
-    if nums.len() < 16u64 { return .None }
+    if text.len() > 1024u64 { return .None }
+    let nums = parse_f64_list(text, true)
+    if nums.len() != 16u64 { return .None }
     let arr: [f64; 16] = [
         nums[0], nums[1], nums[2], nums[3],
         nums[4], nums[5], nums[6], nums[7],
         nums[8], nums[9], nums[10], nums[11],
         nums[12], nums[13], nums[14], nums[15],
     ]
-    if arr[15] != 0.0f64 {
+    let mat = if arr[15] != 0.0f64 {
         if arr[3] != 0.0f64 || arr[7] != 0.0f64 || arr[11] != 0.0f64 { return .None }
         let w = arr[15]
-        .Some(typeo_core.Mat4.from_array([
+        typeo_core.Mat4.from_array([
             arr[0] / w, arr[4] / w, arr[8] / w, arr[12] / w,
             arr[1] / w, arr[5] / w, arr[9] / w, arr[13] / w,
             arr[2] / w, arr[6] / w, arr[10] / w, arr[14] / w,
             0.0f64, 0.0f64, 0.0f64, 1.0f64,
-        ]))
+        ])
     } else {
-        .Some(typeo_core.Mat4.from_sw_transform(arr))
+        if arr[13] != 0.0f64 || arr[14] != 0.0f64 { return .None }
+        typeo_core.Mat4.from_sw_transform(arr)
     }
+    if !mat.is_trs_placement() { return .None }
+    .Some(move mat)
 }
 
 priv struct SwModelRecord {
     id: str
     node_id: u32
     file_ref: str
-    config_id: u32
+    config_id: Option<u32>
     config_name: str
+    last_modified_stamp: Option<u32>
     most_recent: bool
     has_refs: bool
+    has_assembly_features: bool
+}
+
+@derive(Copy)
+priv struct AssemblyDisplaySelection {
+    slot: Option<u32> = .None
+    saved_active: bool = false
 }
 
 /// Recursively expands `<swReference>` children of `model_node_id` into `tree.instances`,
@@ -101,15 +130,28 @@ priv fn collect_model_references(
     models: [SwModelRecord],
     model_index: std.SecureMap<str, u64>,
     file_map: std.SecureMap<str, str>,
+    parent_visible: bool,
     mut ancestors: Vec<str>,
+    mut text_budget: u64,
     mut tree: AssemblyTree,
     mut diag: typeo_core.DiagnosticLog,
 ) -> Vec<u32> {
     let out: Vec<u32> = []
     let ref_ids = doc.children_named_ci(model_node_id, "swreference")
     for rid in ref_ids {
+        if tree.truncated { break }
+        if ancestors.len() > MAX_ASSEMBLY_DEPTH || tree.instances.len() + ancestors.len() > MAX_ASSEMBLY_INSTANCES {
+            diag.error("sw.assembly_limit", "assembly exceeds the depth or expanded occurrence limit")
+            tree.truncated = true
+            break
+        }
         let .Some(rnode) = doc.node_view(rid) else { continue }
         let inst_name = if rnode.attr_local_ci("swname") is .Some(v) { v.to_owned() } else { "" }
+        let number = if rnode.attr_local_ci("swreferencenumber") is .Some(v) { v.to_owned() } else { "" }
+        let component_id = if rnode.attr_local_ci("swid") is .Some(v) { v.to_owned() } else { "" }
+        let virtual_component = if rnode.attr_local_ci("swisvirtualcomponent") is .Some(v) { parse_sw_bool(v) } else { false }
+        let flexible = if rnode.attr_local_ci("swflexible") is .Some(v) { parse_sw_bool(v) } else { false }
+        let envelope = rnode.attr_local_ci("swzone") is .Some(v) && parse_sw_bool(v)
         let model_ref = if rnode.attr_local_ci("swmodelref") is .Some(v) { v.to_owned() } else { "" }
         let comp_ref = if rnode.attr_local_ci("swcomponentreference") is .Some(v) { v.to_owned() } else { "" }
 
@@ -156,14 +198,33 @@ priv fn collect_model_references(
         } else {
             model_cfg_name
         }
+        let text_bytes = inst_name.len() + number.len() + component_id.len() + model_ref.len()
+            + comp_ref.len() + file_path.len() + cfg_name.len()
+        if text_bytes > text_budget || file_path.len() > 4096u64 || inst_name.len() > 4096u64 || cfg_name.len() > 4096u64 {
+            diag.error("sw.assembly_limit", "expanded assembly labels or reference paths exceed the size limit")
+            tree.truncated = true
+            break
+        }
+        text_budget -= text_bytes
+        if !suppressed && ref_model_idx is .Some(mi) {
+            if !models[mi].config_name.is_empty() && cfg_name != models[mi].config_name {
+                diag.error("sw.configuration_conflict", "configuration for '$inst_name' disagrees with the saved model")
+            }
+            if flexible {
+                diag.warn("sw.flexible_placement", "'$inst_name' uses saved placements; flexible mates are not evaluated")
+            }
+        }
 
+        let visible = parent_visible && !hidden && !suppressed
+        let has_transform = false
         let xform: typeo_core.Mat4 = if rnode.attr_local_ci("swtransform") is .Some(tv) {
             if parse_sw_transform(tv.to_owned()) is .Some(m) {
+                has_transform = true
                 m
             } else {
-                if !suppressed {
+                if visible {
                     diag.push(
-                        typeo_core.Diagnostic.warn("sw.bad_transform", "malformed swTransform on '$inst_name'; defaulting to identity")
+                        typeo_core.Diagnostic.warn("sw.bad_transform", "malformed, singular or sheared swTransform on '$inst_name'")
                             .with_stream("swXmlContents/COMPINSTANCETREE"),
                     )
                 }
@@ -175,8 +236,12 @@ priv fn collect_model_references(
 
         // Expand nested sub-assembly references if referenced model has `<swReference>` children
         let child_indices: Vec<u32> = if ref_model_idx is .Some(mi) {
-            if models[mi].has_refs {
+            if models[mi].has_refs && !suppressed {
+                if models[mi].has_assembly_features {
+                    diag.warn("sw.assembly_features", "'$inst_name' has assembly-level features not present in its part files")
+                }
                 if ancestors.contains(model_ref) {
+                    tree.truncated = true
                     diag.push(
                         typeo_core.Diagnostic.warn("sw.asm_cycle", "cyclic swModelRef '$model_ref' detected; stopping recursion")
                             .with_stream("swXmlContents/COMPINSTANCETREE"),
@@ -191,7 +256,9 @@ priv fn collect_model_references(
                         models,
                         model_index,
                         file_map,
+                        visible,
                         mut ancestors,
+                        mut text_budget,
                         mut tree,
                         mut diag,
                     )
@@ -208,11 +275,18 @@ priv fn collect_model_references(
         let inst_idx: u32 = tree.instances.len().to_u32()
         tree.instances.push(AssemblyInstance {
             name: move inst_name,
+            reference_number: move number,
+            component_id: move component_id,
+            last_modified_stamp: if ref_model_idx is .Some(mi) { models[mi].last_modified_stamp } else { .None },
             model_ref: move model_ref,
             file_path: move file_path,
             config_name: move cfg_name,
             component_ref: move comp_ref,
             transform: move xform,
+            has_transform,
+            virtual_component,
+            flexible,
+            envelope,
             suppressed,
             hidden,
             exclude_from_bom,
@@ -224,12 +298,21 @@ priv fn collect_model_references(
 }
 
 /// Parses `swXmlContents/COMPINSTANCETREE` into a structured [[AssemblyTree]].
-/// Selects the top-level `<swModel>` matching `config_index` and `swFileRef == top_file_id`, or, when
-/// `config_index` is `.None`, the one the `swMostRecentConfiguration="YES"` configuration names (§3.4).
+/// Selects a root `<swConfiguration>` by name, slot or last active flag and follows `swModelRef`.
+/// Older trees without declarations use the root models themselves (§3.4).
 pub fn parse_comp_instance_tree(
     bytes: [u8],
     config_index: Option<u32>,
     mut diag: typeo_core.DiagnosticLog,
+    config_name: Option<str> = .None,
+) -> Option<AssemblyTree> {
+    let display = AssemblyDisplaySelection {}
+    parse_comp_instance_tree_with_display(bytes, config_index, mut diag, config_name, mut display)
+}
+
+priv fn parse_comp_instance_tree_with_display(
+    bytes: [u8], config_index: Option<u32>, mut diag: typeo_core.DiagnosticLog,
+    config_name: Option<str>, mut display: AssemblyDisplaySelection,
 ) -> Option<AssemblyTree> {
     let doc: XmlDoc = try {
         parse_xml("swXmlContents/COMPINSTANCETREE", bytes)?
@@ -257,6 +340,10 @@ pub fn parse_comp_instance_tree(
         let .Some(id_v) = fnode.attr_local_ci("id") else { continue }
         let id = id_v.to_owned()
         let path = if fnode.attr_local_ci("swpath") is .Some(pv) { pv.to_owned() } else { "" }
+        if id.is_empty() || file_map.contains_str(id) {
+            diag.error("sw.ambiguous_file", "empty or duplicate swFile id '$id'")
+            return .None
+        }
         if top_file_id.is_empty() {
             top_file_id = id.clone()
             tree.top_file_path = path.clone()
@@ -272,26 +359,28 @@ pub fn parse_comp_instance_tree(
         let .Some(mnode) = doc.node_view(mid) else { continue }
         let id = if mnode.attr_local_ci("id") is .Some(v) { v.to_owned() } else { "" }
         let file_ref = if mnode.attr_local_ci("swfileref") is .Some(v) { v.to_owned() } else { "" }
-        let cfg_id: u32 = if mnode.attr_local_ci("swconfigurationid") is .Some(v) {
-            try { std.num.parse_u64(v.to_owned())?.to_u32() } catch {
-                std.Malformed { .. } => 0u32,
-                std.Overflow => 0u32,
-            }
+        let cfg_id: Option<u32> = if mnode.attr_local_ci("swconfigurationid") is .Some(v) {
+            try { .Some(std.num.parse_u32(v)?) } catch { std.Malformed { .. } | std.Overflow => .None }
         } else {
-            0u32
+            .None
         }
         let cfg_name = if mnode.attr_local_ci("swconfigurationname") is .Some(v) { v.to_owned() } else { "" }
+        let stamp: Option<u32> = if mnode.attr_local_ci("swlastmodifiedstamp") is .Some(v) {
+            try { .Some(std.num.parse_u32(v)?) } catch { std.Malformed { .. } | std.Overflow => .None }
+        } else { .None }
         let most_recent = if mnode.attr_local_ci("swmostrecentconfiguration") is .Some(v) {
             parse_sw_bool(v.to_owned())
         } else {
             false
         }
         let has_refs = !doc.children_named_ci(mid, "swreference").is_empty()
-        if !top_file_id.is_empty() && file_ref == top_file_id && !cfg_name.is_empty() {
-            tree.top_configs.push((cfg_id, cfg_name.clone()))
-        }
+        let has_assembly_features = model_has_assembly_edits(doc, mid, mnode)
         let rec_idx = models.len()
         if !id.is_empty() {
+            if model_index.contains_str(id) {
+                diag.error("sw.ambiguous_model", "duplicate swModel id '$id'")
+                return .None
+            }
             model_index.insert(id.clone(), rec_idx)
         }
         models.push(SwModelRecord {
@@ -300,80 +389,146 @@ pub fn parse_comp_instance_tree(
             file_ref: move file_ref,
             config_id: cfg_id,
             config_name: move cfg_name,
+            last_modified_stamp: stamp,
             most_recent,
             has_refs,
+            has_assembly_features,
         })
     }
 
-    // 3. Pick active top-level model matching top_file_id + requested/recent configuration + refs
     let chosen: Option<u64> = .None
-    if config_index is .None {
-        for cid in doc.find_all_local_ci("swconfiguration") {
-            let .Some(cnode) = doc.node_view(cid) else { continue }
-            let recent = if cnode.attr_local_ci("swmostrecentconfiguration") is .Some(v) {
-                parse_sw_bool(v.to_owned())
+    let saved_active: Option<u64> = .None
+    let active_count = 0u64
+    let explicit = config_index is .Some(_) || config_name is .Some(_)
+    let declarations = doc.find_all_local_ci("swconfiguration")
+    let declared = Vec.filled(models.len(), false)
+    let stale = Vec.filled(models.len(), false)
+    for cid in declarations {
+        let .Some(cnode) = doc.node_view(cid) else { continue }
+        let index: Option<u64> = if cnode.attr_local_ci("swmodelref") is .Some(ref_id) {
+            model_index.get_cloned_str(ref_id)
+        } else { .None }
+        let name = if cnode.attr_local_ci("swname") is .Some(v) && !v.is_empty() {
+            v.to_owned()
+        } else if index is .Some(i) { models[i].config_name.clone() } else { "" }
+        let explicit_slot = cnode.attr_local_ci("swid")
+        let slot: Option<u32> = if explicit_slot is .Some(v) {
+            try { .Some(std.num.parse_u32(v)?) } catch { std.Malformed { .. } | std.Overflow => .None }
+        } else if index is .Some(i) { models[i].config_id } else { .None }
+        let most_recent = cnode.attr_local_ci("swmostrecentconfiguration") is .Some(v) && parse_sw_bool(v)
+        let selected = if config_name is .Some(wanted) {
+            !wanted.is_empty() && wanted == name
+        } else if config_index is .Some(wanted) {
+            slot == .Some(wanted)
+        } else {
+            most_recent
+        }
+        let .Some(idx) = index else {
+            if !selected { continue }
+            diag.error("sw.assembly_configuration_missing", "the selected assembly configuration has no saved model")
+            return .None
+        }
+        if !top_file_id.is_empty() && models[idx].file_ref != top_file_id {
+            if !selected { continue }
+            diag.error("sw.ambiguous_configuration", "the selected configuration is not a root assembly model")
+            return .None
+        }
+        if explicit_slot.is_some() && slot.is_none() {
+            diag.error("sw.assembly_configuration_missing", "invalid root configuration ID")
+            return .None
+        }
+        if declared[idx] || (selected && chosen.is_some()) {
+            diag.error("sw.ambiguous_configuration", "no unique root assembly configuration binding")
+            return .None
+        }
+        declared[idx] = true
+        if most_recent {
+            saved_active = .Some(idx)
+            active_count += 1u64
+        }
+        stale[idx] = cnode.attr_local_ci("swconfigurationneedsupdate") is .Some(v) && parse_sw_bool(v)
+        if slot is .Some(id) && !name.is_empty() { tree.top_configs.push((id, name.clone())) }
+        models[idx].config_name = move name
+        models[idx].config_id = slot
+        if selected { chosen = .Some(idx) }
+    }
+    if chosen is .None && (!explicit || declarations.is_empty()) {
+        let fallback: Option<u64> = .None
+        let several = false
+        for i in 0..models.len() {
+            if !top_file_id.is_empty() && models[i].file_ref != top_file_id { continue }
+            if declarations.is_empty() && models[i].most_recent {
+                saved_active = .Some(i)
+                active_count += 1u64
+            }
+            if declarations.is_empty() && !models[i].config_name.is_empty() && models[i].config_id is .Some(id) {
+                tree.top_configs.push((id, models[i].config_name.clone()))
+            }
+            if !declarations.is_empty() && !declared[i] { continue }
+            let selected = if config_name is .Some(name) {
+                !name.is_empty() && models[i].config_name == name
+            } else if config_index is .Some(idx) {
+                models[i].config_id == .Some(idx)
             } else {
-                false
+                models[i].most_recent
             }
-            if !recent { continue }
-            if cnode.attr_local_ci("swmodelref") is .Some(v) {
-                chosen = model_index.get_cloned_str(v.to_owned())
-            }
-            break
-        }
-    }
-    for i in 0..models.len() {
-        if chosen is .Some(_) { break }
-        let m = models.get_view(i)
-        if m is .Some(rec) {
-            if !rec.has_refs { continue }
-            let is_top = top_file_id.is_empty() || rec.file_ref == top_file_id
-            if !is_top { continue }
-            if config_index is .Some(want) {
-                if rec.config_id == want {
-                    chosen = .Some(i)
-                    break
+            if selected {
+                if chosen is .Some(_) {
+                    diag.error("sw.ambiguous_configuration", "more than one root model matches the assembly configuration")
+                    return .None
                 }
-            } else if rec.most_recent {
                 chosen = .Some(i)
-                break
             }
-        }
-    }
-    // Fallback: first top-level model with refs
-    if chosen is .None {
-        for i in 0..models.len() {
-            if models[i].has_refs && (top_file_id.is_empty() || models[i].file_ref == top_file_id) {
-                chosen = .Some(i)
-                break
-            }
-        }
-    }
-    // Last fallback: any model with refs
-    if chosen is .None {
-        for i in 0..models.len() {
             if models[i].has_refs {
-                chosen = .Some(i)
-                break
+                if fallback is .Some(_) { several = true }
+                fallback = .Some(i)
             }
         }
+        if chosen is .None {
+            if !explicit && several {
+                diag.error("sw.ambiguous_configuration", "no active root model; select an assembly configuration by name")
+                return .None
+            }
+            if !explicit { chosen = fallback }
+        }
     }
-
+    if chosen is .None && explicit {
+        diag.error("sw.assembly_configuration_missing", "requested configuration is not saved on the root assembly")
+        return .None
+    }
+    if chosen is .None {
+        diag.warn("sw.assembly_root_missing", "no usable root model in the saved component tree")
+        return .None
+    }
     if chosen is .Some(ci) {
-        tree.active_config_id = models[ci].config_id
+        if stale[ci] {
+            diag.warn("sw.configuration_needs_update", "configuration '${models[ci].config_name}' needs a rebuild in SOLIDWORKS")
+        }
+        if models[ci].has_assembly_features {
+            diag.warn("sw.assembly_features", "assembly-level features are not present in referenced part files")
+        }
+        tree.active_config_id = models[ci].config_id ?? 0u32
+        display.slot = models[ci].config_id
+        display.saved_active = active_count == 1u64 && saved_active == .Some(ci)
         tree.active_config_name = models[ci].config_name.clone()
         let ancestors: Vec<str> = [models[ci].id.clone()]
+        let text_budget = MAX_ASSEMBLY_TEXT
         let roots = collect_model_references(
             doc,
             models[ci].node_id,
             models.view_of(),
             model_index,
             file_map,
+            true,
             mut ancestors,
+            mut text_budget,
             mut tree,
             mut diag,
         )
         tree.root_instances = roots
+        if models[ci].has_assembly_features && !tree.truncated {
+            tree.body_targets = assembly_body_targets(doc, models[ci].node_id, tree, models.view_of(), model_index) ?? []
+        }
     }
 
     .Some(tree)
@@ -704,6 +859,7 @@ priv fn accumulate_bom_nodes(
     for nid in node_ids {
         if visited.contains(nid) { continue }
         let .Some(inst) = tree.instances.get_view(nid.to_u64()) else { continue }
+        if inst.envelope { continue }
         let saved = visited.len()
         visited.push(nid)
 
@@ -714,11 +870,11 @@ priv fn accumulate_bom_nodes(
         }
         let cfg = inst.config_name.clone()
         let key_path = if !inst.file_path.is_empty() {
-            typeo_core.ascii_lower(normalize_windows_path(inst.file_path))
+            std.text.lower(inst.file_path.replace("\\", "/"))
         } else {
-            typeo_core.ascii_lower(part_name)
+            std.text.lower(part_name)
         }
-        let group_key = "${key_path}::${typeo_core.ascii_lower(cfg)}"
+        let group_key = "${key_path.len()}:$key_path$cfg"
 
         if !inst.exclude_from_bom || inst.suppressed {
             if group_index.get_cloned_str(group_key) is .Some(idx) {

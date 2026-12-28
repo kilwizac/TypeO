@@ -1,0 +1,273 @@
+namespace typeo_sw
+
+@derive(Eq, Show, std.Json)
+pub struct BendLengths {
+    pub target: str
+    pub input: str
+    pub cached_input_mm: f64
+    pub input_mm: f64
+    pub saved_mm: f64
+    pub evaluated_mm: f64
+    pub corroborated: bool = false
+    pub applied_delta_mm: f64 = 0.0f64
+}
+
+@derive(Eq, Show)
+pub struct SavedBend {
+    lengths: BendLengths
+    fixed_port: typeo_core.Vec3
+    fixed_join: typeo_core.Vec3
+    measured_port: typeo_core.Vec3
+    measured_join: typeo_core.Vec3
+    center: typeo_core.Vec3
+    diameter_mm: f64
+    wall_mm: f64
+    rounding_mm: f64
+}
+
+pub fn has_bend_records(data: [u8]) -> bool {
+    data.len() <= 2097152u64 && data.find(0u64, data.len(), b"moRelation_c") < data.len()
+        && data.find(0u64, data.len(), b"moRefDim2E_c") < data.len()
+        && data.find(0u64, data.len(), b"sgArcHandle") < data.len()
+        && data.find(0u64, data.len(), b"sgPoint3DPlaneDist") < data.len()
+}
+
+priv fn bend_precision(info: [u8]) -> Option<f64> {
+    let diag = typeo_core.DiagnosticLog.new()
+    let props = parse_custom_properties_xml("docProps/ISolidWorksInformation.xml", info, .None, mut diag)
+    let units = false
+    let precision: Option<f64> = .None
+    for p in props {
+        if p.name == "SW_UnitsLinear" {
+            if units || p.value != typeo_core.PropertyValue.Int(0i64) { return .None }
+            units = true
+        } else if p.name == "SW_UnitsLinearDecimalPlaces" {
+            let .Int(places) = p.value else { return .None }
+            if precision.is_some() || places < 1i64 || places > 8i64 { return .None }
+            let tolerance = 0.5f64
+            for _ in 0..places.to_u64() { tolerance /= 10.0f64 }
+            precision = .Some(tolerance + BEND_EPS_MM)
+        }
+    }
+    if units { precision } else { .None }
+}
+
+priv fn sweep_feature(data: [u8], class: [u8]) -> Option<(str, u32, u64)> {
+    let begin = mfc_class_body(data, class)?
+    let r = std.bytes.Reader.new(data[begin..])
+    if r.u16_le()? < 0x8001u16 { return .None }
+    let name = read_mfc_string(mut r)?
+    if name.is_empty() { return .None }
+    r.skip(8u64)?
+    .Some((move name, r.u32_le()?, begin))
+}
+
+priv fn sweep_dimensions(
+    data: [u8], keywords: XmlDoc, relation: LengthRelation,
+) -> Option<(u32, u32, f64, f64)> {
+    let (profile, pid, sketch_at) = sweep_feature(data, b"mo3DProfileFeature_c")?
+    let (name, id, sweep_at) = sweep_feature(data, b"moSweep_c")?
+    let chain = mfc_class_body(data, b"moSketchChain_c")?
+    if profile != relation.sketch || pid == id || sketch_at >= chain || chain >= sweep_at { return .None }
+    let sketch: Option<u32> = .None
+    let diameter: Option<f64> = .None
+    let wall: Option<f64> = .None
+    for i in 0..keywords.nodes.len() {
+        let node = keywords.nodes[i]
+        if node.local_tag != "Sketch" && node.local_tag != "Feature" { continue }
+        if has_attribute(node, "Name", profile) || has_attribute(node, "id", "$pid") {
+            if sketch.is_some() || node.local_tag != "Sketch" || !has_attribute(node, "Name", profile)
+                || !has_attribute(node, "id", "$pid") { return .None }
+            sketch = .Some(i.to_u32())
+        } else if has_attribute(node, "Name", name) || has_attribute(node, "id", "$id") {
+            if diameter.is_some() || node.local_tag != "Feature" || !has_attribute(node, "Name", name)
+                || !has_attribute(node, "id", "$id") || node.children.len() != 2u64 { return .None }
+            for child in node.children {
+                let d = keywords.node_view(child)?
+                if d.local_tag != "Dimension" || !d.children.is_empty() { return .None }
+                let prefix = "<MOD-DIAM>"
+                if d.text.starts_with(prefix) {
+                    diameter = .Some(unsigned_decimal(d.text[prefix.len()..])?)
+                } else {
+                    wall = .Some(unsigned_decimal(d.text)?)
+                }
+            }
+            if diameter.is_none() || wall.is_none() { return .None }
+        } else if !keywords.children_named(i.to_u32(), "Dimension").is_empty() { return .None }
+    }
+    let .Some(sid) = sketch else { return .None }
+    let .Some(od) = diameter else { return .None }
+    let .Some(w) = wall else { return .None }
+    if w <= 0.0f64 || od <= 2.0f64 * w { return .None }
+    .Some((sid, pid, od, w))
+}
+
+priv fn sketch_dimension(doc: XmlDoc, sketch: u32, name: str, radius: bool = false) -> Option<f64> {
+    let result: Option<f64> = .None
+    for id in doc.children_named(sketch, "Dimension") {
+        let node = doc.node_view(id)?
+        if !has_attribute(node, "Name", name) { continue }
+        if result.is_some() || !node.children.is_empty() { return .None }
+        if radius && !node.text.starts_with("R") { return .None }
+        result = .Some(unsigned_decimal(if radius { node.text[1u64..] } else { node.text })?)
+    }
+    result
+}
+
+priv fn handle_index(mut r: std.bytes.Reader) -> Option<u64> {
+    let index = r.u16_le()?.to_u64()
+    if r.u32_le()? != std.u32.MAX || r.u32_le()? != 0u32 { return .None }
+    .Some(index)
+}
+
+priv fn point_handle(mut r: std.bytes.Reader, tag: u16) -> Option<u64> {
+    if r.u16_le()? != tag { return .None }
+    handle_index(mut r)
+}
+
+priv fn bend_vector(mut r: std.bytes.Reader) -> Option<typeo_core.Vec3> {
+    let v = typeo_core.Vec3.new(
+        typeo_core.read_f64_le(mut r)?, typeo_core.read_f64_le(mut r)?, typeo_core.read_f64_le(mut r)?,
+    )
+    if !v.is_finite() || v.norm() > 1000.0f64 { return .None }
+    .Some(v)
+}
+
+priv fn bend_handles(data: [u8], end: u64, sketch: u32) -> Option<(u16, u64, u64)> {
+    let tail = 82u64
+    let stride = 97u64
+    if end < tail + stride || end > data.len() { return .None }
+    let a = std.bytes.Reader.new(data[end - tail - stride..end - tail])
+    let b = std.bytes.Reader.new(data[end - tail..end])
+    if a.u32_le()? != sketch || b.u32_le()? != sketch || a.u32_le()? != b.u32_le()? { return .None }
+    let tag = std.bytes.load_u16_le(data, end - tail + 8u64)
+    if tag < 0x8001u16 || tag == 0xFFFFu16 { return .None }
+    let joint = point_handle(mut a, tag)?
+    let port = point_handle(mut b, tag)?
+    if port == joint { return .None }
+    .Some((tag, joint, port))
+}
+
+@derive(Copy)
+priv struct BendHandles {
+    point_tag: u16
+    joint: u64
+    port: u64
+    fixed: u64 = 0u64
+    line_tag: u16 = 0u16
+    arc_tag: u16 = 0u16
+    fixed_line: u64 = 0u64
+    measured_line: u64 = 0u64
+    arc: u64 = 0u64
+}
+
+priv fn sketch_path(data: [u8], mut ids: BendHandles, mut bend: SavedBend) -> Option<()> {
+    let at = mfc_class_body(data, b"sgSketch")?
+    let end = mfc_class_body(data, b"sgExtEnt_c")?
+    let line = mfc_class_body(data, b"sgLineHandle")?
+    let arc = mfc_class_body(data, b"sgArcHandle")?
+    if at + 4u64 >= line || line >= arc || arc >= end || end - at > 131072u64 { return .None }
+    let count = std.bytes.load_u32_le(data, at).to_u64()
+    if count > 256u64 || ids.joint >= count || ids.port >= count { return .None }
+    let marker = b"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x00\x0e\x00"
+    let fixed_ports = 0u64
+    let fixed_joins = 0u64
+    let centers = 0u64
+    let external: Option<typeo_core.Vec3> = .None
+    let port_line = 0u16
+    let fixed_line = 0u64
+    let join_arc = 0u64
+    let join_line = 0u64
+    let join_tag = 0u16
+    for i in 0..count {
+        let start = data.find(at, end, marker)
+        if start >= end { return .None }
+        at = start + marker.len()
+        let r = std.bytes.Reader.new(data[at..end])
+        let point = bend_vector(mut r)?.scale(1000.0f64)
+        let kind = r.u16_le()?
+        let links = r.u16_le()?
+        let handle = r.u16_le()?
+        if i == ids.joint {
+            if kind != 0u16 || links != 2u16 || handle < 0x8001u16 || handle == 0xFFFFu16 { return .None }
+            ids.arc_tag = handle
+            ids.arc = handle_index(mut r)?
+            join_tag = r.u16_le()?
+            join_line = handle_index(mut r)?
+            bend.measured_join = point
+        } else if i == ids.port {
+            if kind != 0u16 || links != 1u16 || handle < 0x8001u16 || handle == 0xFFFFu16 { return .None }
+            port_line = handle
+            ids.measured_line = handle_index(mut r)?
+            bend.measured_port = point
+        } else if kind == 0u16 && links == 1u16 && handle == 0u16 {
+            bend.center = point
+            centers += 1u64
+        } else if kind == 0u16 && links == 1u16 && handle == 0xFFFFu16 {
+            if at + r.pos() + 4u64 + b"sgLineHandle".len() != line { return .None }
+            r.skip(4u64 + b"sgLineHandle".len())?
+            fixed_line = handle_index(mut r)?
+            ids.fixed = i
+            bend.fixed_port = point
+            fixed_ports += 1u64
+        } else if kind == 0u16 && links == 2u16 && handle >= 0x8001u16 {
+            ids.line_tag = handle
+            ids.fixed_line = handle_index(mut r)?
+            read_mfc_class(mut r, b"sgArcHandle")?
+            if at + r.pos() != arc { return .None }
+            join_arc = handle_index(mut r)?
+            bend.fixed_join = point
+            fixed_joins += 1u64
+        } else if kind == 8u16 && links == 1u16 && handle == 0u16 {
+            if external.is_some() { return .None }
+            external = .Some(point)
+        } else if handle != 0u16 || !((kind == 0u16 && links == 0u16) || (kind == 13u16 && links == 1u16)
+            || (kind == 2u16 && links == 2u16)) { return .None }
+        at += r.pos()
+    }
+    let .Some(axis_point) = external else { return .None }
+    let direction = bend.measured_join.sub(bend.measured_port).normalize()?
+    if fixed_ports != 1u64 || fixed_joins != 1u64 || centers != 1u64 || data.find(at, end, marker) < end
+        || axis_point.sub(bend.measured_port).cross(direction).norm() > BEND_EPS_MM
+        || fixed_line != ids.fixed_line || join_arc != ids.arc || join_line != ids.measured_line || join_tag != port_line
+        || ids.line_tag != port_line || ids.measured_line == ids.fixed_line || ids.arc_tag == ids.line_tag
+        || ids.point_tag == ids.line_tag || ids.point_tag == ids.arc_tag
+        || ids.measured_line >= 2u64 || ids.fixed_line >= 2u64 || ids.arc >= 2u64 {
+        return .None
+    }
+    .Some(())
+}
+
+pub fn saved_bend(
+    configuration: ConfigInfo, data: [u8], resolved: [u8], keywords: [u8], info: [u8],
+) -> Option<SavedBend> {
+    if !configuration.active || configuration.needs_update != .Some(false) || configuration.source_index.is_some()
+        || data.len() > 2097152u64 || resolved.len() > 2097152u64
+        || keywords.len() > 262144u64 || info.len() > 262144u64 { return .None }
+    let relation = length_relation(data)?
+    let rounding_mm = bend_precision(info)?
+    let doc = parse_xml("swXmlContents/KeyWords", keywords) ?? return .None
+    let config = single_element(doc, "Configuration")?
+    if !has_attribute(config, "id", "${configuration.index}") || !has_attribute(config, "Name", configuration.name) { return .None }
+    let (sketch, id, diameter_mm, wall_mm) = sweep_dimensions(resolved, doc, relation)?
+    let (tag, joint, port) = bend_handles(data, relation.handles_end, id)?
+    let ids = BendHandles { point_tag: tag, joint, port }
+    let bend = SavedBend {
+        lengths: BendLengths {
+            target: "${relation.target}@${relation.sketch}", input: "${relation.input}@${relation.sketch}",
+            cached_input_mm: relation.cached, input_mm: 0.0f64, saved_mm: relation.saved, evaluated_mm: 0.0f64,
+        },
+        fixed_port: typeo_core.VEC3_ZERO, fixed_join: typeo_core.VEC3_ZERO,
+        measured_port: typeo_core.VEC3_ZERO, measured_join: typeo_core.VEC3_ZERO,
+        center: typeo_core.VEC3_ZERO, diameter_mm, wall_mm, rounding_mm,
+    }
+    sketch_path(data, mut ids, mut bend)?
+    let input_mm = constrained_bend_input(data, ids, bend, relation, doc, sketch)?
+    let evaluated_mm = relation.offset + relation.factor * input_mm
+    if !evaluated_mm.is_finite() || evaluated_mm <= BEND_EPS_MM || evaluated_mm > 1.0e6f64 { return .None }
+    bend.lengths.input_mm = input_mm
+    bend.lengths.evaluated_mm = evaluated_mm
+    bend.lengths.corroborated = (evaluated_mm - relation.saved).abs() <= BEND_EPS_MM
+        || (evaluated_mm - relation.wrapper).abs() <= BEND_EPS_MM
+    .Some(move bend)
+}

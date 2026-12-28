@@ -1,0 +1,207 @@
+namespace typeo_export
+
+@derive(Copy)
+priv struct StripPoint {
+    index: u32
+    radial: typeo_core.Vec3
+    radius: f64
+    height: f64
+    angle: f64 = 0.0f64
+    profile: f64 = 0.0f64
+}
+
+priv fn strip_delta(axis: typeo_core.Vec3, a: StripPoint, b: StripPoint) -> f64 {
+    std.f64.atan2(axis.dot(a.radial.cross(b.radial)), a.radial.dot(b.radial))
+}
+
+priv fn strip_chain(points: [StripPoint], start: u64, count: u64, axis: typeo_core.Vec3) -> Option<Vec<StripPoint>> {
+    if count < 2u64 { return .None }
+    let chain: Vec<StripPoint> = []
+    for i in 0..count { chain.push(points[(start + i) % points.len()]) }
+    let d = for i in 1..count {
+        let delta = strip_delta(axis, chain[i - 1u64], chain[i])
+        if delta.abs() > 1.0e-9f64 { break delta }
+    } else { return .None }
+    if d < 0.0f64 { chain.reverse() }
+    .Some(move chain)
+}
+
+priv fn clear_seam(points: [StripPoint], i: u64, axis: typeo_core.Vec3) -> bool {
+    let n = points.len()
+    strip_delta(axis, points[(i + n - 1u64) % n], points[i]).abs() > 1.0e-9f64
+        && strip_delta(axis, points[i], points[(i + 1u64) % n]).abs() > 1.0e-9f64
+}
+
+priv fn strip_rims(
+    points: [StripPoint], ends: [u32], axis: typeo_core.Vec3,
+) -> Option<(Vec<StripPoint>, Vec<StripPoint>)> {
+    let n = points.len()
+    if ends.len() == 2u64 {
+        let split = ends[0].to_u64()
+        let first = points[0u64..split]
+        let start_a = for i in 0..split {
+            if clear_seam(first, i, axis) { break i }
+        } else { return .None }
+        let a = strip_chain(first, start_a, split, axis)?
+        let b = strip_chain(points, split, n - split, axis)?
+        let best = std.f64.PI
+        let start = b.len()
+        for i in 0..b.len() {
+            let d = strip_delta(axis, a[0], b[i]).abs()
+            if d < best && clear_seam(b.view_of(), i, axis) { best = d; start = i }
+        }
+        if start == b.len() { return .None }
+        let aligned: Vec<StripPoint> = []
+        for i in 0..b.len() + 1u64 { aligned.push(b[(start + i) % b.len()]) }
+        let head = a[0]
+        a.push(head)
+        return .Some((move a, move aligned))
+    }
+    if ends.len() != 1u64 { return .None }
+    let sides: Vec<u64> = []
+    let direction = 0.0f64
+    for i in 0..n {
+        let delta = strip_delta(axis, points[i], points[(i + 1u64) % n])
+        if delta.abs() > 1.0e-9f64 { direction = delta }
+    }
+    for i in 0..n {
+        let delta = strip_delta(axis, points[i], points[(i + 1u64) % n])
+        if delta.abs() <= 1.0e-9f64 { continue }
+        if delta * direction < 0.0f64 {
+            let previous = (i + n - 1u64) % n
+            if sides.len() >= 2u64 || strip_delta(axis, points[previous], points[i]).abs() > 1.0e-9f64 { return .None }
+            sides.push(previous)
+        }
+        direction = delta
+    }
+    if sides.len() != 2u64 { return .None }
+    if sides[1] < sides[0] { sides.reverse() }
+    let count = sides[1] - sides[0]
+    let a = strip_chain(points, sides[0] + 1u64, count, axis)?
+    let b = strip_chain(points, sides[1] + 1u64, n - count, axis)?
+    if strip_delta(axis, a[0], b[0]).abs() > 1.0e-9f64 { return .None }
+    .Some((move a, move b))
+}
+
+priv fn unwrap_strip(mut rim: Vec<StripPoint>, axis: typeo_core.Vec3, start: f64, closed: bool) -> Option<f64> {
+    let sweep = 0.0f64
+    rim[0].angle = start
+    for i in 1..rim.len() {
+        let step = strip_delta(axis, rim[i - 1u64], rim[i])
+        if step.abs() < 1.0e-9f64 && rim[i].height != rim[i - 1u64].height { step = 0.0f64 }
+        else if !(step > 0.0f64 && step < std.f64.PI * 0.5f64) { return .None }
+        sweep += step
+        rim[i].angle = start + sweep
+    }
+    if sweep > std.f64.TAU + 1.0e-8f64 || (closed && (sweep - std.f64.TAU).abs() > 1.0e-8f64) { return .None }
+    .Some(sweep)
+}
+
+priv fn strip_turn(a: StripPoint, b: StripPoint, c: StripPoint) -> bool {
+    let u = b.angle - a.angle
+    let v = c.angle - a.angle
+    let cross = u * (c.height - a.height) - v * (b.height - a.height)
+    cross > 1.0e-11f64 * std.f64.max((b.height - a.height).abs(), (c.height - a.height).abs())
+}
+
+priv fn zip_strip(
+    lower: [StripPoint], upper: [StripPoint], same_sense: bool, allowance: f64, mut tri: Vec<u32>,
+    check_height: bool = false,
+) -> bool {
+    let i = 0u64
+    let j = 0u64
+    while i + 1u64 < lower.len() || j + 1u64 < upper.len() {
+        let a = lower[i]
+        let b = upper[j]
+        let can_lower = i + 1u64 < lower.len() && (!check_height || strip_turn(a, lower[i + 1u64], b))
+        let can_upper = j + 1u64 < upper.len() && (!check_height || strip_turn(a, upper[j + 1u64], b))
+        if !can_lower && !can_upper { return false }
+        let advance_lower = !can_upper || (can_lower
+            && (lower[i + 1u64].angle - b.angle).abs() <= (upper[j + 1u64].angle - a.angle).abs())
+        let c = if advance_lower { i += 1u64; lower[i] } else { j += 1u64; upper[j] }
+        let span = std.f64.max(std.f64.max(a.angle, b.angle), c.angle) - std.f64.min(std.f64.min(a.angle, b.angle), c.angle)
+        let r = std.f64.max(std.f64.max(a.radius, b.radius), c.radius)
+        if span >= std.f64.PI || r * (1.0f64 - (0.5f64 * span).cos()) > allowance { return false }
+        tri.push(a.index)
+        tri.push(if same_sense { c.index } else { b.index })
+        tri.push(if same_sense { b.index } else { c.index })
+    }
+    true
+}
+
+priv fn pole_fan(rim: [StripPoint], apex: u32, positive: bool, mut tri: Vec<u32>) {
+    for i in 1..rim.len() {
+        let a = rim[i - 1u64].index
+        let b = rim[i].index
+        tri.push(if positive { a } else { b })
+        tri.push(if positive { b } else { a })
+        tri.push(apex)
+    }
+}
+
+priv fn facet_strip(
+    mut sampled: SampledEdges, mut boundary: FaceBoundary, frame: typeo_core.Axis2Placement3D, radius: f64,
+    slope: f64, same_sense: bool,
+) -> Option<FaceFacets> {
+    let axis = frame.axis.normalize()?
+    if !radius.is_finite() || !slope.is_finite() || !frame.origin.is_finite() { return .None }
+    let points: Vec<StripPoint> = []
+    let normals: Vec<typeo_core.Vec3> = []
+    let pole: Option<u64> = .None
+    for i in 0..boundary.ids.len() {
+        let p = sampled.points[boundary.ids[i].to_u64()].sub(frame.origin)
+        let h = p.dot(axis)
+        let ray = p.sub(axis.scale(h))
+        let r = ray.norm()
+        let expected = radius + slope * h
+        if slope != 0.0f64 && r <= 1.0e-10f64 * radius.abs() && (h + radius / slope).abs() <= 0.05f64 * sampled.error {
+            if pole.is_some() || boundary.ends.len() != 1u64 { return .None }
+            pole = .Some(i)
+            normals.push(if same_sense == (slope < 0.0f64) { axis } else { axis.neg() })
+            continue
+        }
+        if !(expected > 0.0f64) || !r.is_finite() || (r - expected).abs() > 0.1f64 * sampled.error { return .None }
+        let radial = ray.normalize()?
+        let normal = radial.sub(axis.scale(slope)).normalize()?
+        points.push(StripPoint { index: i.to_u32(), radial, radius: r, height: h })
+        normals.push(if same_sense { normal } else { normal.neg() })
+    }
+    let triangles: Vec<u32> = []
+    if slope != 0.0f64 && boundary.ends.len() == 1u64 {
+        let height = points[0].height
+        let ring = for point in points {
+            if (point.height - height).abs() > 0.1f64 * sampled.error { break false }
+        } else { true }
+        let positive = same_sense == (slope < 0.0f64)
+        if pole is .Some(index) {
+            if !ring { return .None }
+            let rim = strip_chain(points.view_of(), index, points.len(), axis)?
+            let _ = unwrap_strip(mut rim, axis, 0.0f64, false)?
+            pole_fan(rim.view_of(), index.to_u32(), positive, mut triangles)
+            return .Some(FaceFacets { normals, triangles })
+        }
+        if ring {
+            let rim = strip_chain(points.view_of(), 0u64, points.len(), axis)?
+            let head = rim[0]
+            rim.push(head)
+            let _ = unwrap_strip(mut rim, axis, 0.0f64, true)?
+            let apex = add_facet_point(mut sampled, mut boundary, frame.origin.sub(axis.scale(radius / slope)))?
+            normals.push(if positive { axis } else { axis.neg() })
+            pole_fan(rim.view_of(), apex, positive, mut triangles)
+            return .Some(FaceFacets { normals, triangles })
+        }
+    }
+    let (a, b) = strip_rims(points.view_of(), boundary.ends.view_of(), axis)?
+    let offset = strip_delta(axis, a[0], b[0])
+    let closed = boundary.ends.len() == 2u64
+    let sa = unwrap_strip(mut a, axis, 0.0f64, closed)?
+    let sb = unwrap_strip(mut b, axis, offset, closed)?
+    if (sa - sb).abs() > 1.0e-8f64 { return .None }
+    let complete = if a[0].height < b[0].height {
+        zip_strip(a.view_of(), b.view_of(), same_sense, 0.85f64 * sampled.error, mut triangles, true)
+    } else {
+        zip_strip(b.view_of(), a.view_of(), same_sense, 0.85f64 * sampled.error, mut triangles, true)
+    }
+    if !complete { return .None }
+    .Some(FaceFacets { normals, triangles })
+}

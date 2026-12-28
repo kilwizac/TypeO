@@ -1,0 +1,90 @@
+namespace typeo
+
+priv fn unstaged_tree(stamp: str) -> str {
+    stamped_tree(stamp).replace("swHidden='YES'", "swHidden='NO'")
+}
+
+priv fn stamped_display_part() -> Vec<u8> {
+    let bytes = std.bytes.Writer.new()
+    bytes.push_bytes(e2e_build_part(["Short"], []))
+    let xml = "<data>$REVISION_CONFIG$REVISION_MODEL</data>"
+    e2e_push_modern_chunk(mut bytes, 3u8, "swXmlContents/Features", std.bytes.of_str(xml))
+    e2e_push_modern_chunk(mut bytes, 3u8, "Contents/DisplayLists", e2e_build_face_tess("Pin.SLDPRT").view_of())
+    bytes.into_vec()
+}
+
+test "mesh recovery requires opt-in and instances the saved referenced configuration, not the active one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(unstaged_tree("37")))?
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("test.stl")
+        assert run_convert(file, .Stl, dest, false, .None, .None) == 1u8
+        let cmd = cli.parse<TypeoCmd>(["convert", "Cell.SLDASM", "--fill-missing", "--strict-mesh", "--to", "stl", "-o", "test.stl"])?
+        assert dispatch_command(move cmd) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("filled 2 missing visible occurrence(s) from 1")
+        let data = std.sys.Fs.read("test.stl")?
+        assert std.bytes.load_u32_le(data.view_of(), 80u64) == 24u32
+        for i in 0..24u64 {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(data.view_of(), 96u64 + 50u64 * i))
+            assert (x >= 49.999f32 && x <= 150.001f32) || (x >= 349.999f32 && x <= 400.001f32)
+        }
+        let sources: Vec<str> = []
+        let .Some(scene) = mesh_for_export(file, ExchangeSelection { fill_missing: true }, false, mut sources)? else {
+            assert false
+            return
+        }
+        assert scene.meshes.len() == 1u64 && scene.total_triangles() == 12u64
+        let placed = 0u64
+        for node in scene.nodes {
+            if node.mesh_indices == [0u32] { placed += 1u64 }
+        }
+        assert placed == 2u64 && sources.len() == 1u64
+    }
+}
+
+test "mesh recovery can reuse a sole stamped display and protects explicit part mappings" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(unstaged_tree("37")))?
+        let part = stamped_display_part()
+        std.sys.Fs.write("real.mtl", part)?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let mapped = ExchangeSelection { no_local: true, fill_missing: true, map_parts: ["Pin.SLDPRT=real.mtl"] }
+        let sources: Vec<str> = []
+        let .Some(scene) = mesh_for_export(file, mapped, false, mut sources)? else { assert false; return }
+        assert scene.meshes.len() == 1u64 && scene.total_triangles() > 0u64
+        assert sources == ["real.mtl"]
+        let combined = std.path.OsPath.from_str("real.mtl")
+        assert run_convert(file, .Glb, combined, false, .None, .None, mapped) == 1u8
+        let obj = std.path.OsPath.from_str("real.obj")
+        assert run_convert(file, .Obj, obj, false, .None, .None, mapped) == 1u8
+        assert !std.sys.Fs.exists("real.obj")?
+        assert std.sys.Fs.read("real.mtl")? == part
+    }
+}
+
+test "mesh recovery refuses invisible, unknown, stale, ambiguous and unmapped sources" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("test.glb")
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        std.sys.Fs.write("test.glb", b"original")?
+        let opt = ExchangeSelection { fill_missing: true }
+        for xml in [
+            stamped_tree("37"), unstaged_tree("42"), unstaged_tree("37").replace("swLastModifiedStamp='37'", ""),
+            unstaged_tree("37").replace("swConfigurationName='Short'", "swConfigurationName='missing'"),
+            unstaged_tree("37").replace("Pin.SLDPRT", "IC~~/Pin.SLDPRT"),
+            unstaged_tree("37").replace("swID='67'", "swID='55'"),
+        ] {
+            std.sys.Fs.write("Cell.SLDASM", exchange_assembly(xml))?
+            assert run_convert(file, .Glb, dest, false, .None, .None, opt) == 1u8
+        }
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(unstaged_tree("37")))?
+        let outside = ExchangeSelection { fill_missing: true, no_local: true }
+        assert run_convert(file, .Glb, dest, false, .None, .None, outside) == 1u8
+        assert run_convert(file, .Step, dest, false, .None, .None, opt) == 2u8
+        let invalid = ExchangeSelection { fill_missing: true, tessellate: .Some(0.01f64) }
+        assert run_convert(file, .Glb, dest, false, .None, .None, invalid) == 2u8
+        assert std.sys.Fs.read("test.glb")?.view_of().eq(b"original")
+    }
+}

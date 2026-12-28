@@ -1,0 +1,98 @@
+namespace typeo_parasolid
+
+priv fn pinched_section_fixture(
+    reversed: bool,
+    ambiguous: bool,
+) -> (typeo_core.BRepModel, Vec<typeo_core.FaceId>) {
+    let m = typeo_core.BRepModel.new(true)
+    let section = m.add_curve_3d(typeo_core.Curve3D.Ellipse {
+        frame: typeo_core.Axis2Placement3D.standard(), semi_major: 5.0f64, semi_minor: 3.0f64,
+    })
+    let surface = m.add_surface(typeo_core.Surface.LinearExtrusion { section, direction: typeo_core.VEC3_Z })
+    let apex = typeo_core.Vec3.new(5.0f64, 0.0f64, 4.0f64)
+    let low = typeo_core.Vec3.new(0.0f64, 3.0f64, 2.0f64)
+    let high = typeo_core.Vec3.new(0.0f64, 3.0f64, 6.0f64)
+    let a = m.add_vertex(typeo_core.Vertex { point: apex })
+    let b = m.add_vertex(typeo_core.Vertex { point: low })
+    let c = m.add_vertex(typeo_core.Vertex { point: high })
+    let ring: Vec<typeo_core.Vec3> = [
+        apex, typeo_core.Vec3.new(4.8f64, 0.84f64, 4.5f64), typeo_core.Vec3.new(4.0f64, 1.8f64, 4.0f64),
+        typeo_core.Vec3.new(4.8f64, 0.84f64, 3.5f64),
+    ]
+    if ambiguous {
+        ring.push(typeo_core.Vec3.new(4.8f64, 0.84f64, 4.5f64))
+        ring.push(typeo_core.Vec3.new(4.8f64, 0.84f64, 3.5f64))
+    }
+    ring.push(apex)
+    let ends = [(a, b), (b, c), (c, a), (a, a)]
+    let paths: Vec<Vec<typeo_core.Vec3>> = [[apex, low], [low, high], [high, apex], ring]
+    let uses: Vec<typeo_core.CoEdge> = []
+    let neighbors: Vec<typeo_core.CoEdge> = []
+    for i in 0..4u64 {
+        let .Some(spline) = build_chord_linear_bspline(paths[i].view_of()) else { return (move m, []) }
+        let cid = m.add_curve_3d(move spline)
+        let curve = m.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: .Some(cid) })
+        let (s, t) = ends[i]
+        let edge = m.add_edge(typeo_core.Edge { curve: .Some(curve), start_vertex: s, end_vertex: t })
+        uses.push(typeo_core.CoEdge { edge, forward: !reversed })
+        neighbors.push(typeo_core.CoEdge { edge, forward: reversed })
+    }
+    if reversed { uses.reverse() } else { neighbors.reverse() }
+    let own = m.add_loop(typeo_core.Loop { coedges: uses })
+    let other = m.add_loop(typeo_core.Loop { coedges: neighbors })
+    let f0 = m.add_face(typeo_core.Face { surface, loops: [own], name: "F1", same_sense: !reversed })
+    let f1 = m.add_face(typeo_core.Face { surface, loops: [other], name: "F2", same_sense: reversed })
+    (move m, [f0, f1])
+}
+
+test "one exact section separates a pinched elliptic extrusion while each edge remains shared" {
+    for reversed in [false, true] {
+        let (m, faces) = pinched_section_fixture(reversed, false)
+        split_pinched_extrusions(mut m, mut faces)
+        assert faces.len() == 3u64 && m.loops.len() == 3u64
+        assert m.vertices.len() == 5u64 && m.edges.len() == 7u64
+        assert m.faces[0].surface == m.faces[2].surface && m.faces[0].same_sense == m.faces[2].same_sense
+        let seam = m.edges[6]
+        let .Some(cid) = seam.curve else { assert false; return }
+        let .Ellipse { frame, semi_major, semi_minor } = m.curves_3d[cid.to_u64()] else { assert false; return }
+        assert semi_major == 5.0f64 && semi_minor == 3.0f64 && !seam.same_sense
+        assert frame.origin == typeo_core.Vec3.new(0.0f64, 0.0f64, 4.0f64)
+        assert m.vertices[seam.start_vertex.to_u64()].point == typeo_core.Vec3.new(0.0f64, 3.0f64, 4.0f64)
+        assert m.vertices[seam.end_vertex.to_u64()].point.dist(typeo_core.Vec3.new(4.0f64, 1.8f64, 4.0f64)) < 1.0e-10f64
+        let forward = Vec.filled(7u64, 0u32)
+        let backward = Vec.filled(7u64, 0u32)
+        for lp in m.loops {
+            let n = lp.coedges.len()
+            for i in 0..n {
+                let use = lp.coedges[i]
+                let next_use = lp.coedges[(i + 1u64) % n]
+                let e = m.edges[use.edge.to_u64()]
+                let next = m.edges[next_use.edge.to_u64()]
+                let end = if use.forward { e.end_vertex } else { e.start_vertex }
+                let start = if next_use.forward { next.start_vertex } else { next.end_vertex }
+                assert end == start
+                if use.forward { forward[use.edge.to_u64()] += 1u32 } else { backward[use.edge.to_u64()] += 1u32 }
+            }
+        }
+        for i in 0..7u64 { assert forward[i] == 1u32 && backward[i] == 1u32 }
+        assert !m.validate().has_errors()
+    }
+}
+
+test "ambiguous crossings and missing opposite uses leave pinched trims untouched" {
+    for ambiguous in [false, true] {
+        let (m, faces) = pinched_section_fixture(false, ambiguous)
+        if !ambiguous { faces = [faces[0]] }
+        split_pinched_extrusions(mut m, mut faces)
+        assert m.vertices.len() == 3u64 && m.edges.len() == 4u64 && m.faces.len() == 2u64
+        assert m.loops[0].coedges.len() == 4u64
+    }
+}
+
+test "an aperture winding the wrong way through a pinch is not split" {
+    let (m, faces) = pinched_section_fixture(false, false)
+    m.loops[0].coedges[3].forward = false
+    m.loops[1].coedges[0].forward = true
+    split_pinched_extrusions(mut m, mut faces)
+    assert faces.len() == 2u64 && m.vertices.len() == 3u64 && m.edges.len() == 4u64
+}

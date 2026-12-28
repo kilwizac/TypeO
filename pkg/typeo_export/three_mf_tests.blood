@@ -1,0 +1,236 @@
+namespace typeo_export
+
+priv fn mf_test_scene() -> typeo_core.SceneIR {
+    let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    let mesh = typeo_core.TriMesh.new("face")
+    for p in [
+        typeo_core.VEC3_ZERO, typeo_core.VEC3_X, typeo_core.VEC3_Y,
+        typeo_core.Vec3.new(1.0f64, -0.0f64, 0.0f64), typeo_core.Vec3.new(1.0f64, 1.0f64, 0.0f64), typeo_core.VEC3_Y,
+    ] {
+        let _ = mesh.push_vertex(p)
+    }
+    mesh.push_triangle(0u32, 1u32, 2u32)
+    mesh.push_triangle(3u32, 4u32, 5u32)
+    let id = scene.add_mesh(move mesh)
+    let root = scene.add_node(typeo_core.SceneNode { name: "plate", mesh_indices: [id] })
+    scene.add_root(root)
+    scene
+}
+
+priv fn mf_test_unpack(data: [u8]) -> str fails { std.compress.deflate.Error, std.Malformed } {
+    let eocd = data.len() - 22u64
+    assert std.bytes.load_u32_le(data, eocd) == 0x06054B50u32
+    assert std.bytes.load_u16_le(data, eocd + 10u64) == 3u16
+    let directory = std.bytes.load_u32_le(data, eocd + 16u64).to_u64()
+    assert directory + std.bytes.load_u32_le(data, eocd + 12u64).to_u64() == eocd
+    let pos = 0u64
+    let entry = directory
+    let xml = ""
+    for name in ["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"] {
+        assert std.bytes.load_u32_le(data, pos) == 0x04034B50u32
+        assert std.bytes.load_u32_le(data, entry) == 0x02014B50u32
+        assert std.bytes.load_u32_le(data, entry + 42u64).to_u64() == pos
+        assert data[pos + 4u64..pos + 30u64].eq(data[entry + 6u64..entry + 32u64])
+        assert std.bytes.load_u16_le(data, pos + 8u64) == 8u16
+        assert std.bytes.load_u16_le(data, pos + 12u64) == 33u16
+        assert std.bytes.load_u16_le(data, pos + 26u64).to_u64() == name.len()
+        let start = pos + 30u64 + name.len()
+        let end = start + std.bytes.load_u32_le(data, pos + 18u64).to_u64()
+        assert data[pos + 30u64..start].eq(name)
+        assert data[entry + 46u64..entry + 46u64 + name.len()].eq(name)
+        let bytes = std.compress.deflate.inflate(data[start..end], std.compress.deflate.Options { max_out: 1_048_576u64 })?
+        assert bytes.len() == std.bytes.load_u32_le(data, pos + 22u64).to_u64()
+        assert typeo_core.crc32_ieee(bytes.view_of()) == std.bytes.load_u32_le(data, pos + 14u64)
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        if name == "[Content_Types].xml" {
+            assert text.contains("application/vnd.openxmlformats-package.relationships+xml")
+            assert text.contains("application/vnd.ms-package.3dmanufacturing-3dmodel+xml")
+        } else if name == "_rels/.rels" {
+            assert text.contains("Target=\"/3D/3dmodel.model\"")
+            assert text.contains("http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel")
+        } else {
+            xml = move text
+        }
+        pos = end
+        entry += 46u64 + name.len()
+    }
+    assert pos == directory && entry == eocd
+    xml
+}
+
+priv fn mf_test_rejects(scene: typeo_core.SceneIR, scale: f64 = 1.0f64) -> bool {
+    try {
+        let _ = export_3mf_surface(scene, scale)?
+        false
+    } catch {
+        typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.EncodeFailed { .. } => true,
+        typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidTopology { .. } => false,
+    }
+}
+
+test "3MF deterministic OPC package uses surface objects and exact-position welding, without healing gaps" {
+    let scene = mf_test_scene()
+    let data = export_3mf_surface(scene, scene.units.to_mm_scale())?
+    assert data == export_3mf_surface(scene, 1000.0f64)?
+    let xml = mf_test_unpack(data.view_of())?
+    assert xml.contains("xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"")
+    assert xml.contains("unit=\"millimeter\"")
+    assert xml.contains("reference only; not printable solids")
+    assert xml.count("<object ") == xml.count("type=\"surface\"")
+    assert xml.count("<vertex ") == 4u64 && xml.count("<triangle ") == 2u64
+    assert xml.contains("<vertex x=\"1000\" y=\"1000\" z=\"0\"/>")
+    assert xml.contains("<triangle v1=\"1\" v2=\"3\" v3=\"2\"/>")
+    assert xml.ends_with("</resources><build><item objectid=\"3\"/></build></model>")
+    scene.meshes[0].positions[10] = 1.0e-18f64
+    let gap = export_3mf_surface(scene, 1.0f64)?
+    assert mf_test_unpack(gap.view_of())?.count("<vertex ") == 5u64
+}
+
+test "3MF preserves instancing, nested transform order, labels and active visibility" {
+    let scene = mf_test_scene()
+    let repeat = scene.add_node(typeo_core.SceneNode {
+        name: "pane & \"clip\" <α>'\t\n",
+        transform: typeo_core.Mat4.translation(typeo_core.Vec3.new(0.5f64, 0.0f64, 1.5f64)),
+        mesh_indices: [0u32],
+    })
+    let hidden = scene.add_node(typeo_core.SceneNode { name: "hidden", hidden: true, children: [repeat] })
+    let suppressed = scene.add_node(typeo_core.SceneNode { name: "suppressed", suppressed: true, mesh_indices: [0u32] })
+    let top = scene.add_node(typeo_core.SceneNode {
+        name: "top",
+        children: [0u32, repeat, hidden, suppressed],
+        transform: typeo_core.Mat4.from_array([
+            0.0f64, -1.0f64, 0.0f64, 1.0f64,
+            1.0f64, 0.0f64, 0.0f64, 2.0f64,
+            0.0f64, 0.0f64, 1.0f64, -3.0f64,
+            0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        ]),
+    })
+    scene.root_nodes = [top]
+    let data = export_3mf_surface(scene, 1000.0f64)?
+    let xml = mf_test_unpack(data.view_of())?
+    assert xml.count("<mesh>") == 1u64 && xml.count("<component objectid=\"2\"") == 2u64
+    assert xml.contains("transform=\"0 1 0 -1 0 0 0 0 1 1000 2000 -3000\"")
+    assert xml.contains("transform=\"1 0 0 0 1 0 0 0 1 500 0 1500\"")
+    assert xml.contains("pane &amp; &quot;clip&quot; &lt;α&gt;&apos;&#9;&#10;")
+    assert !xml.contains("hidden") && !xml.contains("suppressed")
+}
+
+test "3MF mirrored and direct uses retain positions and opposite winding without negative-scale resources" {
+    let scene = mf_test_scene()
+    let reflected = scene.add_node(typeo_core.SceneNode {
+        name: "mirror", children: [0u32], transform: typeo_core.Mat4.scale_xyz(-1.0f64, 1.0f64, 1.0f64),
+    })
+    scene.add_root(reflected)
+    let data = export_3mf_surface(scene, 1.0f64)?
+    let xml = mf_test_unpack(data.view_of())?
+    assert xml.count("<mesh>") == 2u64 && xml.count("<triangle ") == 4u64
+    assert xml.contains("<vertex x=\"-1\" y=\"1\" z=\"0\"/>")
+    assert xml.contains("<triangle v1=\"0\" v2=\"1\" v3=\"2\"/>")
+    assert xml.contains("<triangle v1=\"0\" v2=\"2\" v3=\"1\"/>")
+    assert !xml.contains("transform=")
+}
+
+test "3MF batches adjacent display faces and separates unassigned material runs from sRGB colors" {
+    let scene = mf_test_scene()
+    let mat = scene.add_material(typeo_core.MaterialInfo {
+        name: "A&B",
+        color_rgba: typeo_core.ColorRgba.new(1.0f32, 0.5f32, 0.25f32, 0.5f32),
+    })
+    scene.meshes[0].face_spans = [typeo_core.FaceSpan { start_index: 3u32, index_count: 3u32, material_index: .Some(mat) }]
+    let adjacent = scene.meshes[0].clone()
+    adjacent.face_spans.clear()
+    adjacent.material_index = .Some(mat)
+    let extra = scene.add_mesh(move adjacent)
+    scene.nodes[0].mesh_indices.push(extra)
+    let data = export_3mf_surface(scene, 1.0f64)?
+    let xml = mf_test_unpack(data.view_of())?
+    assert xml.contains("<base name=\"A&amp;B\" displaycolor=\"#FFBC8980\"/>")
+    assert xml.count("<mesh>") == 2u64 && xml.count("<triangle ") == 4u64
+    assert xml.count("pid=\"1\" pindex=\"0\"") == 1u64
+    assert xml.contains("<component objectid=\"2\"/><component objectid=\"3\"/>")
+    scene.meshes[0].face_spans[0].start_index = 1u32
+    assert mf_test_rejects(scene)
+}
+
+test "3MF rejects incomplete, cyclic and invalid scenes instead of quietly omitting occurrences" {
+    let scene = mf_test_scene()
+    scene.nodes[0].children = [0u32]
+    assert mf_test_rejects(scene)
+    scene.nodes[0].children = [2u32]
+    assert mf_test_rejects(scene)
+    let empty = scene.add_node(typeo_core.SceneNode.new("no cache"))
+    scene.nodes[0].children = [empty]
+    assert mf_test_rejects(scene)
+    scene.nodes[0].children.clear()
+    scene.nodes[0].mesh_indices.push(2u32)
+    assert mf_test_rejects(scene)
+    scene.nodes[0].mesh_indices = [0u32]
+    scene.nodes[0].hidden = true
+    assert mf_test_rejects(scene)
+    scene.nodes.clear()
+    scene.root_nodes.clear()
+    let data = export_3mf_surface(scene, 25.4f64)?
+    assert mf_test_unpack(data.view_of())?.contains("x=\"25.4\"")
+}
+
+test "3MF rejects degenerate triangles, invalid indices, nonfinite coordinates and unsafe transforms" {
+    let scene = mf_test_scene()
+    assert mf_test_rejects(scene, 0.0f64) && mf_test_rejects(scene, 1.0e45f64)
+    scene.nodes[0].transform = typeo_core.Mat4.scale_xyz(1.0f64, 0.0f64, 1.0f64)
+    assert mf_test_rejects(scene)
+    scene.nodes[0].transform = typeo_core.Mat4.scale_xyz(1.0e-50f64, 1.0f64, 1.0f64)
+    assert mf_test_rejects(scene)
+    scene.nodes[0].transform = typeo_core.Mat4.identity()
+    scene.nodes[0].transform.m[12] = 0.2f64
+    assert mf_test_rejects(scene)
+    scene.nodes[0].transform = typeo_core.Mat4.identity()
+    scene.meshes[0].indices[1] = 42u32
+    assert mf_test_rejects(scene)
+    scene.meshes[0].indices[1] = 0u32
+    assert mf_test_rejects(scene)
+    scene.meshes[0].indices[1] = 1u32
+    scene.meshes[0].positions[6] = 2.0f64
+    scene.meshes[0].positions[7] = 0.0f64
+    assert mf_test_rejects(scene)
+    scene.meshes[0].positions[4] = 3.0f64
+    scene.meshes[0].positions[6] = 3.0f64
+    scene.meshes[0].positions[7] = 9.0f64
+    assert mf_test_rejects(scene, 0.1f64)
+    scene.meshes[0].positions[7] = 9.000000001f64
+    assert mf_test_rejects(scene)
+    scene.meshes[0].positions[7] = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    assert mf_test_rejects(scene)
+}
+
+test "3MF bounds attribute expansion, invalid XML, traversal depth and cumulative geometry" {
+    let scene = mf_test_scene()
+    scene.nodes[0].name = "bad\x01name"
+    assert mf_test_rejects(scene)
+    scene.nodes[0].name = ""
+    for _ in 0..4097u64 { std.text.push(mut scene.nodes[0].name, "&") }
+    assert mf_test_rejects(scene)
+    scene.nodes[0].name = "plate"
+    let root = 0u32
+    for _ in 0..256u64 { root = scene.add_node(typeo_core.SceneNode { name: "branch", children: [root] }) }
+    scene.root_nodes = [root]
+    assert mf_test_rejects(scene)
+    let out = MfWriter {
+        xml: "", scale: 1.0f64, visited: [],
+        groups: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(MF_SIP_KEY)),
+        triangles: MF_TRIANGLE_LIMIT - 1u64,
+    }
+    let exceeded = try {
+        let _ = mf_write_group(scene, [0u32], "plate", false, mut out)?
+        false
+    } catch {
+        typeo_core.ExportError.EncodeFailed { .. } => true,
+        typeo_core.ExportError.InvalidMesh { .. }
+        | typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidTopology { .. } => false,
+    }
+    assert exceeded
+}

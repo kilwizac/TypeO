@@ -14,6 +14,11 @@ pub struct InspectReport {
     pub mesh_triangle_count: u64
     pub parasolid_blob_count: u64
     pub parasolid_sources: Vec<str>
+    pub parasolid_configurations: Vec<str>
+    pub configuration_details: Vec<typeo_sw.ConfigInfo> = []
+    pub drawing_sheets: Vec<typeo_sw.DrawingSheet> = []
+    pub model_views: Vec<typeo_sw.ModelViewImage> = []
+    pub saved_tables: Vec<typeo_sw.SavedTable> = []
 }
 
 /// JSON report emitted by `typeo streams --json`.
@@ -27,10 +32,18 @@ pub struct StreamListReport {
     pub diagnostics: Vec<typeo_core.Diagnostic>
 }
 
+pub enum BendEvidence {
+    Absent
+    Unverified
+    Candidate { bend: typeo_sw.SavedBend }
+}
+
 /// Pure-Blood bundle of parsed container + document produced from a raw file slice.
 pub struct LoadedSw {
     pub archive: typeo_core.ContainerArchive
     pub doc: typeo_sw.SwDocument
+    pub assembly_bodies: Vec<VerifiedAssemblyBody> = []
+    pub bend: BendEvidence = .Absent
 }
 
 /// Parses raw SOLIDWORKS file bytes through the container + `[MS-OLEPS]` + SW document pipeline,
@@ -48,7 +61,80 @@ pub fn load_sw_from_bytes(
         archive.diagnostics.push(d.clone())
     }
     let doc = typeo_sw.parse_document_with_options(archive, ole_props.view_of(), path_hint, options)
-    LoadedSw { archive: move archive, doc: move doc }
+    if options.need_parasolid { recover_linked_import(bytes, archive, mut doc)? }
+    let assembly_bodies: Vec<VerifiedAssemblyBody> = if filter is .BRep && doc.assembly is .Some(tree)
+        && !tree.body_targets.is_empty() && !doc.diagnostics.has_errors() {
+        verify_assembly_bodies(bytes, tree, mut doc.diagnostics)
+    } else { [] }
+    let bend: BendEvidence = if filter is .BRep { read_saved_bend(bytes, archive, doc) } else { .Absent }
+    LoadedSw { archive: move archive, doc: move doc, assembly_bodies: move assembly_bodies, bend: move bend }
+}
+
+priv fn read_saved_bend(
+    bytes: [u8], archive: typeo_core.ContainerArchive, doc: typeo_sw.SwDocument,
+) -> BendEvidence {
+    if !(doc.meta.file_kind is .Part) || doc.configuration_details.len() != 1u64
+        || doc.diagnostics.has_errors() { return .Absent }
+    let cfg = doc.configuration_details[0]
+    let stem = "Contents/Config-${cfg.index}"
+    let .Some(data) = archive.get_bytes_ci(stem) else { return .Absent }
+    if !typeo_sw.has_bend_records(data) { return .Absent }
+    let .Some(candidate) = verify_saved_bend(bytes, archive, doc, cfg, stem, data) else { return .Unverified }
+    .Candidate { bend: move candidate }
+}
+
+priv fn verify_saved_bend(
+    bytes: [u8], archive: typeo_core.ContainerArchive, doc: typeo_sw.SwDocument,
+    cfg: typeo_sw.ConfigInfo, stem: str, data: [u8],
+) -> Option<typeo_sw.SavedBend> {
+    if doc.parasolid_blobs.len() != 1u64 || doc.parasolid_blobs[0].source_stream != "$stem-Partition"
+        || doc.parasolid_blobs[0].config_name != cfg.name { return .None }
+    let path = "$stem-ResolvedFeatures"
+    let entry = archive.get_entry_ci(path)?
+    if entry.size > 2097152u64 { return .None }
+    let keywords = archive.get_bytes_ci("swXmlContents/KeyWords")?
+    let info = archive.get_bytes_ci("docProps/ISolidWorksInformation.xml")?
+    let extra = typeo_container.open_container_filtered(bytes, .ResolvedImport { slot: cfg.index }) ?? return .None
+    if !extra.diagnostics.is_empty() { return .None }
+    typeo_sw.saved_bend(cfg, data, extra.get_bytes_ci(path)?, keywords, info)
+}
+
+priv fn recover_linked_import(
+    bytes: [u8], archive: typeo_core.ContainerArchive, mut doc: typeo_sw.SwDocument,
+) fails { typeo_core.ContainerError } {
+    if !(doc.meta.file_kind is .Part) || doc.configuration_details.len() != 1u64
+        || doc.parasolid_blobs.len() != 1u64 || doc.diagnostics.has_errors() { return }
+    let cfg = doc.configuration_details[0]
+    let primary = doc.parasolid_blobs[0]
+    if primary.source_stream != "Contents/Config-${cfg.index}-Partition" || primary.config_name != cfg.name { return }
+    let .Some(label) = typeo_sw.linked_import_label(archive, cfg) else { return }
+    let partition = typeo_parasolid.parse_xt(primary.bytes.view_of()) ?? return
+    if !(partition.header.transmit_kind is .Partition) || partition.diagnostics.has_errors() { return }
+    for kind in [typeo_parasolid.NT_ASSEMBLY, typeo_parasolid.NT_BODY, typeo_parasolid.NT_SHELL, typeo_parasolid.NT_FACE, typeo_parasolid.NT_EDGE] {
+        if !partition.nodes_of_type(kind).is_empty() { return }
+    }
+    let limit = typeo_sw.PARASOLID_MAX_OUT - primary.bytes.len()
+    let diag = typeo_core.DiagnosticLog.new()
+    let linked = if archive.get_bytes_ci("Contents/Config-${cfg.index}-ResolvedFeatures") is .Some(_) {
+        typeo_sw.linked_import_blob(archive, cfg, label, limit, mut diag)
+    } else {
+        let extra = typeo_container.open_container_filtered(bytes, .ResolvedImport { slot: cfg.index })?
+        if !extra.diagnostics.is_empty() { return }
+        typeo_sw.linked_import_blob(extra, cfg, label, limit, mut diag)
+    }
+    let .Some(blob) = move linked else { return }
+    if !diag.is_empty() { return }
+    let imported = typeo_parasolid.parse_xt(blob.bytes.view_of()) ?? return
+    if !(imported.header.transmit_kind is .Part) || imported.nodes_of_type(typeo_parasolid.NT_BODY).len() != 1u64 { return }
+    let model = typeo_parasolid.xt_to_brep(imported) ?? return
+    if model.diagnostics.has_errors() || model.bodies.len() != 1u64 || !(model.bodies[0].kind is .Solid)
+        || model.shells.is_empty() || model.faces.is_empty() || model.validate().has_errors() { return }
+    for shell in model.shells { if !shell.closed { return } }
+    let notice = typeo_core.Diagnostic.info("sw.linked_import", "used the saved linked import body because the active partition is empty")
+        .with_stream(blob.source_stream.clone())
+    doc.diagnostics.push(notice.clone())
+    doc.meta.diagnostics.push(move notice)
+    let _ = std.mem.replace(mut doc.parasolid_blobs[0], move blob)
 }
 
 /// Closes a linear [[std.ReadMap]] on scope exit, swallowing expected unmap errors.
@@ -117,42 +203,15 @@ priv fn load_sw_filtered_or_report(
     filter: typeo_container.StreamFilter,
     options: typeo_sw.ParseOptions,
 ) -> Option<LoadedSw> needs { std.sys.Fs, std.sys.Stdio } {
-    let display_path = file.display_safe()
-    let mapped_opt: Option<std.ReadMap> = try {
-        .Some(std.sys.Fs.mmap_ro_os(file)?)
-    } catch {
-        std.sys.IoError { kind, path: err_path } => {
-            if kind is .NotFound | .Denied | .IsDir | .NotDir {
-                std.sys.Stdio.eprintln("typeo ${cmd_name}: io error (${err_path}): ${kind.message()}")
-                return .None
-            }
-            .None
-        },
-    }
-    if move mapped_opt is .Some(mm) {
-        defer close_read_map_quiet(move mm)
-        return try {
-            .Some(load_sw_from_bytes(mm.view_of(), display_path, filter, options)?)
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
-                .None
-            },
-        }
-    }
-    let raw = try {
-        std.sys.Fs.read_os(file)?
+    try {
+        .Some(load_sw_from_path(file, filter, options)?)
     } catch {
         std.sys.IoError { kind, path: err_path } => {
             std.sys.Stdio.eprintln("typeo ${cmd_name}: io error (${err_path}): ${kind.message()}")
-            return .None
+            .None
         },
-    }
-    try {
-        .Some(load_sw_from_bytes(raw.view_of(), display_path, filter, options)?)
-    } catch {
         e => {
-            std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${display_path}): ${std.text.show(e)}")
+            std.sys.Stdio.eprintln("typeo ${cmd_name}: container error (${file.display_safe()}): ${std.text.show(e)}")
             .None
         },
     }
@@ -163,6 +222,8 @@ priv fn load_sw_filtered_or_report(
 /// and releases the mapping before returning.
 pub fn load_sw_from_path(
     path: std.path.OsPath,
+    filter: typeo_container.StreamFilter = typeo_container.StreamFilter.All,
+    options: typeo_sw.ParseOptions = typeo_sw.ParseOptions {},
 ) -> LoadedSw needs { std.sys.Fs } fails { std.sys.IoError, typeo_core.ContainerError } {
     let display_path = path.display_safe()
     let mapped_opt: Option<std.ReadMap> = try {
@@ -177,17 +238,19 @@ pub fn load_sw_from_path(
     }
     if move mapped_opt is .Some(mm) {
         defer close_read_map_quiet(move mm)
-        return load_sw_from_bytes(mm.view_of(), display_path)?
+        return load_sw_from_bytes(mm.view_of(), display_path, filter, options)?
     }
     let raw = std.sys.Fs.read_os(path)?
-    load_sw_from_bytes(raw.view_of(), display_path)?
+    load_sw_from_bytes(raw.view_of(), display_path, filter, options)?
 }
 
 /// Builds an [[InspectReport]] from a parsed [[typeo_sw.SwDocument]].
 pub fn build_inspect_report(file_path: str, doc: typeo_sw.SwDocument) -> InspectReport {
     let sources: Vec<str> = Vec.with_capacity(doc.parasolid_blobs.len())
+    let configs: Vec<str> = Vec.with_capacity(doc.parasolid_blobs.len())
     for blob in doc.parasolid_blobs {
         sources.push(blob.source_stream.clone())
+        configs.push(blob.config_name.clone())
     }
     InspectReport {
         file_path: file_path.clone(),
@@ -199,6 +262,11 @@ pub fn build_inspect_report(file_path: str, doc: typeo_sw.SwDocument) -> Inspect
         mesh_triangle_count: doc.scene.total_triangles(),
         parasolid_blob_count: doc.parasolid_blobs.len(),
         parasolid_sources: move sources,
+        parasolid_configurations: move configs,
+        configuration_details: doc.configuration_details.clone(),
+        drawing_sheets: doc.drawing_sheets.clone(),
+        model_views: doc.model_views.clone(),
+        saved_tables: doc.saved_tables.clone(),
     }
 }
 
@@ -234,36 +302,6 @@ pub fn sanitize_relative_segments(raw_path: str) -> Vec<str> {
     out
 }
 
-/// Joins sanitized stream segments beneath `root_dir`, returning `(parent_dirs, full_path)`.
-priv fn build_safe_dump_path(
-    root_dir: std.path.OsPath,
-    raw_path: str,
-    fallback_idx: u64,
-) -> (Option<str>, std.path.OsPath) {
-    let segs = sanitize_relative_segments(raw_path)
-    if segs.is_empty() {
-        let fname = "stream_${fallback_idx}.bin"
-        return (.None, root_dir.join_str(fname))
-    }
-    let full = root_dir.clone()
-    let parent_rel = std.bytes.Bytes.new()
-    let n = segs.len()
-    for i in 0..n {
-        full.push_str(segs[i])
-        if i + 1u64 < n {
-            if !parent_rel.is_empty() { parent_rel.push_byte('/') }
-            parent_rel.push_str(segs[i])
-        }
-    }
-    if parent_rel.is_empty() {
-        (.None, full)
-    } else {
-        let rel = parent_rel.to_str() ?? ""
-        let parent_dir = root_dir.join_str(rel).to_str_lossy()
-        (.Some(parent_dir), full)
-    }
-}
-
 /// Returns the filename stem of `path` (or `fallback` if absent/empty).
 priv fn path_stem_or(path: std.path.OsPath, fallback: str) -> str {
     if path.file_stem() is .Some(stem_bytes) {
@@ -275,11 +313,28 @@ priv fn path_stem_or(path: std.path.OsPath, fallback: str) -> str {
 
 /// Emits warning and error diagnostics concisely to stderr without polluting stdout.
 priv fn emit_diagnostics_stderr(diag: typeo_core.DiagnosticLog) needs { std.sys.Stdio } {
+    let counts: std.SecureMap<str, u64> = reference_map()
+    for d in diag.entries_view() {
+        if d.severity is .Warning {
+            let count = counts.get_cloned_str(d.code) ?? 0u64
+            counts.insert(d.code.clone(), count + 1u64)
+        }
+    }
     for d in diag.entries_view() {
         if d.severity is .Info { continue }
+        let hidden = 0u64
+        if d.severity is .Warning {
+            let count = counts.get_cloned_str(d.code) ?? 0u64
+            if count == 0u64 { continue }
+            if count > 4u64 {
+                hidden = count - 1u64
+                counts.insert(d.code.clone(), 0u64)
+            }
+        }
         let tag = if d.severity is .Error { "error" } else { "warn" }
         let loc = if d.stream_path is .Some(sp) { " ($sp)" } else { "" }
-        std.sys.Stdio.eprintln("typeo [${tag}] ${d.code}${loc}: ${d.message}")
+        let suffix = if hidden > 0u64 { " (+$hidden more with this code)" } else { "" }
+        std.sys.Stdio.eprintln("typeo [${tag}] ${d.code}${loc}: ${d.message}$suffix")
     }
 }
 
@@ -321,9 +376,51 @@ pub fn format_inspect_human(r: InspectReport) -> str {
     if r.meta.active_configuration is .Some(cfg) {
         out.push_str("Active Config:  $cfg\n")
     }
+    if r.meta.model_stamp is .Some(stamp) { out.push_str("Document stamp: $stamp\n") }
+    if r.meta.display_stamp is .Some(stamp) { out.push_str("Display stamp:  $stamp\n") }
     if !r.meta.configurations.is_empty() {
         let cfgs = std.text.join(r.meta.configurations, ", ")
         out.push_str("Configurations: $cfgs\n")
+    }
+    for cfg in r.configuration_details {
+        if !cfg.active { continue }
+        if cfg.last_modified_stamp is .Some(stamp) { out.push_str("Modified stamp: $stamp\n") }
+        if cfg.needs_update == .Some(true) { out.push_str("Rebuild:        required for saved configuration\n") }
+        if cfg.mass_properties is .Some(m) {
+            out.push_str("Saved mass:     ${m.mass_kg} kg (cached)\n")
+            out.push_str("Saved volume:   ${m.volume_m3} m^3, area: ${m.surface_area_m2} m^2\n")
+            out.push_str("Saved centroid: (${m.cog.x}, ${m.cog.y}, ${m.cog.z}) m\n")
+        }
+    }
+    if !r.saved_tables.is_empty() {
+        out.push_str("Saved tables:   ${r.saved_tables.len()}\n")
+        for table in r.saved_tables {
+            let format = if table.rectangular { "CSV or JSON" } else { "JSON only" }
+            out.push_str("  [${table.index}] ${table.name} (${table.kind}, ${table.row_count} x ${table.column_count}, $format)\n")
+        }
+    }
+    if !r.model_views.is_empty() {
+        out.push_str("Model views:    ${r.model_views.len()} saved PNGs\n")
+        for image in r.model_views {
+            out.push_str("  [${image.index}] ${image.preview.width_px} x ${image.preview.height_px} px, ${image.preview.byte_len} bytes\n")
+        }
+    }
+    if !r.drawing_sheets.is_empty() {
+        out.push_str("Drawing sheets: ${r.drawing_sheets.len()}\n")
+        for sheet in r.drawing_sheets {
+            out.push_str("  - ${sheet.name}")
+            if sheet.active { out.push_str(" (active)") }
+            if sheet.paper is .Some(p) {
+                out.push_str(", ${p.width_m} x ${p.height_m} m, scale ${p.scale_numerator}:${p.scale_denominator}")
+            }
+            if sheet.preview is .Some(png) { out.push_str(", ${png.width_px} x ${png.height_px} px") }
+            out.push_byte('\n')
+            for v in sheet.views {
+                out.push_str("    ${v.name}: ${v.model_file}")
+                if v.configuration is .Some(name) { out.push_str(" [$name]") }
+                out.push_byte('\n')
+            }
+        }
     }
     out.push_str("Streams:        ${r.meta.stream_count}\n")
     if r.meta.has_thumbnail {
@@ -338,8 +435,10 @@ pub fn format_inspect_human(r: InspectReport) -> str {
         out.push_str("Thumbnail:      no\n")
     }
     out.push_str("Materials:      ${r.meta.materials.len()}\n")
-    for m in r.meta.materials {
+    for i in 0..r.meta.materials.len() {
+        let m = r.meta.materials[i]
         out.push_str("  - ${m.name}")
+        if r.meta.active_material_index == .Some(i) { out.push_str(" (active)") }
         if m.density_kg_m3 is .Some(dens) {
             let ds: str = ""
             std.text.push_f64_shortest(mut ds, dens)
@@ -363,8 +462,8 @@ pub fn format_inspect_human(r: InspectReport) -> str {
     out.push_str("BOM:            ${r.bom_item_count} unique part(s), ${r.bom_total_instances} instance(s)\n")
     out.push_str("Meshes:         ${r.mesh_count} mesh(es), ${r.mesh_vertex_count} vertices, ${r.mesh_triangle_count} triangles\n")
     out.push_str("Parasolid XT:   ${r.parasolid_blob_count} blob(s)\n")
-    for src in r.parasolid_sources {
-        out.push_str("  - $src\n")
+    for i in 0..r.parasolid_sources.len() {
+        out.push_str("  - [${r.parasolid_configurations[i]}] ${r.parasolid_sources[i]}\n")
     }
     let warns: u64 = 0u64
     let errs: u64 = 0u64
@@ -376,29 +475,83 @@ pub fn format_inspect_human(r: InspectReport) -> str {
     out.to_str() ?? ""
 }
 
-/// Writes owned `bytes` to `out_path` without copying, ensuring parent directories exist.
-priv fn write_output_vec(out_path: std.path.OsPath, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn same_file(a: std.path.OsPath, b: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let left = std.sys.Fs.stat_follow_os(a) ?? return false
+    let right = std.sys.Fs.stat_follow_os(b) ?? return false
+    if left.file_id() is .Some(id) { return right.file_id() == .Some(id) }
+    a.is_valid_utf8() && b.is_valid_utf8() && std.path.normalize(a.to_str_lossy()) == std.path.normalize(b.to_str_lossy())
+}
+
+priv fn validate_output_target(
+    out_path: std.path.OsPath, input: std.path.OsPath,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if same_file(out_path, input) {
+        fail std.sys.IoError { kind: .Invalid, path: "refusing to overwrite input ${out_path.display_safe()}" }
+    }
+    try {
+        let existing = std.sys.Fs.stat_os(out_path)?
+        if !(existing.kind is .File) {
+            fail std.sys.IoError { kind: .Invalid, path: "not a regular output file: ${out_path.display_safe()}" }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .NotFound) { fail std.sys.IoError { kind, path } }
+        },
+    }
+}
+
+priv fn stage_output(
+    out_path: std.path.OsPath, bytes: [u8], input: std.path.OsPath,
+) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    validate_output_target(out_path, input)?
     if out_path.parent() is .Some(parent_bytes) {
         if parent_bytes.len() > 0u64 {
-            let parent_str = std.text.from_utf8_lossy(parent_bytes)
+            let parent_str = std.text.from_utf8_slice(parent_bytes) ?? ""
             if !parent_str.is_empty() && parent_str != "." {
                 std.sys.Fs.make_dir_all(parent_str)?
             }
         }
     }
-    std.sys.Fs.write_os(out_path, bytes)?
+    let staged = std.sys.AtomicFile.create_os(out_path, 0o600u32)?
+    try {
+        staged.write_all(bytes)?
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+    }
+    move staged
 }
 
-/// Writes `bytes` to `out_path`, ensuring parent directories exist when needed.
-priv fn write_output_bytes(out_path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let b = std.bytes.Bytes.with_capacity(bytes.len())
-    b.push_bytes(bytes)
-    write_output_vec(out_path, b.into_vec())?
+priv fn write_output_bytes(
+    out_path: std.path.OsPath, bytes: [u8], input: std.path.OsPath,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = stage_output(out_path, bytes, input)?
+    std.sys.AtomicFile.commit(move staged)?
+}
+
+priv fn write_obj_pair(
+    input: std.path.OsPath, obj_path: std.path.OsPath, mtl_path: std.path.OsPath, obj: typeo_export.ObjOutput,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let model = stage_output(obj_path, obj.obj, input)?
+    try {
+        let library = stage_output(mtl_path, obj.mtl, input)?
+        std.sys.AtomicFile.commit(move library)?
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move model)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit(move model)?
 }
 
 /// Scales all coordinates, origins, radii, control points, and tolerances in `model` by `factor`.
 pub fn scale_brep_model(mut model: typeo_core.BRepModel, factor: f64) {
     if factor == 1.0f64 || !factor.is_finite() || factor <= 0.0f64 { return }
+    model.vertex_loop_tolerance *= factor
     for v in mut model.vertices {
         v.point = v.point.scale(factor)
         v.tolerance = v.tolerance * factor
@@ -483,14 +636,7 @@ pub fn scale_brep_model(mut model: typeo_core.BRepModel, factor: f64) {
         let _ = std.mem.replace(mut c_slot, move scaled)
     }
     for b in mut model.bodies {
-        let m = b.transform.m
-        let updated: [f64; 16] = [
-            m[0], m[1], m[2], m[3] * factor,
-            m[4], m[5], m[6], m[7] * factor,
-            m[8], m[9], m[10], m[11] * factor,
-            m[12], m[13], m[14], m[15],
-        ]
-        b.transform = typeo_core.Mat4.from_array(updated)
+        b.transform = b.transform.scaled_translation(factor)
     }
 }
 
@@ -508,9 +654,10 @@ pub fn merge_brep_models(mut dst: typeo_core.BRepModel, move src: typeo_core.BRe
 
     let typeo_core.BRepModel {
         bodies, shells, faces, loops, edges, vertices, surfaces, curves_3d, curves_2d,
-        units_mm: _, diagnostics,
+        vertex_loop_tolerance, units_mm: _, diagnostics,
     } = move src
 
+    dst.vertex_loop_tolerance = std.f64.max(dst.vertex_loop_tolerance, vertex_loop_tolerance)
     for v in move vertices { dst.vertices.push(v) }
     for c2 in move curves_2d { dst.curves_2d.push(move c2) }
     for c3 in move curves_3d {
@@ -637,49 +784,90 @@ pub fn active_parasolid_blobs(doc: typeo_sw.SwDocument, mut diag: typeo_core.Dia
     out
 }
 
-/// At or above this shared-vertex fraction, an imported body is an earlier state of a partition body.
+priv fn selected_blobs(
+    doc: typeo_sw.SwDocument,
+    configuration: Option<str>,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Vec<u64> {
+    let .Some(wanted) = configuration else { return active_parasolid_blobs(doc, mut diag) }
+    let indices: Vec<u64> = []
+    let matches = 0u64
+    for name in doc.meta.configurations {
+        if name == wanted { matches += 1u64 }
+    }
+    if matches > 1u64 {
+        diag.error("parasolid.configuration_ambiguous", "several configurations are named '$wanted'")
+        return []
+    }
+    for i in 0..doc.parasolid_blobs.len() {
+        if doc.parasolid_blobs[i].config_name == wanted { indices.push(i) }
+    }
+    if indices.is_empty() {
+        diag.error("parasolid.configuration_missing", "configuration '$wanted' has no saved Parasolid geometry")
+    }
+    indices
+}
+
+/// Shared-vertex fallback for imported bodies without saved directory state.
 priv const SUPERSEDED_OVERLAP: f64 = 0.5f64
 
-/// Decodes the bodies of the active configuration into one combined [[typeo_core.BRepModel]]. An imported
-/// body that later features edited is stored twice, so its original is left out. Fails if any blob
-/// cannot be decoded, because the remaining bodies would not be the whole part.
+/// Decodes the current bodies of the active or explicitly selected configuration into one [[typeo_core.BRepModel]].
+/// Fails if a selected body cannot be decoded, because the remaining bodies would not be the whole part.
 pub fn decode_active_configuration(
     doc: typeo_sw.SwDocument,
     mut diag: typeo_core.DiagnosticLog,
+    configuration: Option<str> = .None,
+) -> typeo_core.BRepModel fails { typeo_core.ParseError } {
+    let indices = selected_blobs(doc, configuration, mut diag)
+    decode_blobs(doc, indices.view_of(), mut diag)?
+}
+
+priv fn decode_blobs(
+    doc: typeo_sw.SwDocument,
+    indices: [u64],
+    mut diag: typeo_core.DiagnosticLog,
 ) -> typeo_core.BRepModel fails { typeo_core.ParseError } {
     let partition = typeo_core.BRepModel.new(true)
-    let imported: Vec<typeo_core.BRepModel> = []
-    let imported_names: Vec<str> = []
-    for i in active_parasolid_blobs(doc, mut diag) {
-        let src_name = doc.parasolid_blobs[i].source_stream.clone()
+    let imported: Vec<(u64, typeo_core.BRepModel)> = []
+    let check_overlap = false
+    for i in indices {
+        let blob = doc.parasolid_blobs[i]
+        if blob.local_body_active is .Some(false) {
+            diag.push(typeo_core.Diagnostic.info(
+                "parasolid.imported_body_inactive", "left out an inactive imported body from the saved configuration",
+            ).with_stream(blob.source_stream.clone()))
+            continue
+        }
         let decoded = try {
-            typeo_parasolid.decode_xt_to_brep(doc.parasolid_blobs[i].bytes.view_of())?
+            typeo_parasolid.decode_xt_to_brep(blob.bytes.view_of())?
         } catch {
             e => {
                 diag.push(
                     typeo_core.Diagnostic.error(
                         "parasolid.decode_failed",
                         "failed to decode Parasolid blob: ${std.text.show(e)}",
-                    ).with_stream(src_name),
+                    ).with_stream(blob.source_stream.clone()),
                 )
                 fail e
             },
         }
-        if typeo_core.str_ends_with_ascii_ci(src_name, "localbodies") {
-            imported.push(move decoded)
-            imported_names.push(move src_name)
+        if typeo_core.str_ends_with_ascii_ci(blob.source_stream, "localbodies") {
+            if blob.local_body_active is .None { check_overlap = true }
+            imported.push((i, move decoded))
         } else {
             merge_brep_models(mut partition, move decoded)
         }
     }
 
     if !imported.is_empty() {
-        let partition_keys = partition.sorted_vertex_keys()
-        let k: u64 = 0u64
-        for body in move imported {
+        let partition_keys = if check_overlap { partition.sorted_vertex_keys() } else { [] }
+        for (i, body) in move imported {
+            if doc.parasolid_blobs[i].local_body_active is .Some(true) {
+                merge_brep_models(mut partition, move body)
+                continue
+            }
             let overlap = body.vertex_overlap_with_keys(partition_keys.view_of())
-            let src_name = imported_names[k].clone()
-            k += 1u64
+            let src_name = doc.parasolid_blobs[i].source_stream.clone()
             if overlap >= SUPERSEDED_OVERLAP {
                 diag.push(
                     typeo_core.Diagnostic.info(
@@ -701,7 +889,7 @@ pub fn decode_active_configuration(
         }
     }
     for d in partition.diagnostics.entries_view() {
-        diag.push(d.clone())
+        diag.push(exact_diagnostic(d))
     }
     partition
 }
@@ -747,22 +935,12 @@ pub fn run_streams(
     let .Some(archive) = load_archive_filtered_or_report("streams", file, filter) else { return 1u8 }
 
     if dump is .Some(dump_dir) {
-        let root_str = dump_dir.to_str_lossy()
-        let dumped: u64 = 0u64
-        try {
-            std.sys.Fs.make_dir_all(root_str)?
-            let entries = archive.entries_view()
-            for i in 0..entries.len() {
-                if !(entries[i].kind is .Stream) { continue }
-                let (parent_opt, dest) = build_safe_dump_path(dump_dir, entries[i].path, i)
-                if parent_opt is .Some(pdir) {
-                    std.sys.Fs.make_dir_all(pdir)?
-                }
-                if archive.payload_at(i) is .Some(data) {
-                    write_output_bytes(dest, data)?
-                    dumped += 1u64
-                }
-            }
+        if archive.diagnostics.has_errors() {
+            emit_diagnostics_stderr(archive.diagnostics)
+            return 1u8
+        }
+        let dumped = try {
+            dump_streams(dump_dir, archive)?
         } catch {
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("typeo streams: dump failed (${path}): ${kind.message()}")
@@ -824,19 +1002,48 @@ pub fn run_streams(
 }
 
 /// Executes `typeo thumb`.
-pub fn run_thumb(file: std.path.OsPath, out_path: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_thumb(
+    file: std.path.OsPath, out_path: std.path.OsPath, sheet: Option<str> = .None, model_view: Option<u32> = .None,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if sheet.is_some() && model_view.is_some() {
+        std.sys.Stdio.eprintln("typeo thumb: --sheet and --model-view are mutually exclusive")
+        return 2u8
+    }
     let .Some(loaded) = load_sw_filtered_or_report(
         "thumb",
         file,
         typeo_container.StreamFilter.Thumbnail,
         typeo_sw.ParseOptions { need_thumbnail: true, need_bom: false, need_parasolid: false, need_scene: false },
     ) else { return 1u8 }
-    let .Some(thumb) = loaded.doc.thumbnail else {
-        std.sys.Stdio.eprintln("typeo thumb: no embedded PreviewPNG or Preview thumbnail found in ${file.display_safe()}")
+    if loaded.doc.diagnostics.has_errors() {
+        emit_diagnostics_stderr(loaded.doc.diagnostics)
         return 1u8
     }
+    let thumb = if model_view is .Some(index) {
+        let .Some(chosen) = typeo_sw.model_view_thumbnail(loaded.archive, loaded.doc.model_views.view_of(), index) else {
+            std.sys.Stdio.eprintln("typeo thumb: no valid saved PNG for model view $index; use inspect to list available views")
+            return 1u8
+        }
+        move chosen
+    } else if sheet is .Some(name) {
+        if !(loaded.doc.meta.file_kind is .Drawing) {
+            std.sys.Stdio.eprintln("typeo thumb: --sheet requires a drawing")
+            return 2u8
+        }
+        let .Some(chosen) = typeo_sw.drawing_thumbnail(loaded.archive, loaded.doc.drawing_sheets.view_of(), sheet) else {
+            std.sys.Stdio.eprintln("typeo thumb: no valid saved PNG for sheet '$name'; use inspect to list sheets")
+            return 1u8
+        }
+        move chosen
+    } else {
+        let .Some(preview) = move loaded.doc.thumbnail else {
+            std.sys.Stdio.eprintln("typeo thumb: no embedded preview found in ${file.display_safe()}")
+            return 1u8
+        }
+        move preview
+    }
     try {
-        write_output_bytes(out_path, thumb.bytes.view_of())?
+        write_output_bytes(out_path, thumb.bytes.view_of(), file)?
     } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("typeo thumb: write failed (${path}): ${kind.message()}")
@@ -852,26 +1059,89 @@ pub fn run_bom(
     file: std.path.OsPath,
     format: BomFormat,
     out_opt: Option<std.path.OsPath>,
+    configuration: Option<str> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(loaded) = load_sw_filtered_or_report(
         "bom",
         file,
         typeo_container.StreamFilter.Bom,
-        typeo_sw.ParseOptions { need_thumbnail: false, need_bom: true, need_parasolid: false, need_scene: false },
+        typeo_sw.ParseOptions {
+            need_thumbnail: false, need_bom: true, need_parasolid: false, need_scene: false,
+            assembly_configuration: configuration.clone(),
+        },
     ) else { return 1u8 }
+    emit_diagnostics_stderr(loaded.doc.diagnostics)
+    if loaded.doc.diagnostics.has_errors() { return 1u8 }
+    if loaded.doc.meta.file_kind is .Assembly && loaded.doc.assembly is .None {
+        std.sys.Stdio.eprintln("typeo bom: no usable saved assembly hierarchy")
+        return 1u8
+    }
+    if loaded.doc.assembly is .Some(tree) && tree.truncated {
+        std.sys.Stdio.eprintln("typeo bom: cannot export an incomplete or cyclic assembly hierarchy")
+        return 1u8
+    }
+    if configuration is .Some(_) && loaded.doc.assembly is .None {
+        std.sys.Stdio.eprintln("typeo bom: --configuration requires a saved assembly tree")
+        return 1u8
+    }
     let text = match format {
         .Json => {
             let j = typeo_export.export_bom_json(loaded.doc.bom)
             "$j\n"
         },
         .Csv => typeo_export.export_bom_csv(loaded.doc.bom),
+        .Tree => {
+            let .Some(tree) = loaded.doc.assembly else {
+                std.sys.Stdio.eprintln("typeo bom: --format tree requires a saved assembly hierarchy")
+                return 1u8
+            }
+            let .Some(report) = tree.occurrence_report() else {
+                std.sys.Stdio.eprintln("typeo bom: cannot export an incomplete or cyclic assembly hierarchy")
+                return 1u8
+            }
+            "${std.json.encode(report)}\n"
+        },
     }
+    write_report("bom", file, out_opt, text)
+}
+
+pub fn run_table(file: std.path.OsPath, index: u32, out: Option<std.path.OsPath>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(archive) = load_archive_filtered_or_report("table", file, .Tables) else { return 1u8 }
+    let diag = archive.diagnostics.clone()
+    let tables = typeo_sw.saved_tables(archive, mut diag)
+    emit_diagnostics_stderr(diag)
+    if diag.has_errors() { return 1u8 }
+    for table in tables {
+        if table.index != index { continue }
+        if !table.rectangular {
+            std.sys.Stdio.eprintln("typeo table: table $index has an irregular layout; use inspect --json for its original cell records")
+            return 1u8
+        }
+        let csv = std.bytes.Bytes.new()
+        for row in table.rows {
+            let cells: Vec<str> = []
+            for cell in row.cells { cells.push(std.text.join(cell.runs, "\n")) }
+            typeo_export.append_csv_row(mut csv, cells.view_of())
+        }
+        let text = csv.to_str() ?? {
+            std.sys.Stdio.eprintln("typeo table: could not encode saved table text as UTF-8")
+            return 1u8
+        }
+        return write_report("table", file, out, text)
+    }
+    std.sys.Stdio.eprintln("typeo table: no saved table at index $index; use inspect to list tables")
+    1u8
+}
+
+priv fn write_report(
+    command: str, file: std.path.OsPath, out_opt: Option<std.path.OsPath>, text: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if out_opt is .Some(out_path) {
         try {
-            write_output_bytes(out_path, std.bytes.of_str(text).view_of())?
+            write_output_bytes(out_path, text, file)?
         } catch {
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("typeo bom: write failed (${path}): ${kind.message()}")
+                std.sys.Stdio.eprintln("typeo $command: write failed (${path}): ${kind.message()}")
                 return 1u8
             },
         }
@@ -880,7 +1150,7 @@ pub fn run_bom(
             std.sys.Stdio.write_out(text)?
         } catch {
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("typeo bom: stdout write failed: ${kind.message()}")
+                std.sys.Stdio.eprintln("typeo $command: stdout write failed: ${kind.message()}")
                 return 1u8
             },
         }
@@ -888,14 +1158,28 @@ pub fn run_bom(
     0u8
 }
 
+priv fn warn_raw_partition(blob: typeo_sw.ExtractedParasolid, mut diag: typeo_core.DiagnosticLog) {
+    let header = typeo_parasolid.parse_xt_header(blob.bytes.view_of()) ?? return
+    if header.transmit_kind is .Partition {
+        diag.warn("parasolid.raw_partition", "the first saved transmit is a modelling partition, not a standalone Parasolid part; use STEP for exchange or --bodies-dir for supported imported bodies")
+    }
+}
+
 /// Executes `typeo extract-xt`.
 pub fn run_extract_xt(
     file: std.path.OsPath,
     out_opt: Option<std.path.OsPath>,
     all_dir_opt: Option<std.path.OsPath>,
+    configuration: Option<str> = .None,
+    binary_only: bool = false,
+    bodies_dir: Option<std.path.OsPath> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if out_opt is .None && all_dir_opt is .None {
-        std.sys.Stdio.eprintln("typeo extract-xt: specify -o <OUT> and/or --all-dir <DIR>")
+    if bodies_dir.is_some() && (out_opt.is_some() || all_dir_opt.is_some()) {
+        std.sys.Stdio.eprintln("typeo extract-xt: use --bodies-dir separately from -o and --all-dir")
+        return 2u8
+    }
+    if out_opt is .None && all_dir_opt is .None && bodies_dir is .None {
+        std.sys.Stdio.eprintln("typeo extract-xt: specify -o <OUT> and/or --all-dir <DIR>, or --bodies-dir <DIR>")
         return 2u8
     }
     let .Some(loaded) = load_sw_filtered_or_report(
@@ -904,45 +1188,162 @@ pub fn run_extract_xt(
         typeo_container.StreamFilter.BRep,
         typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: true, need_scene: false },
     ) else { return 1u8 }
+    let diag = typeo_core.DiagnosticLog.new()
+    for d in loaded.doc.diagnostics.entries_view() {
+        let checked = exact_diagnostic(d)
+        if checked.severity is .Error { diag.push(move checked) }
+    }
+    if diag.has_errors() {
+        emit_diagnostics_stderr(diag)
+        return 1u8
+    }
     if loaded.doc.parasolid_blobs.is_empty() {
         std.sys.Stdio.eprintln("typeo extract-xt: no embedded Parasolid XT blobs found in ${file.display_safe()}")
         return 1u8
     }
+    let selected = if configuration is .None && out_opt is .None && bodies_dir is .None {
+        []
+    } else if configuration is .None {
+        selected_blobs(loaded.doc, loaded.doc.meta.active_configuration, mut diag)
+    } else {
+        selected_blobs(loaded.doc, configuration, mut diag)
+    }
+    if binary_only && !selected.is_empty() && loaded.doc.parasolid_blobs[selected[0]].is_text {
+        diag.error("parasolid.not_binary", "the saved transmit is text; use extract-xt to copy the raw payload")
+    }
+    if out_opt is .Some(_) && selected.len() > 1u64 {
+        diag.warn("parasolid.more_blobs", "writing 1 of ${selected.len()} blobs to the output file; use --all-dir for the rest")
+    }
+    if out_opt.is_some() && !selected.is_empty() { warn_raw_partition(loaded.doc.parasolid_blobs[selected[0]], mut diag) }
+    emit_diagnostics_stderr(diag)
+    if diag.has_errors() || (out_opt is .Some(_) && selected.is_empty()) { return 1u8 }
+    if bodies_dir is .Some(dir) {
+        return extract_body_set(loaded.doc, dir, selected.view_of(), configuration)
+    }
+    let blobs = loaded.doc.parasolid_blobs.view_of()
+    let first_bytes: [u8] = if out_opt.is_some() { blobs[selected[0]].bytes.view_of() } else { b"" }
+    let written = try {
+        write_transmits(file, out_opt, first_bytes, all_dir_opt, blobs, configuration)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
+            return 1u8
+        },
+    }
     if out_opt is .Some(out_path) {
-        let diag = typeo_core.DiagnosticLog.new()
-        let first = active_parasolid_blobs(loaded.doc, mut diag)[0]
-        emit_diagnostics_stderr(diag)
-        let first_bytes = loaded.doc.parasolid_blobs[first].bytes.view_of()
-        try {
-            write_output_bytes(out_path, first_bytes)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
-                return 1u8
-            },
-        }
         std.sys.Stdio.eprintln("typeo extract-xt: wrote ${first_bytes.len()} bytes to ${out_path.display_safe()}")
     }
     if all_dir_opt is .Some(dir_path) {
-        try {
-            std.sys.Fs.make_dir_all(dir_path.to_str_lossy())?
-            for i in 0..loaded.doc.parasolid_blobs.len() {
-                let ext = if loaded.doc.parasolid_blobs[i].is_text { "x_t" } else { "x_b" }
-                let cfg_segs = sanitize_relative_segments(loaded.doc.parasolid_blobs[i].config_name)
-                let cfg_tag = if cfg_segs.is_empty() { "config" } else { cfg_segs[0].clone() }
-                let fname = "${i}_${cfg_tag}.${ext}"
-                let dest = dir_path.join_str(fname)
-                write_output_bytes(dest, loaded.doc.parasolid_blobs[i].bytes.view_of())?
-            }
-        } catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("typeo extract-xt: write failed (${path}): ${kind.message()}")
-                return 1u8
-            },
-        }
-        std.sys.Stdio.eprintln("typeo extract-xt: extracted ${loaded.doc.parasolid_blobs.len()} blob(s) into ${dir_path.display_safe()}")
+        std.sys.Stdio.eprintln("typeo extract-xt: extracted $written blob(s) into ${dir_path.display_safe()}")
     }
     0u8
+}
+
+priv fn mesh_diagnostics_ok(
+    log: typeo_core.DiagnosticLog, strict: bool, surface: bool, allow_empty_strip_cleanup: bool = false,
+) -> bool {
+    if log.has_errors() { return false }
+    if !strict && !surface { return true }
+    for d in log.entries_view() {
+        if !(d.severity is .Warning) { continue }
+        if allow_empty_strip_cleanup && d.code == "sw.tess_zero_area" { continue }
+        if d.code == "sw.bad_transform" || d.code == "sw.comp_tree_xml_invalid" || d.code == "sw.tess_missing_placement"
+            || d.code == "sw.tess_unplaced" || d.code == "sw.tess_missing_component"
+            || d.code == "sw.tess_occurrence_tree_invalid" || d.code == "sw.tess_configuration_mismatch"
+            || d.code == "sw.tess_directory_invalid" || d.code == "sw.tess_chunk_invalid"
+            || d.code == "sw.tess_chunk_missing" || d.code == "sw.tess_face_count"
+            || d.code == "sw.tess_alias_invalid" || d.code == "sw.tess_partial_display"
+            || d.code == "sw.tess_mixed_displays" || d.code == "sw.asm_cycle" { return false }
+        if strict && (d.code.starts_with("sw.tess_") || d.code == "sw.configuration_needs_update" || d.code == "step.saved_part_needs_update"
+            || d.code.starts_with("modern.") || d.code.starts_with("cfb.")) { return false }
+    }
+    true
+}
+
+priv fn refresh_part_mesh(file: std.path.OsPath, meta: typeo_core.DocumentMeta) -> Option<typeo_core.SceneIR> needs { std.sys.Fs } {
+    let .Some(active) = meta.active_configuration else { return .None }
+    let loaded = load_sw_from_path(file, .BRep, exact_options(.None)) ?? return .None
+    if loaded.doc.meta.active_configuration != meta.active_configuration || loaded.doc.meta.model_stamp != meta.model_stamp
+        || loaded.doc.meta.display_stamp != meta.display_stamp { return .None }
+    let part = StepPartReport {
+        reference: path_stem_or(file, "Part"), configuration: .Some(active.clone()),
+        expected_stamp: meta.model_stamp, source: .Some(file.display_safe()),
+    }
+    let diag = typeo_core.DiagnosticLog.new()
+    let budget = MeshFillBudget {}
+    let scene = matching_part_mesh(move loaded.doc, mut part, mut budget, mut diag)?
+    if !mesh_diagnostics_ok(diag, true, true) { return .None }
+    .Some(move scene)
+}
+
+priv fn mesh_for_export(
+    file: std.path.OsPath, selection: ExchangeSelection, surface: bool, mut sources: Vec<str>,
+) -> Option<typeo_core.SceneIR> needs { std.sys.Fs, std.sys.Stdio } fails { typeo_core.ExportError } {
+    if selection.tessellate is .None {
+        let options = typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: false, need_scene: true }
+        let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Scene, options) else { return .None }
+        if selection.fill_missing {
+            let .Some(tree) = loaded.doc.assembly else {
+                std.sys.Stdio.eprintln("typeo convert: --fill-missing requires an assembly with a saved component tree")
+                return .None
+            }
+            let .Some(filled) = fill_assembly_gaps(file, selection, loaded.archive, tree, mut loaded.doc.scene, mut loaded.doc.diagnostics, mut sources) else {
+                emit_diagnostics_stderr(loaded.doc.diagnostics)
+                std.sys.Stdio.eprintln("typeo convert: could not verify all missing assembly meshes; no file was written")
+                return .None
+            }
+            if filled != 0u64 {
+                let log = typeo_core.DiagnosticLog.new()
+                for d in move loaded.doc.diagnostics.entries {
+                    if d.code != "sw.tess_missing_component" && d.code != "sw.no_tessellation" { log.push(move d) }
+                }
+                loaded.doc.diagnostics = move log
+                std.sys.Stdio.eprintln("typeo convert: filled $filled missing visible occurrence(s) from ${sources.len()} revision-matched part configuration(s)")
+            }
+        }
+        emit_diagnostics_stderr(loaded.doc.diagnostics)
+        if !mesh_diagnostics_ok(loaded.doc.diagnostics, selection.strict_mesh, surface) {
+            std.sys.Stdio.eprintln("typeo convert: saved display data failed the requested mesh checks; no file was written")
+            return .None
+        }
+        if !loaded.doc.scene.meshes.is_empty() && loaded.doc.meta.file_kind is .Part && loaded.doc.assembly.is_none()
+            && loaded.doc.meta.model_stamp is .Some(model) && loaded.doc.meta.display_stamp is .Some(display) && model != display {
+            if refresh_part_mesh(file, loaded.doc.meta) is .Some(scene) {
+                std.sys.Stdio.eprintln("typeo convert: replaced mismatched display with ${scene.total_triangles()} triangles from revision-matched saved solids at 0.02 mm deflection")
+                return .Some(move scene)
+            }
+            std.sys.Stdio.eprintln("typeo convert: could not regenerate a verified replacement; retaining the possibly stale saved display")
+        }
+        if !loaded.doc.scene.meshes.is_empty() || selection.strict_mesh || !(loaded.doc.meta.file_kind is .Part)
+            || !mesh_diagnostics_ok(loaded.doc.diagnostics, false, true) {
+            return .Some(move loaded.doc.scene)
+        }
+        std.sys.Stdio.eprintln("typeo convert: no cached part mesh; trying saved solids at 0.02 mm deflection")
+    }
+    let .Some(model) = read_solid_part(file, selection, selection.strict_mesh, surface) else { return .None }
+    let generated = typeo_export.tessellate_solids(model, path_stem_or(file, "Part"), selection.tessellate ?? 0.02f64)?
+    std.sys.Stdio.eprintln("typeo convert: generated ${generated.total_triangles()} triangles from ${model.bodies.len()} saved solid(s)")
+    .Some(move generated)
+}
+
+priv fn read_solid_part(
+    file: std.path.OsPath, selection: ExchangeSelection, strict: bool, surface: bool,
+) -> Option<typeo_core.BRepModel> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(loaded) = load_sw_filtered_or_report("convert", file, .BRep, exact_options(selection.configuration)) else { return .None }
+    let diag = typeo_core.DiagnosticLog.new()
+    for d in loaded.doc.diagnostics.entries_view() { diag.push(exact_diagnostic(d)) }
+    let part = StepPartReport {
+        reference: typeo_sw.path_basename(file.display_safe()), source: .Some(file.display_safe()),
+        configuration: selection.configuration.clone(),
+    }
+    let result = decode_part(loaded.doc, 1.0f64, ExchangeSelection { require_solids: true }, mut part, mut diag, [])
+    emit_diagnostics_stderr(diag)
+    let .Some(model) = move result else { return .None }
+    if !mesh_diagnostics_ok(diag, strict, surface) {
+        std.sys.Stdio.eprintln("typeo convert: saved part failed the requested mesh checks; no file was written")
+        return .None
+    }
+    .Some(move model)
 }
 
 /// Executes `typeo convert`.
@@ -953,202 +1354,131 @@ pub fn run_convert(
     no_yup: bool,
     scale_opt: Option<f64>,
     product_name_opt: Option<str>,
+    selection: ExchangeSelection = ExchangeSelection {},
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if no_yup && !(target is .Glb) {
+        std.sys.Stdio.eprintln("typeo convert: --no-yup requires GLB output")
+        return 2u8
+    }
+    if product_name_opt.is_some() && !(target is .Step | .Ap242 | .Ap214) {
+        std.sys.Stdio.eprintln("typeo convert: --product-name requires STEP output")
+        return 2u8
+    }
+    if scale_opt.is_some() && target is .Xb | .Json {
+        std.sys.Stdio.eprintln("typeo convert: --scale cannot change raw XT or metadata output")
+        return 2u8
+    }
     if scale_opt is .Some(s) {
         if !s.is_finite() || s <= 0.0f64 {
             std.sys.Stdio.eprintln("typeo convert: --scale must be a positive finite number")
             return 2u8
         }
     }
-    let (filter, parse_opts): (typeo_container.StreamFilter, typeo_sw.ParseOptions) = match target {
-        .Step | .Ap242 | .Ap214 | .Xb => (
-            typeo_container.StreamFilter.BRep,
-            typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: true, need_scene: false },
-        ),
-        .Glb | .Stl | .Obj => (
-            typeo_container.StreamFilter.Scene,
-            typeo_sw.ParseOptions { need_thumbnail: false, need_bom: false, need_parasolid: false, need_scene: true },
-        ),
-        .Json => (
-            typeo_container.StreamFilter.Inspect,
-            typeo_sw.ParseOptions {},
-        ),
+    let mesh_output = target is .Glb | .Obj | .Stl | .ThreeMf | .ThreeMfModel
+    if selection.strict_mesh && !mesh_output {
+        std.sys.Stdio.eprintln("typeo convert: --strict-mesh requires mesh output")
+        return 2u8
     }
-    let .Some(loaded) = load_sw_filtered_or_report("convert", file, filter, parse_opts) else { return 1u8 }
-
-    let diag = typeo_core.DiagnosticLog.new()
-    for d in loaded.doc.diagnostics.entries_view() {
-        diag.push(d.clone())
+    if selection.tessellate is .Some(mm) {
+        if !mesh_output || !mm.is_finite() || mm < 1.0e-6f64 || mm > 1000.0f64 {
+            std.sys.Stdio.eprintln("typeo convert: --tessellate requires a deflection in [0.000001, 1000] mm and mesh output")
+            return 2u8
+        }
     }
-
-    match target {
-        .Step | .Ap242 | .Ap214 => {
-            if loaded.doc.parasolid_blobs.is_empty() {
-                emit_diagnostics_stderr(diag)
-                std.sys.Stdio.eprintln("typeo convert: no embedded Parasolid B-Rep data found in ${file.display_safe()}")
-                return 1u8
-            }
-            let model = try {
-                decode_active_configuration(loaded.doc, mut diag)?
-            } catch {
-                e => {
-                    emit_diagnostics_stderr(diag)
-                    std.sys.Stdio.eprintln("typeo convert: some geometry could not be decoded, so no file was written: ${std.text.show(e)}")
-                    return 1u8
-                },
-            }
-            if model.bodies.is_empty() {
-                emit_diagnostics_stderr(diag)
-                std.sys.Stdio.eprintln("typeo convert: decoded Parasolid stream(s) contained no exportable B-Rep bodies")
-                return 1u8
-            }
-            if scale_opt is .Some(sf) {
-                scale_brep_model(mut model, sf)
-            }
-            let schema = if target is .Ap214 { typeo_export.StepSchema.Ap214 } else { typeo_export.StepSchema.Ap242 }
-            let pname = match product_name_opt {
-                .Some(n) => n.clone(),
-                .None => path_stem_or(file, "TypeO_Model"),
-            }
-            let opts = typeo_export.StepOptions { schema, product_name: pname }
-            let step_text = try {
-                typeo_export.export_step(model, opts)?
-            } catch {
-                e => {
-                    emit_diagnostics_stderr(diag)
-                    std.sys.Stdio.eprintln("typeo convert: STEP export failed: ${std.text.show(e)}")
-                    return 1u8
-                },
-            }
-            emit_diagnostics_stderr(diag)
-            try {
-                write_output_bytes(out_path, std.bytes.of_str(step_text).view_of())?
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
-                    return 1u8
-                },
-            }
-            0u8
+    if selection.fill_missing && (!(target is .Glb | .Obj | .Stl | .ThreeMf) || selection.tessellate.is_some()) {
+        std.sys.Stdio.eprintln("typeo convert: --fill-missing requires assembly mesh output without --tessellate")
+        return 2u8
+    }
+    if !(target is .Step | .Ap242 | .Ap214) {
+        if selection.require_solids || selection.prefer_solids || selection.match_revisions || selection.resolve_bends || selection.max_source_tolerance.is_some() {
+            std.sys.Stdio.eprintln("typeo convert: --match-revisions, --resolve-bends, --prefer-solids, --require-solids and --max-source-tolerance require STEP output")
+            return 2u8
+        }
+        if !selection.fill_missing && (selection.no_local || !selection.search_dirs.is_empty() || !selection.map_parts.is_empty()) {
+            std.sys.Stdio.eprintln("typeo convert: part resolution requires STEP output or --fill-missing")
+            return 2u8
+        }
+        if selection.configuration is .Some(_) && !(target is .Xb | .ThreeMfModel) && selection.tessellate is .None {
+            std.sys.Stdio.eprintln("typeo convert: --configuration requires STEP, x_b, 3mf-model or --tessellate")
+            return 2u8
+        }
+    }
+    try {
+        match target {
+            .Step | .Ap242 | .Ap214 => {
+                let schema = if target is .Ap214 { typeo_export.StepSchema.Ap214 } else { typeo_export.StepSchema.Ap242 }
+                let product_name = if product_name_opt is .Some(name) { name.clone() } else { path_stem_or(file, "TypeO_Model") }
+                let opts = typeo_export.StepOptions { schema, product_name }
+                return run_step(file, .Some(out_path.clone()), selection, opts, scale_opt ?? 1.0f64, false)
+            },
+            .Xb => return run_extract_xt(file, .Some(out_path.clone()), .None, selection.configuration, true),
+            .ThreeMfModel => {
+                let .Some(model) = read_solid_part(file, selection, true, true) else { return 1u8 }
+                let package = typeo_export.export_3mf_model(
+                    model, path_stem_or(file, "Part"), selection.tessellate ?? 0.02f64, scale_opt ?? 1000.0f64,
+                )?
+                write_output_bytes(out_path, package.view_of(), file)?
+                std.sys.Stdio.eprintln("typeo convert: wrote ${model.bodies.len()} regenerated 3MF solid(s); check for overlaps, self-intersections and printability separately")
+            },
+            .Json => {
+                let .Some(loaded) = load_sw_filtered_or_report("convert", file, .Inspect, typeo_sw.ParseOptions {}) else { return 1u8 }
+                emit_diagnostics_stderr(loaded.doc.diagnostics)
+                let raw = std.json.encode(build_inspect_report(file.display_safe(), loaded.doc))
+                let pretty = std.json.format_pretty(raw) ?? raw
+                write_output_bytes(out_path, "$pretty\n", file)?
+            },
+            .Glb | .Stl | .Obj | .ThreeMf => {
+                let sources: Vec<str> = []
+                let .Some(scene) = mesh_for_export(file, selection, target is .ThreeMf, mut sources)? else { return 1u8 }
+                let mtl_path = out_path.with_extension_str("mtl") ?? std.path.OsPath.from_str("${out_path.to_str_lossy()}.mtl")
+                for path in sources {
+                    let source = std.path.OsPath.from_str(path)
+                    if same_file(out_path, source) || (target is .Obj && same_file(mtl_path, source)) {
+                        std.sys.Stdio.eprintln("typeo convert: refusing to replace referenced part '$path'")
+                        return 1u8
+                    }
+                }
+                if target is .Glb {
+                    let opts = typeo_export.GlbOptions {
+                        convert_sw_zup_to_yup: !no_yup,
+                        unit_scale: scale_opt ?? scene.units.to_meters_scale(),
+                    }
+                    let glb = typeo_export.export_glb(scene, opts)?
+                    write_output_bytes(out_path, glb.view_of(), file)?
+                } else if target is .Stl {
+                    let unit_scale = scale_opt ?? scene.units.to_mm_scale()
+                    let stl = typeo_export.export_stl_binary(scene, unit_scale)?
+                    write_output_bytes(out_path, stl.view_of(), file)?
+                } else if target is .ThreeMf {
+                    std.sys.Stdio.eprintln("typeo convert: 3MF reference surfaces only, not printable solids. Meshes may have open edges or overlapping components.")
+                    let package = typeo_export.export_3mf_surface(scene, scale_opt ?? scene.units.to_mm_scale())?
+                    write_output_bytes(out_path, package.view_of(), file)?
+                } else {
+                    let unit_scale = scale_opt ?? scene.units.to_mm_scale()
+                    if same_file(out_path, mtl_path) || same_file(file, mtl_path)
+                        || typeo_core.str_eq_ascii_ci(out_path.to_str_lossy(), mtl_path.to_str_lossy()) {
+                        std.sys.Stdio.eprintln("typeo convert: MTL output would overwrite the OBJ or input file")
+                        return 1u8
+                    }
+                    let .Some(name) = mtl_path.file_name() else { return 1u8 }
+                    let basename = std.text.from_utf8_slice(name) ?? {
+                        std.sys.Stdio.eprintln("typeo convert: OBJ material library name must be UTF-8")
+                        return 1u8
+                    }
+                    let obj = typeo_export.export_obj(scene, basename, unit_scale)?
+                    write_obj_pair(file, out_path, mtl_path, obj)?
+                }
+            },
+        }
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("typeo convert: write failed ($path): ${kind.message()}")
+            1u8
         },
-        .Glb => {
-            let unit_scale = scale_opt ?? loaded.doc.scene.units.to_meters_scale()
-            let opts = typeo_export.GlbOptions {
-                convert_sw_zup_to_yup: !no_yup,
-                unit_scale,
-            }
-            let glb = try {
-                typeo_export.export_glb(loaded.doc.scene, opts)?
-            } catch {
-                e => {
-                    emit_diagnostics_stderr(diag)
-                    std.sys.Stdio.eprintln("typeo convert: GLB export failed: ${std.text.show(e)}")
-                    return 1u8
-                },
-            }
-            emit_diagnostics_stderr(diag)
-            try {
-                write_output_vec(out_path, move glb)?
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
-                    return 1u8
-                },
-            }
-            0u8
-        },
-        .Stl => {
-            let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
-            let stl = try {
-                typeo_export.export_stl_binary(loaded.doc.scene, unit_scale)?
-            } catch {
-                e => {
-                    emit_diagnostics_stderr(diag)
-                    std.sys.Stdio.eprintln("typeo convert: STL export failed: ${std.text.show(e)}")
-                    return 1u8
-                },
-            }
-            emit_diagnostics_stderr(diag)
-            try {
-                write_output_vec(out_path, move stl)?
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
-                    return 1u8
-                },
-            }
-            0u8
-        },
-        .Obj => {
-            let unit_scale = scale_opt ?? loaded.doc.scene.units.to_mm_scale()
-            let mtl_path = out_path.with_extension_str("mtl") ?? std.path.OsPath.from_str("${out_path.to_str_lossy()}.mtl")
-            let mtl_basename = if mtl_path.file_name() is .Some(fn_bytes) {
-                let s = std.text.from_utf8_lossy(fn_bytes)
-                if s.is_empty() { "materials.mtl" } else { s }
-            } else {
-                "materials.mtl"
-            }
-            let obj_out = try {
-                typeo_export.export_obj(loaded.doc.scene, mtl_basename, unit_scale)?
-            } catch {
-                e => {
-                    emit_diagnostics_stderr(diag)
-                    std.sys.Stdio.eprintln("typeo convert: OBJ export failed: ${std.text.show(e)}")
-                    return 1u8
-                },
-            }
-            emit_diagnostics_stderr(diag)
-            try {
-                write_output_bytes(out_path, std.bytes.of_str(obj_out.obj).view_of())?
-                write_output_bytes(mtl_path, std.bytes.of_str(obj_out.mtl).view_of())?
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
-                    return 1u8
-                },
-            }
-            0u8
-        },
-        .Xb => {
-            if loaded.doc.parasolid_blobs.is_empty() {
-                emit_diagnostics_stderr(diag)
-                std.sys.Stdio.eprintln("typeo convert: no embedded Parasolid XT blob found in ${file.display_safe()}")
-                return 1u8
-            }
-            let active = active_parasolid_blobs(loaded.doc, mut diag)
-            if active.len() > 1u64 {
-                diag.push(
-                    typeo_core.Diagnostic.warn(
-                        "parasolid.more_blobs",
-                        "wrote 1 of ${active.len()} blobs of this configuration; use extract-xt --all-dir for the rest",
-                    ),
-                )
-            }
-            emit_diagnostics_stderr(diag)
-            try {
-                write_output_bytes(out_path, loaded.doc.parasolid_blobs[active[0]].bytes.view_of())?
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
-                    return 1u8
-                },
-            }
-            0u8
-        },
-        .Json => {
-            let report = build_inspect_report(file.display_safe(), loaded.doc)
-            let raw = std.json.encode(report)
-            let pretty = std.json.format_pretty(raw) ?? raw
-            emit_diagnostics_stderr(diag)
-            try {
-                write_output_bytes(out_path, std.bytes.of_str("$pretty\n").view_of())?
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    std.sys.Stdio.eprintln("typeo convert: write failed (${path}): ${kind.message()}")
-                    return 1u8
-                },
-            }
-            0u8
+        e => {
+            std.sys.Stdio.eprintln("typeo convert: ${std.text.show(target)} export failed: ${std.text.show(e)}")
+            1u8
         },
     }
 }
@@ -1158,11 +1488,18 @@ pub fn dispatch_command(move cmd: TypeoCmd) -> u8 needs { std.sys.Fs, std.sys.St
     match move cmd {
         .Inspect { file, json } => run_inspect(file.path, json),
         .Streams { file, json, dump } => run_streams(file.path, json, dump),
-        .Thumb { file, out } => run_thumb(file.path, out),
-        .Bom { file, format, out } => run_bom(file.path, format, out),
-        .ExtractXt { file, out, all_dir } => run_extract_xt(file.path, out, all_dir),
-        .Convert { file, to, out, no_yup, scale, product_name } => {
-            run_convert(file.path, to, out, no_yup, scale, product_name)
+        .Thumb { file, out, sheet, model_view } => run_thumb(file.path, out, sheet, model_view),
+        .Bom { file, format, out, configuration } => run_bom(file.path, format, out, configuration),
+        .Table { file, index, out } => run_table(file.path, index, out),
+        .ExtractXt { file, out, all_dir, configuration, bodies_dir } => run_extract_xt(file.path, out, all_dir, configuration, false, bodies_dir),
+        .Check { file, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance, json } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance }
+            let opts = typeo_export.StepOptions { schema: .Ap242, product_name: path_stem_or(file.path, "TypeO_Model") }
+            run_step(file.path, .None, selection, opts, 1.0f64, json)
+        },
+        .Convert { file, to, out, no_yup, scale, product_name, configuration, search_dir, map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance, strict_mesh, tessellate, fill_missing } => {
+            let selection = ExchangeSelection { configuration, search_dirs: search_dir, map_parts: map_part, no_local, prefer_solids, require_solids, match_revisions, resolve_bends, max_source_tolerance, strict_mesh, tessellate, fill_missing }
+            run_convert(file.path, to, out, no_yup, scale, product_name, selection)
         },
     }
 }

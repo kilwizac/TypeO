@@ -1,0 +1,51 @@
+namespace typeo
+
+priv fn display_string(mut w: std.bytes.Writer, text: str) {
+    let chars = std.utf16.utf8_to_utf16(text)
+    w.push_bytes(b"\xFF\xFE\xFF")
+    w.push_u8(chars.len().to_u8())
+    for c in chars { w.push_u16_le(c) }
+}
+
+priv fn wrong_display() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"\xFF\xFF\x01\x00\x17\x00uoTempAssemblySHDData_c")
+    display_string(mut w, "Holder-1@Cell/Pin-4@Holder")
+    w.push_bytes([0u8; 25])
+    w.push_u64_le(1.0f64.to_bits())
+    w.push_bytes([0u8; 83])
+    display_string(mut w, "Long")
+    w.push_u32_le(0u32)
+    w.push_u32_le(42u32)
+    w.push_u32_le(0u32)
+    display_string(mut w, "Pin")
+    display_string(mut w, "Pin.SLDPRT")
+    w.push_bytes([0u8; 48])
+    w.push_u32_le(61u32)
+    w.push_bytes(e2e_build_face_tess("Pin.SLDPRT").view_of())
+    w.into_vec()
+}
+
+test "a mismatched display can only become a reference surface after exact replacement" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let assembly = exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(unstaged_tree("37"))),
+            ("Contents/DisplayLists", wrong_display()),
+        ])
+        std.sys.Fs.write("Cell.SLDASM", assembly)?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("test.3mf")
+        assert run_convert(file, .ThreeMf, dest, false, .None, .None) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.tess_configuration_mismatch")
+        let opt = ExchangeSelection { fill_missing: true }
+        assert run_convert(file, .ThreeMf, dest, false, .None, .None, opt) == 1u8
+        assert !std.sys.Fs.exists("test.3mf")?
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        let strict = ExchangeSelection { fill_missing: true, strict_mesh: true }
+        assert run_convert(file, .ThreeMf, dest, false, .None, .None, strict) == 1u8
+        assert !std.sys.Fs.exists("test.3mf")?
+        assert run_convert(file, .ThreeMf, dest, false, .None, .None, opt) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sw.tess_replaced_configuration")
+        assert std.sys.Fs.exists("test.3mf")?
+    }
+}

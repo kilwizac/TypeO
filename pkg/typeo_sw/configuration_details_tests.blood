@@ -1,0 +1,65 @@
+namespace typeo_sw
+
+test "header slots select the right cached properties and exclude deleted configuration streams" {
+    let archive = typeo_core.ContainerArchive.new(.ModernSw)
+    archive.add_stream("Contents/CMgrHdr2", build_config_headers(2u16), false)
+    archive.add_stream("Contents/Config-0-Partition", b"PS\x00\x00\x00unmachined", false)
+    archive.add_stream("Contents/Config-3-Partition", b"PS\x00\x00\x00removed", false)
+    archive.add_stream("Contents/Config-4-Partition", b"PS\x00\x00\x00machined", false)
+    archive.add_stream("docProps/Config-3-Properties.xml", b"<Properties><property name='Obsolete'>X</property></Properties>", false)
+    archive.add_stream("docProps/Config-4-Properties.xml", b"<Properties><property name='Stock'>A</property><property name='stock'>B</property></Properties>", false)
+    let info = "<Properties><property name='SW-MassProp-Config-4'>0.1,0.2,0.3,1e-5,2e-4,0.45,1,2,3,4,5,6,1,0</property><property name='SW-MassProp-Config-0'>1 2 3 4 5 6 7 8 9 10 11 12</property><property name='SW_UnitsMassProp'>0 0 0 0 0 0 0 0 0 0 0 0</property></Properties>"
+    archive.add_stream("docProps/ISolidWorksInformation.xml", std.bytes.of_str(info), false)
+    let features = "<swSolidWorks><swConfigurationList><swConfiguration swID='0' swName='Default' swConfigurationNeedsUpdate='YES'/><swConfiguration swID='4' swName='Länge 50' swConfigurationNeedsUpdate='NO'/></swConfigurationList></swSolidWorks>"
+    archive.add_stream("swXmlContents/Features", std.bytes.of_str(features), false)
+    let doc = parse_document(archive, [], "Bracket.SLDPRT")
+    assert doc.meta.active_configuration == .Some("Länge 50")
+    assert doc.meta.configurations.len() == 2u64 && doc.parasolid_blobs.len() == 2u64
+    assert doc.meta.custom_properties.len() == 1u64 && doc.meta.custom_properties[0].value.display_text() == "B"
+    let def = doc.configuration_details[0]
+    let active = doc.configuration_details[1]
+    assert !def.active && def.needs_update == .Some(true) && def.index == 0u32
+    assert active.active && active.needs_update == .Some(false) && active.index == 4u32
+    assert active.parasolid_blob_count == 1u64 && def.parasolid_blob_count == 1u64
+    let .Some(m) = active.mass_properties else { assert false; return }
+    assert m.cog.x == 0.1f64 && m.volume_m3 == 1.0e-5f64 && m.mass_kg == 0.45f64 && m.iyz == 6.0f64
+    let .Some(other) = def.mass_properties else { assert false; return }
+    assert other.mass_kg == 6.0f64
+}
+
+test "ambiguous and malformed caches do not bleed between configurations" {
+    let a = typeo_core.ContainerArchive.new(.ModernSw)
+    a.add_stream("Contents/CMgrHdr2", build_config_headers(2u16), false)
+    let xml = "<Properties><property name='SW-MassProperties'>0 1 2 3 4 5 6 7 8 9 10 11</property><property name='SW-MassProp-Config-4'>0 1 bad 2 3 4 5 6 7 8 9 10 11</property><property name='SW-MassProp-Config-0'>0 1 2 3 4 5 6 7 8 9 10 11</property><property name='SW-MassProp-Config-0'>0 1 2 3 4 5 6 7 8 9 10 12</property></Properties>"
+    a.add_stream("docProps/ISolidWorksInformation.xml", std.bytes.of_str(xml), false)
+    let doc = parse_document(a, [], "Spacer.SLDPRT")
+    assert doc.configuration_details.len() == 2u64
+    for c in doc.configuration_details {
+        assert c.mass_properties is .None && c.needs_update is .None && c.parasolid_blob_count == 0u64
+    }
+    assert parse_cached_mass("1 2 3 -4 5 6 7 8 9 10 11 12") is .None
+    assert parse_cached_mass("1 2 3 4 5 NaN 7 8 9 10 11 12") is .None
+}
+
+test "a drawing does not invent a part configuration from document properties" {
+    let a = typeo_core.ContainerArchive.new(.ModernSw)
+    a.add_stream("docProps/ISolidWorksInformation.xml", b"<Properties><property name='SW-Configuration Name'>Monday, May 18</property></Properties>", false)
+    let doc = parse_document(a, [], "Sheet.SLDDRW")
+    assert doc.meta.configurations.is_empty() && doc.meta.active_configuration is .None
+    assert doc.configuration_details.is_empty()
+}
+
+test "duplicate configuration records cannot certify a current body but retain a known rebuild requirement" {
+    let a = typeo_core.ContainerArchive.new(.ModernSw)
+    a.add_stream("Contents/CMgrHdr2", build_config_headers(2u16), false)
+    let plain = "<swConfiguration swID='0' swName='Default' swConfigurationNeedsUpdate='NO'/>"
+    let current = "<swConfiguration swID='4' swName='Länge 50' swConfigurationNeedsUpdate='NO'/>"
+    let stale = current.replace("'NO'", "'YES'")
+    for rows in ["$current$stale", "$stale$current"] {
+        let xml = "<swSolidWorks>$plain$plain$rows</swSolidWorks>"
+        a.add_stream("swXmlContents/Features", std.bytes.of_str(xml), false)
+        let doc = parse_document(a, [], "Box.SLDPRT")
+        assert doc.configuration_details[0].needs_update is .None
+        assert doc.configuration_details[1].needs_update == .Some(true)
+    }
+}

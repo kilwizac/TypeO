@@ -1,0 +1,59 @@
+namespace typeo_export
+
+priv fn mf_zip_part(
+    mut body: std.bytes.Writer,
+    mut directory: std.bytes.Writer,
+    name: str,
+    data: [u8],
+) fails { typeo_core.ExportError } {
+    let packed = std.compress.deflate.deflate(data)
+    if packed.len() > MF_XML_LIMIT + 1024u64 * 1024u64 {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF compressed part exceeds the size limit" }
+    }
+    let offset = body.len()
+    let header = std.bytes.Writer.with_capacity(26u64)
+    header.push_u16_le(20u16)
+    header.push_u16_le(0u16)
+    header.push_u16_le(8u16)
+    header.push_u16_le(0u16)
+    header.push_u16_le(33u16)
+    header.push_u32_le(typeo_core.crc32_ieee(data))
+    header.push_u32_le(packed.len().to_u32())
+    header.push_u32_le(data.len().to_u32())
+    header.push_u16_le(name.len().to_u16())
+    header.push_u16_le(0u16)
+    body.push_u32_le(0x04034B50u32)
+    body.push_bytes(header.view_of())
+    body.push_bytes(name)
+    body.push_bytes(packed.view_of())
+    directory.push_u32_le(0x02014B50u32)
+    directory.push_u16_le(20u16)
+    directory.push_bytes(header.view_of())
+    directory.push_u16_le(0u16)
+    directory.push_u16_le(0u16)
+    directory.push_u16_le(0u16)
+    directory.push_u32_le(0u32)
+    directory.push_u32_le(offset.to_u32())
+    directory.push_bytes(name)
+}
+
+priv fn mf_package(model: str) -> Vec<u8> fails { typeo_core.ExportError } {
+    let body = std.bytes.Writer.new()
+    let directory = std.bytes.Writer.new()
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>"
+    let rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel-1\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>"
+    mf_zip_part(mut body, mut directory, "[Content_Types].xml", types)?
+    mf_zip_part(mut body, mut directory, "_rels/.rels", rels)?
+    mf_zip_part(mut body, mut directory, "3D/3dmodel.model", model)?
+    let offset = body.len()
+    body.push_bytes(directory.view_of())
+    body.push_u32_le(0x06054B50u32)
+    body.push_u16_le(0u16)
+    body.push_u16_le(0u16)
+    body.push_u16_le(3u16)
+    body.push_u16_le(3u16)
+    body.push_u32_le(directory.len().to_u32())
+    body.push_u32_le(offset.to_u32())
+    body.push_u16_le(0u16)
+    body.into_vec()
+}

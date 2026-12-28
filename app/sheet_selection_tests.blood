@@ -1,0 +1,81 @@
+namespace typeo
+
+priv fn non_solid_xt(kind: u8) -> Vec<u8> {
+    let xt = e2e_build_xt_box_at(1.0f64)
+    let start = e2e_xt_new().w.len()
+    assert xt[start + 46u64] == 1u8
+    xt[start + 46u64] = kind
+    xt
+}
+
+priv fn mixed_part(kind: u8) -> Vec<u8> {
+    e2e_build_part(["Short"], [
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+        ("Contents/Config-0-FeatureBodies/LocalBodies", non_solid_xt(kind)),
+    ])
+}
+
+test "a type-three direct shell with faces in a void region is a sheet, not a loose wire" {
+    let xt = non_solid_xt(3u8)
+    let start = e2e_xt_new().w.len()
+    xt[start + 49u64] = 4u8
+    let record = b"\x00\x13\xFF\x00\x03\x00\x00\x00\x02\x00\x01\x00\x02\x00\x01\x00\x01\x00\x04S"
+    let pos = xt.view_of().find(start, xt.len(), record)
+    assert pos < xt.len()
+    xt[pos + record.len() - 1u64] = 'V'
+    let model = typeo_parasolid.decode_xt_to_brep(xt.view_of())?
+    assert model.bodies[0].kind is .Sheet
+    assert model.shells.len() == 1u64 && !model.shells[0].closed
+    assert model.shells[0].faces.len() == 6u64
+    xt[pos + record.len() - 1u64] = 'S'
+    let unknown = typeo_parasolid.decode_xt_to_brep(xt.view_of())?
+    assert unknown.bodies[0].kind is .Wire
+}
+
+test "STEP sheet preference preserves default output and accounts for each occurrence" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Pin.SLDPRT", mixed_part(2u8))?
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        let mixed = cli.parse<TypeoCmd>(["convert", "Pin.SLDPRT", "--to", "step", "-o", "both.step"])?
+        assert dispatch_command(move mixed) == 0u8
+        let all = std.sys.Fs.read_text("both.step")?
+        assert all.contains("SHELL_BASED_SURFACE_MODEL") && all.contains("MANIFOLD_SOLID_BREP")
+        let blocked = cli.parse<TypeoCmd>(["convert", "Pin.SLDPRT", "--to", "step", "-o", "strict.step", "--require-solids"])?
+        assert dispatch_command(move blocked) == 1u8
+        assert !std.sys.Fs.exists("strict.step")?
+        let check = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--prefer-solids", "--require-solids", "--json"])?
+        assert dispatch_command(move check) == 0u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.ready && report.parts.len() == 1u64
+        assert report.parts[0].bodies == 2u64 && report.parts[0].omitted_sheets == 1u64
+        assert report.omitted_sheets == 2u64 && report.solid_bodies == 2u64 && report.non_solid_bodies == 2u64
+        assert has_code(report, "step.sheets_omitted") && !has_code(report, "step.non_solid_bodies")
+        let cmd = cli.parse<TypeoCmd>(["convert", "Cell.SLDASM", "--to", "step", "-o", "clean.step", "--prefer-solids", "--require-solids"])?
+        assert dispatch_command(move cmd) == 0u8
+        let text = std.sys.Fs.read_text("clean.step")?
+        assert text.len() == report.step_bytes && !text.contains("SHELL_BASED_SURFACE_MODEL")
+        assert text.contains("MANIFOLD_SOLID_BREP") && text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+    }
+}
+
+test "STEP sheet preference does not drop sheet-only components, wires or general bodies" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let sheet = e2e_build_part(["Short"], [("Contents/Config-0-Partition", non_solid_xt(2u8))])
+        std.sys.Fs.write("Cell.SLDASM", exchange_assembly(exchange_tree("Pin.SLDPRT")))?
+        std.sys.Fs.write("Pin.SLDPRT", sheet)?
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let out = std.path.OsPath.from_str("sheet.step")
+        let select = ExchangeSelection { prefer_solids: true }
+        assert run_convert(file, .Step, out, false, .None, .None, select) == 0u8
+        let text = std.sys.Fs.read_text("sheet.step")?
+        assert text.contains("SHELL_BASED_SURFACE_MODEL") && !text.contains("MANIFOLD_SOLID_BREP")
+        let strict = ExchangeSelection { prefer_solids: true, require_solids: true }
+        assert run_convert(file, .Step, out, false, .None, .None, strict) == 1u8
+        assert run_convert(file, .Glb, out, false, .None, .None, select) == 2u8
+        for k in [3u8, 6u8] {
+            std.sys.Fs.write("Pin.SLDPRT", mixed_part(k))?
+            assert run_convert(file, .Step, out, false, .None, .None, strict) == 1u8
+        }
+        assert std.sys.Fs.read_text("sheet.step")? == text
+    }
+}

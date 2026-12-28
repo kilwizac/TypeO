@@ -8,6 +8,8 @@ pub enum BomFormat {
     Json
     @cli.Value(case_insensitive: true)
     Csv
+    @cli.Value(case_insensitive: true)
+    Tree
 }
 
 /// Target exchange format for `typeo convert --to <FORMAT>`.
@@ -25,6 +27,10 @@ pub enum ExportTarget {
     Stl
     @cli.Value(case_insensitive: true)
     Obj
+    @cli.Value(name: "3mf", case_insensitive: true)
+    ThreeMf
+    @cli.Value(name: "3mf-model", case_insensitive: true)
+    ThreeMfModel
     @cli.Value(name: "x_b", alias: "xb", case_insensitive: true)
     Xb
     @cli.Value(case_insensitive: true)
@@ -46,29 +52,69 @@ pub enum TypeoCmd {
         @cli.Command(long: "json", help: "Print full structured JSON inspection report")
         json: bool
     }
+    /// Check STEP exportability, resolve components and report saved geometry without writing a file.
+    Check {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input part or assembly")
+        file: cli.RawOperand
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration by name")
+        configuration: Option<str>
+        @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for referenced parts (repeatable)")
+        search_dir: Vec<str>
+        @cli.Command(long: "map-part", value_name: "NAME=PATH", help: "Map a referenced part filename to a local file (repeatable)")
+        map_part: Vec<str>
+        @cli.Command(long: "no-local", help: "Do not search beside the assembly; use embedded files, mappings or explicit search directories")
+        no_local: bool
+        @cli.Command(long: "prefer-solids", help: "Omit sheet bodies only in parts that also contain closed solids (STEP)")
+        prefer_solids: bool
+        @cli.Command(long: "require-solids", help: "Reject STEP exports containing any remaining non-solid bodies")
+        require_solids: bool
+        @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration")
+        match_revisions: bool
+        @cli.Command(long: "resolve-bends", help: "Evaluate verified hollow return-bend equations instead of keeping their saved lengths (STEP)")
+        resolve_bends: bool
+        @cli.Command(long: "max-source-tolerance", value_name: "MM", help: "Reject decoded edge or vertex tolerances above this limit in source millimeters")
+        max_source_tolerance: Option<f64>
+        @cli.Command(long: "json", help: "Print a machine-readable STEP readiness report")
+        json: bool
+    }
     /// List internal container streams and optionally dump extracted stream bytes to a directory.
     Streams {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand
         @cli.Command(long: "json", help: "Print stream listing as JSON")
         json: bool
-        @cli.Command(long: "dump", value_name: "DIR", help: "Dump all streams into DIR (paths sanitized)")
+        @cli.Command(long: "dump", value_name: "DIR", help: "Dump streams to a new or empty directory (paths sanitized)")
         dump: Option<std.path.OsPath>
     }
-    /// Extract embedded preview thumbnail (`PreviewPNG` or legacy `Preview`) to a file.
+    /// Extract a saved document, drawing sheet or model-based view preview.
     Thumb {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Output thumbnail file path")
         out: std.path.OsPath
+        @cli.Command(long: "sheet", value_name: "NAME", help: "Extract this exact saved drawing sheet by name")
+        sheet: Option<str>
+        @cli.Command(long: "model-view", value_name: "INDEX", help: "Extract a saved model view PNG by the zero-based index shown by inspect")
+        model_view: Option<u32>
     }
-    /// Export assembly Bill of Materials as JSON or CSV.
+    /// Export a grouped bill of materials or the full saved occurrence tree.
     Bom {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file (.SLDASM or .SLDPRT)")
         file: cli.RawOperand
-        @cli.Command(long: "format", default: "json", help: "BOM output format (json or csv)")
+        @cli.Command(long: "format", default: "json", help: "Grouped json or csv, or tree for ungrouped JSON with local and world placements")
         format: BomFormat
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select a saved assembly configuration by name")
+        configuration: Option<str>
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write BOM to file instead of stdout")
+        out: Option<std.path.OsPath>
+    }
+    /// Export an authored rectangular table as CSV, preserving saved text and row order.
+    Table {
+        @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
+        file: cli.RawOperand
+        @cli.Command(long: "index", value_name: "INDEX", help: "Zero-based saved table index shown by inspect")
+        index: u32
+        @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write CSV to file instead of stdout")
         out: Option<std.path.OsPath>
     }
     /// Extract embedded Parasolid XT transmit blob(s) (`Config-N-Partition` / `LocalBodies`).
@@ -77,14 +123,18 @@ pub enum TypeoCmd {
         file: cli.RawOperand
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Write first Parasolid transmit blob to OUT")
         out: Option<std.path.OsPath>
-        @cli.Command(long: "all-dir", value_name: "DIR", help: "Write all extracted Parasolid blobs into DIR")
+        @cli.Command(long: "all-dir", value_name: "DIR", help: "Write all selected Parasolid blobs to a new or empty directory")
         all_dir: Option<std.path.OsPath>
+        @cli.Command(long: "bodies-dir", value_name: "DIR", help: "Copy current imported part transmits and a manifest to a new or empty directory; requires an empty native partition")
+        bodies_dir: Option<std.path.OsPath>
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Limit extraction to one exact saved part configuration")
+        configuration: Option<str>
     }
-    /// Convert a native SOLIDWORKS file to STEP (AP214/AP242), GLB, Binary STL, OBJ+MTL, raw x_b, or JSON.
+    /// Convert to STEP (AP214/AP242), GLB, binary STL, OBJ+MTL, 3MF surfaces or models, raw x_b, or JSON.
     Convert {
         @cli.Command(positional: true, value_name: "FILE", help: "Input SOLIDWORKS file")
         file: cli.RawOperand
-        @cli.Command(long: "to", value_name: "FORMAT", help: "Target format: step, ap214, ap242, glb, stl, obj, x_b, json")
+        @cli.Command(long: "to", value_name: "FORMAT", help: "Target: step, ap214, ap242, glb, stl, obj, 3mf (reference surfaces), 3mf-model (regenerated part solids), x_b, json")
         to: ExportTarget
         @cli.Command(short: "o", long: "out", value_name: "OUT", help: "Output file path")
         out: std.path.OsPath
@@ -94,5 +144,29 @@ pub enum TypeoCmd {
         scale: Option<f64>
         @cli.Command(long: "product-name", value_name: "NAME", help: "Override STEP product name")
         product_name: Option<str>
+        @cli.Command(long: "configuration", value_name: "NAME", help: "Select an exact saved configuration for STEP, x_b, 3mf-model or --tessellate")
+        configuration: Option<str>
+        @cli.Command(long: "search-dir", value_name: "DIR", help: "Also search DIR for assembly parts (repeatable)")
+        search_dir: Vec<str>
+        @cli.Command(long: "map-part", value_name: "NAME=PATH", help: "Map a referenced part filename to a local file (repeatable)")
+        map_part: Vec<str>
+        @cli.Command(long: "no-local", help: "Do not search beside the assembly; use embedded files, mappings or explicit search directories")
+        no_local: bool
+        @cli.Command(long: "prefer-solids", help: "Omit sheet bodies only in parts that also contain closed solids (STEP)")
+        prefer_solids: bool
+        @cli.Command(long: "require-solids", help: "Reject STEP exports containing any remaining non-solid bodies")
+        require_solids: bool
+        @cli.Command(long: "match-revisions", help: "Require matching saved modification stamps for every referenced part configuration (STEP)")
+        match_revisions: bool
+        @cli.Command(long: "resolve-bends", help: "Evaluate verified hollow return-bend equations instead of keeping their saved lengths (STEP)")
+        resolve_bends: bool
+        @cli.Command(long: "max-source-tolerance", value_name: "MM", help: "Reject decoded edge or vertex tolerances above this limit in source millimeters (STEP)")
+        max_source_tolerance: Option<f64>
+        @cli.Command(long: "strict-mesh", help: "Reject mesh exports with warnings about saved geometry, placement or freshness")
+        strict_mesh: bool
+        @cli.Command(long: "tessellate", value_name: "MM", help: "Generate a mesh from supported part solids instead of the display cache (chord deflection in mm)")
+        tessellate: Option<f64>
+        @cli.Command(long: "fill-missing", help: "Resolve missing visible assembly meshes from matching local part configurations and revision stamps")
+        fill_missing: bool
     }
 }

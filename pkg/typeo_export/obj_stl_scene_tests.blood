@@ -1,0 +1,148 @@
+namespace typeo_export
+
+priv fn mesh_export_fixture() -> typeo_core.SceneIR {
+    let scene = typeo_core.SceneIR.new(typeo_core.LengthUnit.Meters)
+    let mesh = typeo_core.TriMesh.new("triangle")
+    let _ = mesh.push_vertex(typeo_core.VEC3_ZERO)
+    let _ = mesh.push_vertex(typeo_core.VEC3_X)
+    let _ = mesh.push_vertex(typeo_core.VEC3_Y)
+    mesh.push_triangle(0u32, 1u32, 2u32)
+    let mi = scene.add_mesh(move mesh)
+    let node = scene.add_node(typeo_core.SceneNode { name: "visible", mesh_indices: [mi] })
+    scene.add_root(node)
+    scene
+}
+
+test "scene exporters skip all geometry below hidden or suppressed parents, retaining the visible instance" {
+    let scene = mesh_export_fixture()
+    let child = scene.add_node(typeo_core.SceneNode { name: "concealed", mesh_indices: [0u32] })
+    let hidden = scene.add_node(typeo_core.SceneNode { name: "hidden", children: [child], hidden: true })
+    let suppressed = scene.add_node(typeo_core.SceneNode { name: "suppressed", children: [child], suppressed: true })
+    scene.add_root(hidden)
+    scene.add_root(suppressed)
+    let stl = export_stl_binary(scene, 1000.0f64)?
+    assert std.bytes.load_u32_le(stl.view_of(), 80u64) == 1u32
+    let obj = export_obj(scene, "", 1000.0f64)?
+    assert obj.obj.contains("o visible\n") && !obj.obj.contains("concealed")
+    let glb = export_glb(scene, GlbOptions.default())?
+    let end = 20u64 + std.bytes.load_u32_le(glb.view_of(), 12u64).to_u64()
+    let text = std.text.from_utf8_slice(glb.view_of()[20u64..end])?
+    assert text.contains("visible") && !text.contains("concealed") && !text.contains("hidden") && !text.contains("suppressed")
+}
+
+test "OBJ inverse transpose normals agree with reversed mirror winding and non-uniform scale" {
+    let scene = mesh_export_fixture()
+    scene.nodes[0].transform = typeo_core.Mat4.scale_xyz(-1.0f64, 1.0f64, 1.0f64)
+    let obj = export_obj(scene, "", 1.0f64)?
+    assert obj.obj.contains("f 1//1 3//3 2//2\n")
+    assert obj.obj.contains("vn 0.0 0.0 1.0\n")
+    let world = typeo_core.Mat4.from_array([
+        0.0f64, -3.0f64, 0.0f64, 1.0f64,
+        -2.0f64, 0.0f64, 0.0f64, 2.0f64,
+        0.0f64, 0.0f64, 4.0f64, 3.0f64,
+        0.0f64, 0.0f64, 0.0f64, 1.0f64,
+    ])
+    let a = typeo_core.Vec3.new(1.0f64, 0.0f64, 1.0f64)
+    let b = typeo_core.Vec3.new(0.0f64, 1.0f64, 1.0f64)
+    let n = obj_normal_matrix(world, true).transform_dir(a.cross(b))
+    assert n.dot(world.transform_dir(a)).abs() < 1.0e-12f64
+    assert n.dot(world.transform_dir(b)).abs() < 1.0e-12f64
+    assert n.dot(world.transform_dir(b).cross(world.transform_dir(a))) > 0.0f64
+}
+
+test "binary STL rejects f32 coordinate overflow before writing facets" {
+    let scene = mesh_export_fixture()
+    let rejected = try {
+        let _ = export_stl_binary(scene, 1.0e45f64)?
+        false
+    } catch {
+        typeo_core.ExportError.InvalidMesh { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert rejected
+}
+
+test "binary STL facet normals are computed from the actual rounded f32 vertices" {
+    let scene = mesh_export_fixture()
+    scene.meshes[0].positions[5] = 1.0f64
+    scene.nodes[0].transform = typeo_core.Mat4.translation(typeo_core.Vec3.new(1.0e8f64, 0.0f64, 0.0f64))
+    let stl = export_stl_binary(scene, 1.0f64)?
+    let r = std.bytes.Reader.new(stl.view_of())
+    let _ = r.skip(84u64)
+    assert typeo_core.read_f32_le(mut r) == .Some(-1.0f32)
+    assert typeo_core.read_f32_le(mut r) == .Some(0.0f32)
+    assert typeo_core.read_f32_le(mut r) == .Some(0.0f32)
+}
+
+test "OBJ and GLB preserve unassigned triangles around sparse material spans" {
+    let scene = make_sample_glb_scene()
+    scene.meshes[0].material_index = .Some(0u32)
+    scene.meshes[0].push_triangle(1u32, 2u32, 3u32)
+    scene.meshes[0].face_spans = [typeo_core.FaceSpan { start_index: 3u32, index_count: 3u32, material_index: .Some(1u32) }]
+    let obj = export_obj(scene, "part.mtl", 1.0f64)?
+    assert obj.obj.contains("usemtl BlueSteel_0\nf 1//1 2//2 3//3\n")
+    assert obj.obj.contains("usemtl Glass_1\nf 1//1 3//3 4//4\n")
+    assert obj.obj.contains("usemtl BlueSteel_0\nf 2//2 3//3 4//4\n")
+    let glb = export_glb(scene, GlbOptions.default())?
+    let end = 20u64 + std.bytes.load_u32_le(glb.view_of(), 12u64).to_u64()
+    let json = std.json.Cursor.new(glb.view_of()[20u64..end])
+    let primitives = json.field("meshes")?.index(0u64)?.field("primitives")?
+    for i in 0..2u64 {
+        let prim = primitives.index(i)?
+        assert prim.field("material")?.as_u64()? == i
+        let idx = prim.field("indices")?.as_u64()?
+        let count = json.field("accessors")?.index(idx)?.field("count")?.as_u64()?
+        assert count == if i == 0u64 { 6u64 } else { 3u64 }
+    }
+}
+
+test "OBJ resets a preceding material across unassigned faces instead of leaking it" {
+    let scene = make_sample_glb_scene()
+    scene.meshes[0].face_spans = [typeo_core.FaceSpan { start_index: 0u32, index_count: 3u32, material_index: .Some(1u32) }]
+    let obj = export_obj(scene, "part.mtl", 1.0f64)?
+    assert obj.obj.contains("usemtl Glass_1\nf 1//1 2//2 3//3\nusemtl TypeO_Unassigned\nf 1//1 3//3 4//4\n")
+    assert obj.mtl.contains("newmtl TypeO_Unassigned\n")
+}
+
+test "material runs sort valid disjoint overrides and reject conflicts without duplicating geometry" {
+    let scene = make_sample_glb_scene()
+    scene.meshes[0].face_spans.swap(0u64, 1u64)
+    let runs = material_runs(scene.meshes[0], scene.materials.len())?
+    assert runs.len() == 2u64 && runs[0].start == 0u64 && runs[1].start == 3u64
+    scene.meshes[0].face_spans[1].index_count = 6u32
+    let rejected = try {
+        let _ = material_runs(scene.meshes[0], scene.materials.len())?
+        false
+    } catch {
+        typeo_core.ExportError.InvalidMesh { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.EncodeFailed { .. } => false,
+    }
+    assert rejected
+}
+
+test "GLB preserves subtle alpha and rejects factors outside the PBR schema" {
+    let scene = make_sample_glb_scene()
+    scene.materials[0].color_rgba.a = 0.9995f32
+    let glb = export_glb(scene, GlbOptions.default())?
+    let end = 20u64 + std.bytes.load_u32_le(glb.view_of(), 12u64).to_u64()
+    let json = std.json.Cursor.new(glb.view_of()[20u64..end])
+    assert json.field("materials")?.index(0u64)?.field("alphaMode")?.as_str()? == "BLEND"
+    scene.materials[0].color_rgba.r = 1.2f32
+    let rejected = try {
+        let _ = export_glb(scene, GlbOptions.default())?
+        false
+    } catch {
+        typeo_core.ExportError.EncodeFailed { .. } => true,
+        typeo_core.ExportError.EmptyModel
+        | typeo_core.ExportError.UnsupportedGeometry { .. }
+        | typeo_core.ExportError.InvalidTopology { .. }
+        | typeo_core.ExportError.InvalidMesh { .. } => false,
+    }
+    assert rejected
+}

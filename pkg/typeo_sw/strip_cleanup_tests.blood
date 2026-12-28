@@ -1,0 +1,52 @@
+namespace typeo_sw
+
+priv fn cleanup_fixture() -> typeo_core.TriMesh {
+    let m = typeo_core.TriMesh.new("strip")
+    for (x, y) in [(0.0f64, 0.0f64), (1.0f64, 1.0f64), (2.0f64, 2.0f64), (0.0f64, 1.0f64)] {
+        let _ = m.push_vertex(typeo_core.Vec3.new(x, y, 0.0f64))
+    }
+    m.push_triangle(0u32, 1u32, 2u32)
+    m.push_triangle(1u32, 3u32, 2u32)
+    m.push_triangle(2u32, 3u32, 2u32)
+    m.push_triangle(3u32, 1u32, 0u32)
+    m.face_spans = [
+        typeo_core.FaceSpan { start_index: 0u32, index_count: 6u32, face_id: .Some(12u64) },
+        typeo_core.FaceSpan { start_index: 6u32, index_count: 3u32, face_id: .Some(13u64) },
+        typeo_core.FaceSpan { start_index: 9u32, index_count: 3u32, face_id: .Some(14u64), material_index: .Some(3u32) },
+    ]
+    m
+}
+
+test "display cleanup drops only exactly empty triangles and keeps strip parity and face identities" {
+    let m = cleanup_fixture()
+    assert trim_strip_mesh(mut m) == (2u64, false)
+    assert m.validate() && m.vertex_count() == 4u64
+    assert m.indices == [1u32, 3u32, 2u32, 3u32, 1u32, 0u32]
+    assert m.face_spans.len() == 2u64
+    assert m.face_spans[0].face_id == .Some(12u64) && m.face_spans[0].index_count == 3u32
+    assert m.face_spans[1].start_index == 3u32 && m.face_spans[1].face_id == .Some(14u64)
+    assert m.face_spans[1].material_index == .Some(3u32)
+    assert trim_strip_mesh(mut m) == (0u64, false)
+}
+
+test "display cleanup preserves thin triangles and does not invent a missing mesh" {
+    let m = cleanup_fixture()
+    m.positions[7] = 2.0000002384185791015625f64
+    assert !empty_strip_triangle(m, 0u64)
+    m.positions[0] = 1.0f64
+    m.positions[1] = 1.0f64
+    m.positions[3] = 1.0e-30f32.to_f64()
+    m.positions[4] = 0.0f64
+    m.positions[7] = 2.0f64
+    assert !empty_strip_triangle(m, 0u64)
+    let scene = typeo_core.SceneIR.new(.Meters)
+    let all_zero = cleanup_fixture()
+    all_zero.positions[10] = 0.0f64
+    let _ = scene.add_mesh(move all_zero)
+    let _ = scene.add_mesh(move m)
+    let log = typeo_core.DiagnosticLog.new()
+    trim_display_strips(mut scene, mut log)
+    assert scene.meshes[0].triangle_count() == 4u64
+    assert scene.meshes[1].triangle_count() == 3u64
+    assert tess_has_diag(log, "sw.tess_collapsed_mesh") && tess_has_diag(log, "sw.tess_zero_area")
+}

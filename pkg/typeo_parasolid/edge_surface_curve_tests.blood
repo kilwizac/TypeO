@@ -1,0 +1,180 @@
+namespace typeo_parasolid
+
+priv fn emit_edge_uv_line(mut b: XtBuilder, idx: u32, uv: Vec<f64>) {
+    xt_begin_node(mut b, NT_SP_CURVE, .None, idx)
+    xt_common_geom(mut b, idx.to_i32(), '-')
+    xt_ptr(mut b, 50u32)
+    xt_ptr(mut b, idx + 1u32)
+    xt_ptr(mut b, 0u32)
+    xt_f64(mut b, 1.0e-6f64)
+    xt_begin_node(mut b, NT_B_CURVE, .None, idx + 1u32)
+    xt_common_geom(mut b, idx.to_i32() + 1i32, '+')
+    xt_ptr(mut b, idx + 2u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, idx + 2u32)
+    b.w.push_u16_be(1u16)
+    b.w.push_u32_be(2u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(2u32)
+    for _ in 0..5u64 { b.w.push_u8(0u8) }
+    xt_ptr(mut b, idx + 3u32)
+    xt_ptr(mut b, idx + 4u32)
+    xt_ptr(mut b, idx + 5u32)
+    emit_bspline_vertices(mut b, idx + 3u32, uv)
+    emit_knot_mult(mut b, idx + 4u32, [2i16, 2i16])
+    emit_knot_set(mut b, idx + 5u32, [0.0f64, 1.0f64])
+}
+
+test "direct EDGE SP_CURVE uses oriented vertices for blend arcs and longitudinal trims" {
+    let b = xt_builder_new()
+    emit_body(mut b, 1u32, 0u32, 0u32, 2u8, 2u32, 0u32)
+    emit_shell(mut b, 2u32, 1u32, 0u32, 10u32, 0u32)
+    emit_face(mut b, 10u32, 0u32, 0u32, 11u32, 2u32, 50u32, '+')
+    emit_loop(mut b, 11u32, 12u32, 10u32, 0u32)
+    emit_fin(mut b, 12u32, 11u32, 13u32, 15u32, 21u32, 0u32, 30u32, 0u32, '-')
+    emit_fin(mut b, 13u32, 11u32, 14u32, 12u32, 22u32, 0u32, 31u32, 0u32, '-')
+    emit_fin(mut b, 14u32, 11u32, 15u32, 13u32, 23u32, 0u32, 32u32, 0u32, '+')
+    emit_fin(mut b, 15u32, 11u32, 12u32, 14u32, 20u32, 0u32, 33u32, 0u32, '-')
+    emit_point(mut b, 40u32, 0.010f64, 0.008f64, 0.0f64)
+    emit_point(mut b, 41u32, 0.010f64, 0.008f64, 0.020f64)
+    emit_point(mut b, 42u32, 0.008f64, 0.010f64, 0.020f64)
+    emit_point(mut b, 43u32, 0.008f64, 0.010f64, 0.0f64)
+    for i in 0u32..4u32 {
+        emit_vertex(mut b, 20u32 + i, 40u32 + i, 1.0e-6f64)
+    }
+    emit_edge(mut b, 30u32, 12u32, 60u32, 1.0e-6f64)
+    emit_edge(mut b, 31u32, 13u32, 70u32, 1.0e-6f64)
+    emit_edge(mut b, 32u32, 14u32, 54u32, 1.0e-6f64)
+    emit_edge(mut b, 33u32, 15u32, 55u32, 1.0e-6f64)
+    emit_blend_node(mut b, 50u32, '+', 'R', 51u32, 52u32, 53u32, 0.002f64, 0.002f64, 1.0f64, 1.0f64)
+    emit_plane(mut b, 51u32, '+', 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64)
+    emit_plane(mut b, 52u32, '+', 0.0f64, 0.010f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 53u32, '+', 0.008f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    emit_line(mut b, 54u32, '+', 0.008f64, 0.010f64, 0.020f64, 0.0f64, 0.0f64, -1.0f64)
+    emit_circle(mut b, 55u32, '+', 0.008f64, 0.008f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.002f64)
+    emit_edge_uv_line(mut b, 60u32, [0.0f64, 0.0f64, 0.020f64, 0.0f64])
+    emit_edge_uv_line(mut b, 70u32, [0.020f64, 0.0f64, 0.020f64, 1.0f64])
+    let data = xt_finish(move b)
+    let model = decode_xt_to_brep(data.view_of())?
+    for i in 0..2u64 {
+        let e = model.edges[i]
+        assert e.same_sense
+        let .Some(cid) = e.curve else { assert false; return }
+        let .BSplineCurve { control_points, .. } = model.curves_3d[cid.to_u64()] else { assert false; return }
+        assert control_points[0].dist(model.vertices[e.start_vertex.to_u64()].point) < 1.0e-8f64
+        assert control_points[control_points.len() - 1u64].dist(model.vertices[e.end_vertex.to_u64()].point) < 1.0e-8f64
+        if i == 1u64 {
+            assert control_points.len() >= 9u64
+            let mid = control_points[control_points.len() / 2u64]
+            assert (mid.dist(typeo_core.Vec3.new(8.0f64, 8.0f64, 20.0f64)) - 2.0f64).abs() < 1.0e-2f64
+        }
+    }
+    assert !model.validate().has_errors()
+    let doc = parse_xt(data.view_of())?
+    let cache = blend_cache_new()
+    let wrong = (typeo_core.VEC3_ZERO, typeo_core.VEC3_X)
+    assert sample_fin_curve_cached_mm(doc, 70u32, mut cache, .Some(wrong)) is .None
+}
+
+test "cached INTERSECTION blend spine stays on a straight tangent leading into a quadratic sweep" {
+    let b = xt_builder_new()
+    xt_begin_node(mut b, NT_B_CURVE, .None, 10u32)
+    xt_common_geom(mut b, 10i32, '+')
+    xt_ptr(mut b, 11u32)
+    xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 11u32)
+    b.w.push_u16_be(2u16)
+    b.w.push_u32_be(3u32)
+    b.w.push_u16_be(3u16)
+    b.w.push_u32_be(2u32)
+    for _ in 0..5u64 { b.w.push_u8(0u8) }
+    xt_ptr(mut b, 12u32)
+    xt_ptr(mut b, 13u32)
+    xt_ptr(mut b, 14u32)
+    emit_bspline_vertices(mut b, 12u32, [
+        0.0f64, 0.0f64, 0.0f64,
+        0.001f64, 0.0f64, 0.0f64,
+        0.002f64, 0.001f64, 0.0f64,
+    ])
+    emit_knot_mult(mut b, 13u32, [3i16, 3i16])
+    emit_knot_set(mut b, 14u32, [0.0f64, 1.0f64])
+    xt_begin_node(mut b, NT_SWEPT_SURF, .None, 20u32)
+    xt_common_geom(mut b, 20i32, '+')
+    xt_ptr(mut b, 10u32)
+    xt_vec3(mut b, 0.0f64, 0.0f64, 1.0f64)
+    xt_f64(mut b, 1.0f64)
+    emit_plane(mut b, 21u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+    emit_offset_surf(mut b, 22u32, '+', 20u32, 0.001f64)
+    emit_offset_surf(mut b, 23u32, '+', 21u32, 0.001f64)
+    emit_chart_node(mut b, 30u32, 0.0004f64, [
+        typeo_core.Vec3.new(-0.009f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(-0.002f64, 0.0f64, 0.0f64),
+        typeo_core.Vec3.new(0.0004f64, 0.00004f64, 0.0f64),
+        typeo_core.Vec3.new(0.0015f64, 0.0005625f64, 0.0f64),
+    ])
+    emit_intersection_node(mut b, 31u32, '+', 20u32, 21u32, 30u32, 0u32, 0u32)
+    emit_blend_node(mut b, 32u32, '+', 'R', 22u32, 23u32, 31u32, 0.001f64, 0.001f64, 1.0f64, 1.0f64)
+    let doc = parse_xt(xt_finish(move b).view_of())?
+    let cache = blend_cache_new()
+    let active = make_visited_set()
+    assert ensure_spine(doc, mut cache, 32u32, 0u64, mut active)
+    let .Some(spine) = cache.spines.get_view(32u32) else { assert false; return }
+    for k in 1u64..100u64 {
+        let .Some((p, _)) = cached_spine_eval_fast(spine, k.to_f64() / 100.0f64) else { assert false; return }
+        assert p.z.abs() < BLEND_SPINE_CHORD_TOL_MM
+        let y = if p.x <= 0.0f64 { 0.0f64 } else { p.x * p.x / 4.0f64 }
+        assert (p.y - y).abs() < BLEND_SPINE_CHORD_TOL_MM
+    }
+}
+
+test "planar taper aligns only opposing nearby splines without changing edge traversal" {
+    for gap in [0.0015f64, 0.1f64] {
+        for bow in [0.0f64, 0.1f64] {
+            let m = typeo_core.BRepModel.new(true)
+            let pts: Vec<typeo_core.Vec3> = []
+            let back: Vec<typeo_core.Vec3> = []
+            for i in 0u64..7u64 {
+                let x = i.to_f64()
+                let p = typeo_core.Vec3.new(x, x * x * 0.125f64, 0.0f64)
+                pts.push(p)
+                let offset = gap * (1.0f64 - x / 6.0f64) + (if i == 3u64 { bow } else { 0.0f64 })
+                back.push(p.add(typeo_core.VEC3_Y.scale(offset)))
+            }
+            back.reverse()
+            let a = m.add_vertex(typeo_core.Vertex { point: pts[0] })
+            let apex = m.add_vertex(typeo_core.Vertex { point: pts[6] })
+            let b = m.add_vertex(typeo_core.Vertex { point: back[6] })
+            let knots: Vec<f64> = [0.0f64, 0.125f64, 0.625f64, 1.0f64]
+            let mults: Vec<u32> = [4u32, 2u32, 1u32, 4u32]
+            let .Some(flat) = expand_flat_knots(knots.view_of(), mults.view_of()) else { assert false; return }
+            let expected: Vec<typeo_core.Vec3> = []
+            for i in 0u64..33u64 {
+                expected.push(eval_cubic_bspline(flat.view_of(), pts.view_of(), i.to_f64() / 32.0f64))
+            }
+            let fit = m.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+                degree: 3u32, control_points: pts, weights: [], knots, mults, closed: false, rational: false,
+            })
+            let inter = m.add_curve_3d(typeo_core.Curve3D.ProceduralApprox { kind: "INTERSECTION", fallback: .Some(fit) })
+            let other = m.add_curve_3d(typeo_core.Curve3D.BSplineCurve {
+                degree: 3u32, control_points: back, weights: [], closed: false, rational: false,
+                knots: [0.0f64, 0.375f64, 0.875f64, 1.0f64], mults: [4u32, 1u32, 2u32, 4u32],
+            })
+            let e0 = m.add_edge(typeo_core.Edge { start_vertex: a, end_vertex: apex, curve: .Some(inter), tolerance: 0.001f64 })
+            let e1 = m.add_edge(typeo_core.Edge { start_vertex: apex, end_vertex: b, curve: .Some(other), tolerance: 0.001f64 })
+            let use0 = typeo_core.CoEdge { edge: e0 }
+            let use1 = typeo_core.CoEdge { edge: e1 }
+            align_tapered_intersection(mut m, use0, use1)
+            let flipped = gap < 0.002f64 && bow == 0.0f64
+            assert m.edges[0].same_sense == !flipped && m.edges[1].same_sense
+            align_tapered_intersection(mut m, use0, use1)
+            assert m.edges[0].same_sense == !flipped && m.edges[0].start_vertex == a && m.edges[0].end_vertex == apex
+            let .BSplineCurve { control_points, knots: ks, mults: ms, .. } = m.curves_3d[fit.to_u64()] else { assert false; return }
+            let .Some(after) = expand_flat_knots(ks.view_of(), ms.view_of()) else { assert false; return }
+            for i in 0u64..33u64 {
+                let t = i.to_f64() / 32.0f64
+                let actual = eval_cubic_bspline(after.view_of(), control_points.view_of(), if flipped { 1.0f64 - t } else { t })
+                assert actual.dist(expected[i]) < 1.0e-12f64
+            }
+        }
+    }
+}

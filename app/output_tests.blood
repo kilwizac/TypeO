@@ -1,0 +1,46 @@
+namespace typeo
+
+test "both OBJ outputs must stage successfully before either existing file is replaced" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let source = std.path.OsPath.from_str("Part.SLDPRT")
+        let model = std.path.OsPath.from_str("a.obj")
+        std.sys.Fs.write("Part.SLDPRT", build_synthetic_sw2024_sldprt())?
+        std.sys.Fs.write("a.obj", b"old model")?
+        std.sys.Fs.make_dir_all("a.mtl")?
+        assert run_convert(source, .Obj, model, false, .None, .None) == 1u8
+        assert std.sys.Fs.read_text("a.obj")? == "old model"
+        std.sys.Fs.make_dir_all("b.obj")?
+        std.sys.Fs.write("b.mtl", b"old library")?
+        assert run_convert(source, .Obj, std.path.OsPath.from_str("b.obj"), false, .None, .None) == 1u8
+        assert std.sys.Fs.read_text("b.mtl")? == "old library"
+        assert run_convert(source, .Obj, std.path.OsPath.from_str("out/Écrou.obj"), false, .None, .None) == 0u8
+        assert std.sys.Fs.read_text("out/Écrou.obj")?.contains("mtllib Écrou.mtl\n")
+        assert std.sys.Fs.read_text("out/Écrou.mtl")?.contains("newmtl")
+        assert std.sys.Fs.list("out")?.len() == 2u64
+    }
+}
+
+test "OBJ material library names cannot introduce directives, comments or case aliases" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("Part.SLDPRT", build_synthetic_sw2024_sldprt())?
+        std.sys.Fs.make_dir_all("out")?
+        for name in ["out/mix.MTL", "out/mix.mtl", "out/A#B.obj", "out/a\nmtllib other.obj", "out/a\rb.obj"] {
+            let out = std.path.OsPath.from_str(name)
+            assert run_convert(std.path.OsPath.from_str("Part.SLDPRT"), .Obj, out, false, .None, .None) == 1u8
+        }
+        assert std.sys.Fs.list("out")?.is_empty()
+    }
+}
+
+test "an incompatible scale, rotation or product override is a usage error, not silently ignored" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let source = std.path.OsPath.from_str("Part.SLDPRT")
+        let out = std.path.OsPath.from_str("saved")
+        std.sys.Fs.write("saved", b"old")?
+        assert run_convert(source, .Xb, out, false, .Some(2.0f64), .None) == 2u8
+        assert run_convert(source, .Json, out, false, .Some(1.0f64), .None) == 2u8
+        assert run_convert(source, .Step, out, true, .None, .None) == 2u8
+        assert run_convert(source, .Stl, out, false, .None, .Some("Pin")) == 2u8
+        assert std.sys.Fs.read_text("saved")? == "old"
+    }
+}

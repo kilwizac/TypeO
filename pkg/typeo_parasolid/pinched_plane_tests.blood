@@ -1,0 +1,152 @@
+namespace typeo_parasolid
+
+priv fn pinch_edge(
+    mut m: typeo_core.BRepModel,
+    a: typeo_core.VertexId,
+    b: typeo_core.VertexId,
+    center: typeo_core.Vec3,
+    signed_radius: f64,
+    reverse: bool,
+) -> typeo_core.CoEdge {
+    let geometry = if signed_radius == 0.0f64 {
+        let p = m.vertices[a.to_u64()].point
+        let dir = m.vertices[b.to_u64()].point.sub(p).normalize() ?? typeo_core.VEC3_X
+        typeo_core.Curve3D.Line { origin: p, direction: dir }
+    } else {
+        let axis = if signed_radius > 0.0f64 { typeo_core.VEC3_Z } else { typeo_core.VEC3_Z.neg() }
+        typeo_core.Curve3D.Circle {
+            frame: typeo_core.Axis2Placement3D.new(center, axis, typeo_core.VEC3_X), radius: signed_radius.abs(),
+        }
+    }
+    let curve = m.add_curve_3d(move geometry)
+    let (start_vertex, end_vertex) = if reverse { (b, a) } else { (a, b) }
+    let edge = m.add_edge(typeo_core.Edge { start_vertex, end_vertex, curve: .Some(curve), same_sense: !reverse })
+    typeo_core.CoEdge { edge, forward: !reverse }
+}
+
+priv fn planar_pinch_fixture(annulus: bool, reverse: bool) -> (typeo_core.BRepModel, Vec<typeo_core.FaceId>) {
+    let m = typeo_core.BRepModel.new(true)
+    let origin = typeo_core.VEC3_ZERO
+    let frame = typeo_core.Axis2Placement3D.standard()
+    let plane = m.add_surface(typeo_core.Surface.Plane { frame })
+    let loops: Vec<typeo_core.LoopId> = []
+    let uses: Vec<typeo_core.CoEdge> = []
+    if annulus {
+        let dirs = [typeo_core.VEC3_X, typeo_core.VEC3_Y, typeo_core.VEC3_X.neg(), typeo_core.VEC3_Y.neg()]
+        let apex: Vec<typeo_core.VertexId> = []
+        for u in dirs { apex.push(m.add_vertex(typeo_core.Vertex { point: u.scale(12.0f64) })) }
+        for i in 0..4u64 {
+            uses.push(pinch_edge(mut m, apex[i], apex[i], dirs[i].scale(10.0f64), -2.0f64, reverse))
+            uses.push(pinch_edge(mut m, apex[i], apex[(i + 1u64) % 4u64], origin, 12.0f64, reverse))
+        }
+        let v = m.add_vertex(typeo_core.Vertex { point: typeo_core.Vec3.new(3.2f64, 2.4f64, 0.0f64) })
+        let core = pinch_edge(mut m, v, v, origin, -4.0f64, reverse)
+        loops.push(m.add_loop(typeo_core.Loop { outer: false, coedges: [core] }))
+    } else {
+        let c = typeo_core.Vec3.new(8.0f64, 0.0f64, 0.0f64)
+        let span = typeo_core.VEC3_Y.scale(3.0f64)
+        let rim = typeo_core.VEC3_X.scale(91.0f64.sqrt())
+        let p = m.add_vertex(typeo_core.Vertex { point: typeo_core.VEC3_X.scale(10.0f64) })
+        let a = m.add_vertex(typeo_core.Vertex { point: rim.add(span) })
+        let b = m.add_vertex(typeo_core.Vertex { point: c.add(span) })
+        let d = m.add_vertex(typeo_core.Vertex { point: c.sub(span) })
+        let e = m.add_vertex(typeo_core.Vertex { point: rim.sub(span) })
+        uses.push(pinch_edge(mut m, p, p, c, -2.0f64, reverse))
+        uses.push(pinch_edge(mut m, p, a, origin, 10.0f64, reverse))
+        uses.push(pinch_edge(mut m, a, b, origin, 0.0f64, reverse))
+        uses.push(pinch_edge(mut m, b, d, c, 3.0f64, reverse))
+        uses.push(pinch_edge(mut m, d, e, origin, 0.0f64, reverse))
+        uses.push(pinch_edge(mut m, e, p, origin, 10.0f64, reverse))
+    }
+    loops.push(m.add_loop(typeo_core.Loop { coedges: uses }))
+    if reverse { loops.reverse() }
+    let neighbors: Vec<typeo_core.LoopId> = []
+    for lid in loops {
+        let back: Vec<typeo_core.CoEdge> = []
+        for ce in m.loops[lid.to_u64()].coedges {
+            back.push(typeo_core.CoEdge { edge: ce.edge, forward: !ce.forward })
+        }
+        back.reverse()
+        neighbors.push(m.add_loop(typeo_core.Loop { coedges: back }))
+    }
+    let f = m.add_face(typeo_core.Face { surface: plane, loops, name: "planar" })
+    let other = m.add_face(typeo_core.Face { surface: plane, loops: neighbors, name: "other", same_sense: false })
+    (move m, [f, other])
+}
+
+priv fn planar_pinch_area(m: typeo_core.BRepModel) -> f64 {
+    let twice = 0.0f64
+    for face in m.faces {
+        if !face.same_sense { continue }
+        for lid in face.loops {
+            for ce in m.loops[lid.to_u64()].coedges {
+                let e = m.edges[ce.edge.to_u64()]
+                let a = m.vertices[e.start_vertex.to_u64()].point
+                let b = m.vertices[e.end_vertex.to_u64()].point
+                let (p, q) = if ce.forward { (a, b) } else { (b, a) }
+                let .Some(cid) = e.curve else { return std.f64.INFINITY }
+                if m.curves_3d[cid.to_u64()] is .Circle { frame, radius } {
+                    let u = p.sub(frame.origin)
+                    let v = q.sub(frame.origin)
+                    let s = if ce.forward == e.same_sense { frame.axis.z } else { -frame.axis.z }
+                    let angle = if p == q { std.f64.TAU } else { wrap_angle_tau(std.f64.atan2(s * u.cross(v).z, u.dot(v))) }
+                    twice += frame.origin.cross(q.sub(p)).z + s * radius * radius * angle
+                } else {
+                    twice += p.cross(q).z
+                }
+            }
+        }
+    }
+    0.5f64 * twice
+}
+
+test "analytic radial cuts keep signed area, loop closure and both uses of all original arcs" {
+    for annulus in [false, true] {
+        for reverse in [false, true] {
+            let (m, faces) = planar_pinch_fixture(annulus, reverse)
+            let area = planar_pinch_area(m)
+            split_pinched_planes(mut m, mut faces)
+            assert (planar_pinch_area(m) - area).abs() < 1.0e-9f64
+            assert faces.len() == (if annulus { 5u64 } else { 3u64 })
+            assert m.edges.len() == (if annulus { 29u64 } else { 9u64 })
+            let forward = Vec.filled(m.edges.len(), 0u32)
+            let backward = Vec.filled(m.edges.len(), 0u32)
+            for face in m.faces {
+                if face.same_sense { assert face.surface == m.faces[0].surface && face.loops.len() == 1u64 }
+                for lid in face.loops {
+                    let uses = m.loops[lid.to_u64()].coedges.view_of()
+                    for i in 0..uses.len() {
+                        let ce = uses[i]
+                        let next = uses[(i + 1u64) % uses.len()]
+                        let e = m.edges[ce.edge.to_u64()]
+                        let f = m.edges[next.edge.to_u64()]
+                        let end = if ce.forward { e.end_vertex } else { e.start_vertex }
+                        let start = if next.forward { f.start_vertex } else { f.end_vertex }
+                        assert end == start && e.start_vertex != e.end_vertex
+                        if ce.forward { forward[ce.edge.to_u64()] += 1u32 } else { backward[ce.edge.to_u64()] += 1u32 }
+                    }
+                }
+            }
+            for i in 0..m.edges.len() { assert forward[i] == 1u32 && backward[i] == 1u32 }
+            assert !m.validate().has_errors()
+        }
+    }
+}
+
+test "planar contacts require opposite winding and a complete unambiguous shared boundary" {
+    for annulus in [false, true] {
+        for reason in 0..3u64 {
+            let (m, faces) = planar_pinch_fixture(annulus, false)
+            if reason == 0u64 {
+                m.edges[0].same_sense = false
+            } else if reason == 1u64 {
+                faces = [faces[0]]
+            } else {
+                m.vertices[0].point.x += 1.0e-5f64
+            }
+            let edges = m.edges.len()
+            split_pinched_planes(mut m, mut faces)
+            assert m.faces.len() == 2u64 && m.edges.len() == edges
+        }
+    }
+}

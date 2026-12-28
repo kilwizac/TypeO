@@ -1,0 +1,32 @@
+namespace typeo
+
+test "a missing or malformed placement under hidden parents cannot block a visible mesh" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let option = ExchangeSelection { strict_mesh: true }
+        let raw = exchange_tree("Pin.SLDPRT", "Short", "PLACEMENT")
+            .replace("swHidden='YES'", "swHidden='NO'")
+            .replace("swName='Holder'", "swName='Holder' swHidden='YES'")
+            .replace("swName='Omitted' swModelRef='missing'", "swName='Pin' swID='88' swReferenceNumber='5' swModelRef='m2' swSuppressed='NO' swTransform='$TEST_PLACEMENT'")
+        for transform in ["", "swTransform='1 0.5 0 0 0 1 0 0 0 0 1 0 0 0 0 1'"] {
+            let xml = raw.replace("swTransform='PLACEMENT'", transform)
+            let shown = xml.replace("swHidden='YES'", "swHidden='NO'")
+            for (hidden, tree) in [(true, move xml), (false, move shown)] {
+                let data = exchange_document([
+                    ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(tree)),
+                    ("Contents/DisplayLists", e2e_build_face_tess("Pin.SLDPRT")),
+                ])
+                std.sys.Fs.write_os(file, data)?
+                for (target, ext) in [(ExportTarget.Stl, "stl"), (ExportTarget.Obj, "obj"),
+                    (ExportTarget.Glb, "glb"), (ExportTarget.ThreeMf, "3mf")] {
+                    let out = std.path.OsPath.from_str("part.$ext")
+                    let rc = run_convert(file, target, out, false, .None, .None, option)
+                    assert rc == if hidden { 0u8 } else { 1u8 }
+                    if target is .Stl {
+                        assert std.bytes.load_u32_le(std.sys.Fs.read_os(out)?.view_of(), 80u64) == 3u32
+                    }
+                }
+            }
+        }
+    }
+}

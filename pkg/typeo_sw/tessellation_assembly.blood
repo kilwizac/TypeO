@@ -1,0 +1,499 @@
+namespace typeo_sw
+
+priv const TESS_MAX_OCCURRENCES: u64 = 100_000u64
+priv const TESS_MAX_PATH_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const TESS_SHD_CLASS: [u8; 29] = b"\xFF\xFF\x01\x00\x17\x00uoTempAssemblySHDData_c"
+priv const TESS_SUB_SHD_CLASS: [u8; 32] = b"\xFF\xFF\x01\x00\x1A\x00uoTempSubAssemblySHDData_c"
+
+@derive(Copy)
+priv struct TessOccurrence {
+    instance: u32
+    visible: bool
+    reuse_scope: Option<u32>
+}
+
+priv struct TessSceneIndex {
+    by_path: std.SecureMap<str, u32>
+    by_component: std.SecureMap<str, u32>
+    owners: std.SecureMap<str, u32>
+    ancestors: Vec<(str, u32)>
+    occurrences: Vec<TessOccurrence> = []
+    visited: Vec<bool>
+    visited_count: u64 = 0u64
+    path_bytes: u64 = 0u64
+    invalid: bool = false
+}
+
+priv fn index_tess_key(mut map: std.SecureMap<str, u32>, move key: str, node: u32) -> bool {
+    let unique = !map.contains_str(key)
+    map.insert(move key, if unique { node } else { std.u32.MAX })
+    unique
+}
+
+priv fn tess_part_identity(inst: AssemblyInstance) -> str {
+    let path = std.text.lower(inst.file_path.replace("\\", "/"))
+    "${path.len()}:$path${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
+}
+
+priv fn tess_reuse_scope(inst: AssemblyInstance, ancestors: [(str, u32)]) -> Option<u32> {
+    if !inst.virtual_component {
+        if !typeo_core.str_contains_ascii_ci(inst.file_path, "VC~~")
+            || !std.text.lower(inst.file_path.replace("\\", "/")).split("/").contains("vc~~") {
+            return .Some(0u32)
+        }
+    }
+    let stem = path_stem(inst.file_path)
+    let caret = stem.find("^") ?? {
+        if ancestors.len() == 1u64 && !stem.is_empty() { return .Some(1u32) }
+        return .None
+    }
+    let owner = std.text.lower(stem[caret + 1u64..])
+    if caret == 0u64 || owner.is_empty() || owner.contains("^") { return .None }
+    let scope: Option<u32> = .None
+    for i in 0..ancestors.len() {
+        if ancestors[i].0 != owner { continue }
+        if scope.is_some() || (i != 0u64 && i + 1u64 != ancestors.len()) { return .None }
+        scope = .Some(ancestors[i].1)
+    }
+    scope
+}
+
+priv fn add_assembly_scene_nodes(
+    tree: AssemblyTree,
+    inst_ids: [u32],
+    parent_path: str,
+    parent_visible: bool,
+    depth: u64,
+    mut index: TessSceneIndex,
+    mut scene: typeo_core.SceneIR,
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if depth >= 256u64 { index.invalid = true; return out }
+    for iid in inst_ids {
+        let id = iid.to_u64()
+        if id >= tree.instances.len() || index.visited[id] {
+            index.invalid = true
+            continue
+        }
+        if index.visited_count >= TESS_MAX_OCCURRENCES { index.invalid = true; break }
+        index.visited[id] = true
+        index.visited_count += 1u64
+        let inst = tree.instances[id]
+        let name = inst.occurrence_name()
+        if name.contains("/") || parent_path.len() + name.len() > 12_288u64 {
+            index.invalid = true
+            continue
+        }
+        let path = if parent_path.is_empty() { name.clone() } else { "$parent_path/$name" }
+        index.path_bytes += path.len() + parent_path.len() + inst.component_id.len() + 1u64
+        if index.path_bytes > TESS_MAX_PATH_BYTES {
+            index.invalid = true
+            break
+        }
+        let visible = parent_visible && !inst.suppressed && !inst.hidden
+        let reuse_scope = tess_reuse_scope(inst, index.ancestors.view_of())
+        let children = if !inst.children.is_empty() {
+            let saved = std.text.lower(inst.file_path.replace("\\", "/"))
+            let key = "${inst.virtual_component}:$saved"
+            let owner = index.owners.get_cloned_str(key) ?? {
+                let fresh = iid + 2u32
+                index.owners.insert(move key, fresh)
+                fresh
+            }
+            index.ancestors.push((path_stem(saved), owner))
+            let nested = add_assembly_scene_nodes(tree, inst.children.view_of(), path, visible, depth + 1u64, mut index, mut scene)
+            index.ancestors.truncate(depth + 1u64)
+            nested
+        } else {
+            []
+        }
+        let node = scene.add_node(typeo_core.SceneNode {
+            name: move name,
+            config_name: if inst.config_name.is_empty() { .None } else { .Some(inst.config_name.clone()) },
+            part_path: if inst.file_path.is_empty() { .None } else { .Some(normalize_windows_path(inst.file_path)) },
+            transform: inst.transform.clone(),
+            children: move children,
+            suppressed: inst.suppressed,
+            hidden: inst.hidden,
+        })
+        index.occurrences.push(TessOccurrence { instance: iid, visible, reuse_scope })
+        if !index_tess_key(mut index.by_path, move path, node) { index.invalid = true }
+        if !inst.component_id.is_empty() && !index_tess_key(mut index.by_component, "$parent_path/${inst.component_id}", node) {
+            index.invalid = true
+        }
+        out.push(node)
+    }
+    out
+}
+
+priv fn tess_occurrence_path(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let path: str = ""
+    let start: u64 = 0u64
+    while start < n {
+        let end = bytes.find_byte(start, n, '/')
+        let at = bytes.find_byte(start, end, '@')
+        if at <= start || at >= end || end - at == 1u64 { return .None }
+        if start > 0u64 { std.text.push(mut path, "/") }
+        let segment: view str = raw[start..at]
+        std.text.push(mut path, segment)
+        start = end + 1u64
+    }
+    if path.is_empty() || raw.ends_with("/") { return .None }
+    .Some(path)
+}
+
+priv fn read_mfc_string(mut reader: std.bytes.Reader) -> Option<str> {
+    if reader.u16_le()? != 0xFEFFu16 || reader.u8()? != 0xFFu8 { return .None }
+    let short_len = reader.u8()?
+    let count = if short_len == 0xFFu8 { reader.u16_le()?.to_u64() } else { short_len.to_u64() }
+    if count > 4096u64 { return .None }
+    let raw = reader.take(count * 2u64)?
+    let name = try { typeo_core.decode_utf16le_raw_strict(raw)? } catch { std.Malformed { .. } => return .None }
+    if name.contains("\x00") { return .None }
+    .Some(name)
+}
+
+priv struct TessDisplayRecord {
+    offset: u64
+    path: str
+    component: Option<TessDisplayComponent>
+}
+
+priv struct TessDisplayComponent {
+    id: u32
+    stamp: u32
+    config: str
+    file: str
+}
+
+priv fn read_tess_component(data: [u8]) -> Option<TessDisplayComponent> {
+    let reader = std.bytes.Reader.new(data)
+    let config = read_mfc_string(mut reader)?
+    if reader.u32_le()? > 1u32 { return .None }
+    let stamp = reader.u32_le()?
+    reader.skip(4u64)?
+    let _ = read_mfc_string(mut reader)?
+    let file = read_mfc_string(mut reader)?
+    if !typeo_core.str_ends_with_ascii_ci(file, ".sldprt") && !typeo_core.str_ends_with_ascii_ci(file, ".sldasm") { return .None }
+    if reader.u32_le()? > 1u32 { return .None }
+    let extra = reader.u32_le()?.to_u64()
+    if extra > TESS_MAX_OCCURRENCES { return .None }
+    reader.skip(4u64 * extra + 40u64)?
+    let id = reader.u32_le()?
+    if id == 0u32 || id == std.u32.MAX { return .None }
+    .Some(TessDisplayComponent { id, stamp, config, file })
+}
+
+priv fn find_tess_component(data: [u8]) -> Option<TessDisplayComponent> {
+    let end = std.num.min<u64>(data.len(), 4096u64)
+    let at: u64 = 0u64
+    for _ in 0..32u64 {
+        let pos = data.find(at, end, b"\xFF\xFE\xFF")
+        if pos >= end { break }
+        if read_tess_component(data[pos..]) is .Some(meta) { return .Some(meta) }
+        at = pos + 3u64
+    }
+    .None
+}
+
+priv fn read_tess_display_record(data: [u8], offset: u64, first: bool) -> Option<TessDisplayRecord> {
+    let reader = std.bytes.Reader.new(data)
+    let raw = read_mfc_string(mut reader)?
+    if first && !raw.is_empty() && !raw.contains("@") && data.find(0u64, data.len(), TESS_STRIPS) == data.len() {
+        return .Some(TessDisplayRecord { offset, path: "", component: .None })
+    }
+    let path = tess_occurrence_path(raw)?
+    let mode = reader.u8()?
+    if mode > 1u8 { return .None }
+    let values = if mode == 1u8 { 12u64 } else { 3u64 }
+    for _ in 0..values {
+        let f = typeo_core.read_f64_le(mut reader)?
+        if !f.is_finite() { return .None }
+    }
+    if typeo_core.read_f64_le(mut reader)? != 1.0f64 || reader.u8()? != 0u8 { return .None }
+    reader.skip(80u64)?
+    let component = find_tess_component(data[reader.pos()..])
+    .Some(TessDisplayRecord { offset, path, component })
+}
+
+priv fn next_tess_display_record(data: [u8], start: u64) -> u64 {
+    let n = data.len()
+    let at = start + 1u64
+    while at < n {
+        let pos = data.find(at, n, b"\xFF\xFE\xFF")
+        if pos >= n || n - pos < 4u64 { break }
+        let tag = data[pos - 1u64]
+        if tag == 0x80u8 { return pos }
+        if pos >= TESS_SUB_SHD_CLASS.len() && data[pos - TESS_SUB_SHD_CLASS.len()..pos].eq(TESS_SUB_SHD_CLASS) {
+            return pos
+        }
+        if tag > 0x80u8 && data[pos + 3u64] != 0u8 {
+            let reader = std.bytes.Reader.new(data[pos..])
+            if read_mfc_string(mut reader) is .Some(raw) {
+                if tess_occurrence_path(raw) is .Some(_) { return pos }
+            }
+        }
+        at = pos + 3u64
+    }
+    n
+}
+
+priv fn tess_display_records(data: [u8], mut diag: typeo_core.DiagnosticLog) -> Vec<TessDisplayRecord> {
+    let records: Vec<TessDisplayRecord> = []
+    let n = data.len()
+    let marker = data.find(0u64, n, TESS_SHD_CLASS)
+    if marker >= n { return records }
+    let at = marker + TESS_SHD_CLASS.len()
+    let invalid: u64 = 0u64
+    while at < n {
+        let end = next_tess_display_record(data, at)
+        if records.len() >= TESS_MAX_OCCURRENCES {
+            records.push(TessDisplayRecord { offset: at, path: "", component: .None })
+            diag.warn("sw.tess_display_limit", "assembly display record limit reached; remaining geometry omitted")
+            break
+        }
+        if read_tess_display_record(data[at..end], at, records.is_empty()) is .Some(rec) {
+            records.push(move rec)
+        } else {
+            records.push(TessDisplayRecord { offset: at, path: "", component: .None })
+            invalid += 1u64
+        }
+        at = end
+    }
+    if invalid > 0u64 {
+        diag.warn("sw.tess_display_invalid", "omitted $invalid malformed assembly display record(s)")
+    }
+    records
+}
+
+priv fn tess_display_index(records: [TessDisplayRecord]) -> (std.SecureMap<str, u32>, std.SecureMap<str, u32>) {
+    let by_display: std.SecureMap<str, u32> = sw_secure_map()
+    let by_component: std.SecureMap<str, u32> = sw_secure_map()
+    for i in 0..records.len() {
+        if records[i].component is .Some(c) && !records[i].path.is_empty() {
+            let _ = index_tess_key(mut by_display, records[i].path.clone(), i.to_u32())
+            let _ = index_tess_key(mut by_component, tess_component_key(records[i].path, c.id), i.to_u32())
+        }
+    }
+    (move by_display, move by_component)
+}
+
+priv fn tess_component_mesh(
+    bytes: [u8],
+    path: str,
+    expected_faces: Option<u64>,
+    material: Option<u32>,
+    mut unread: bool,
+) -> Option<typeo_core.TriMesh> {
+    let mesh = typeo_core.TriMesh.new(path_basename(path))
+    mesh.material_index = material
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let .Some((face, next)) = next_tess_table(bytes, at, "", mut unread) else { break }
+        at = next
+        if mesh.vertex_count() + face.vertex_count() > TESS_MAX_ELEMENTS { return .None }
+        let base = mesh.vertex_count().to_u32()
+        mesh.bounds = mesh.bounds.merge(face.bounds)
+        mesh.face_spans.push(typeo_core.FaceSpan {
+            start_index: mesh.indices.len().to_u32(),
+            index_count: face.indices.len().to_u32(),
+        })
+        for i in face.indices { mesh.indices.push(base + i) }
+        mesh.positions.append_move(move face.positions)
+        mesh.normals.append_move(move face.normals)
+    }
+    if mesh.face_spans.is_empty() { return .None }
+    if expected_faces is .Some(n) {
+        if unread || mesh.face_spans.len() != n { return .None }
+    }
+    .Some(mesh)
+}
+
+priv fn tess_component_key(path: str, id: u32) -> str {
+    let last = path_basename(path)
+    let end = if last.len() == path.len() { 0u64 } else { path.len() - last.len() - 1u64 }
+    let parent: view str = path[0u64..end]
+    "$parent/$id"
+}
+
+priv fn tess_rename_matches(
+    inst: AssemblyInstance, component: TessDisplayComponent, directory_stamp: Option<u32> = .None,
+) -> bool {
+    if directory_stamp is .Some(stamp) && stamp != component.stamp { return false }
+    if inst.last_modified_stamp.is_none()
+        && !typeo_core.str_eq_ascii_ci(component.file.replace("\\", "/"), inst.file_path.replace("\\", "/")) { return false }
+    let stamp = inst.last_modified_stamp ?? (directory_stamp ?? 0u32)
+    stamp != 0u32 && stamp != std.u32.MAX && stamp == component.stamp
+        && !inst.config_name.is_empty() && inst.config_name == component.config
+        && typeo_core.str_ends_with_ascii_ci(component.file, ".sldprt")
+        && typeo_core.str_ends_with_ascii_ci(inst.file_path, ".sldprt")
+}
+
+priv fn tess_check_revision(
+    inst: AssemblyInstance, component: TessDisplayComponent, node: u64, mut stale: u64, mut wrong: u64,
+    mut diag: typeo_core.DiagnosticLog,
+) -> bool {
+    if !inst.config_name.is_empty() && !component.config.is_empty() && inst.config_name != component.config {
+        wrong += 1u64
+        if wrong <= 64u64 {
+            diag.push(typeo_core.Diagnostic.warn("sw.tess_configuration_mismatch",
+                "omitted a display record saved for a different configuration at scene node $node").with_entity(node))
+        }
+        return false
+    }
+    if inst.last_modified_stamp is .Some(stamp) && stamp != component.stamp { stale += 1u64 }
+    true
+}
+
+priv fn tess_report_revision(stale: u64, wrong: u64, renamed: u64, mut diag: typeo_core.DiagnosticLog) {
+    if stale > 0u64 {
+        diag.warn("sw.tess_revision_mismatch", "$stale display record(s) have conflicting revision stamps; geometry may be out of date")
+    }
+    if wrong > 64u64 {
+        diag.warn("sw.tess_configuration_mismatch", "omitted ${wrong - 64u64} additional display record(s) saved for a different configuration")
+    }
+    if renamed > 0u64 {
+        diag.warn("sw.tess_renamed_occurrence", "matched $renamed differently named occurrence(s) by component ID within the same parent; cached geometry may be out of date")
+    }
+}
+
+priv fn link_inline_tessellation(
+    data: [u8],
+    records: [TessDisplayRecord],
+    tree: AssemblyTree,
+    index: TessSceneIndex,
+    mut scene: typeo_core.SceneIR,
+    mut diag: typeo_core.DiagnosticLog,
+) {
+    let by_model: std.SecureMap<str, u32> = sw_secure_map()
+    let (by_display, by_component) = tess_display_index(records)
+    let material: Option<u32> = if scene.materials.len() == 1u64 { .Some(0u32) } else { .None }
+    let unplaced: u64 = 0u64
+    let renamed = 0u64
+    let stale = 0u64
+    let wrong = 0u64
+    let unread = false
+    for i in 0..records.len() {
+        let rec = records[i]
+        if rec.path.is_empty() { continue }
+        let end = if i + 1u64 == records.len() { data.len() } else { records[i + 1u64].offset }
+        let bytes = data[rec.offset..end]
+        let named = index.by_path.get_cloned_str(rec.path)
+        let node = if named is .Some(id) {
+            id
+        } else if rec.component is .Some(c) {
+            let key = tess_component_key(rec.path, c.id)
+            if by_component.get_cloned_str(key) == .Some(i.to_u32()) {
+                index.by_component.get_cloned_str(key) ?? std.u32.MAX
+            } else { std.u32.MAX }
+        } else { std.u32.MAX }
+        let ni = node.to_u64()
+        if ni >= index.occurrences.len() {
+            if bytes.find(0u64, bytes.len(), TESS_STRIPS) < bytes.len() { unplaced += 1u64 }
+            continue
+        }
+        let inst = tree.instances[index.occurrences[ni].instance.to_u64()]
+        if !inst.children.is_empty() { continue }
+        if named is .None && !index.occurrences[ni].visible { continue }
+        if !index.occurrences[ni].visible && bytes.find(0u64, bytes.len(), TESS_STRIPS) >= bytes.len() { continue }
+        let .Some(component) = rec.component else { unplaced += 1u64; continue }
+        if by_display.get_cloned_str(rec.path) != .Some(i.to_u32()) { unplaced += 1u64; continue }
+        if !inst.component_id.is_empty() && inst.component_id != "${component.id}" { unplaced += 1u64; continue }
+        if named is .None {
+            if !tess_rename_matches(inst, component) {
+                unplaced += 1u64
+                continue
+            }
+            renamed += 1u64
+        }
+        if !tess_check_revision(inst, component, ni, mut stale, mut wrong, mut diag) { continue }
+        let scope = index.occurrences[ni].reuse_scope
+        let key = if scope == .Some(0u32) { inst.config_name.clone() } else { tess_part_identity(inst) }
+        let model = "${scope ?? 0u32}:${inst.model_ref.len()}:${inst.model_ref}${component.stamp}:$key"
+        let reusable = scope.is_some() && !inst.model_ref.is_empty() && inst.config_name == component.config
+        if tess_component_mesh(bytes, rec.path, .None, material, mut unread) is .Some(mesh) {
+            let mesh_id = scene.add_mesh(move mesh)
+            scene.nodes[ni].mesh_indices.push(mesh_id)
+            if reusable {
+                let unique = if by_model.contains_str(model) { std.u32.MAX } else { mesh_id }
+                by_model.insert(move model, unique)
+            }
+        } else if reusable && bytes.find(0u64, bytes.len(), TESS_STRIPS) >= bytes.len() {
+            let .Some(mesh) = by_model.get_cloned_str(model) else { continue }
+            if mesh != std.u32.MAX && scene.nodes[ni].mesh_indices.is_empty() {
+                scene.nodes[ni].mesh_indices.push(mesh)
+            }
+        }
+    }
+    if unplaced > 0u64 {
+        diag.warn("sw.tess_unmatched_occurrence", "omitted $unplaced display record(s) without a unique occurrence matching the saved identity, configuration and revision")
+    }
+    if unread {
+        diag.warn("sw.tess_partial_display", "unread inline face table; saved assembly display may be incomplete")
+    }
+    tess_report_revision(stale, wrong, renamed, mut diag)
+}
+
+priv fn build_assembly_cache(
+    archive: typeo_core.ContainerArchive,
+    tree: AssemblyTree,
+    streams: DisplayStreams,
+    mut scene: typeo_core.SceneIR,
+    mut diag: typeo_core.DiagnosticLog,
+) -> (Vec<u32>, Vec<TessOccurrence>, bool) {
+    let index = TessSceneIndex {
+        by_path: sw_secure_map(),
+        by_component: sw_secure_map(),
+        owners: sw_secure_map(),
+        ancestors: [(std.text.lower(path_stem(tree.top_file_path)), 1u32)],
+        visited: Vec.filled(tree.instances.len(), false),
+    }
+    let roots = add_assembly_scene_nodes(
+        tree, tree.root_instances.view_of(), "", true, 0u64,
+        mut index, mut scene,
+    )
+    if index.invalid {
+        diag.warn("sw.tess_occurrence_tree_invalid", "duplicate, cyclic, missing or over-limit assembly occurrences cannot be placed uniquely")
+    }
+    let scoped = !streams.slotted.is_empty()
+    let display_path = if scoped {
+        if streams.slotted.len() != 1u64 { return (move roots, move index.occurrences, false) }
+        archive.entries_view()[streams.slotted[0]].path.clone()
+    } else {
+        if !streams.allow_shared { return (move roots, move index.occurrences, false) }
+        "Contents/DisplayLists"
+    }
+    let display = archive.get_bytes_ci(display_path) ?? b""
+    let records = tess_display_records(display, mut diag)
+    let linked = if !scoped && archive.get_bytes_ci("FaceTessellations/Directory") is .Some(dir) {
+        if dir.len() >= 4u64 && std.bytes.load_u32_le(dir, 0u64) == 2u32 {
+            link_indexed_tessellation(archive, dir, records.view_of(), tree, index, mut scene, mut diag)
+            true
+        } else {
+            diag.warn("sw.tess_directory_invalid", "unsupported FaceTessellations directory; component placements are unavailable")
+            false
+        }
+    } else if !records.is_empty() && display.find(0u64, display.len(), TESS_STRIPS) < display.len() {
+        link_inline_tessellation(display, records.view_of(), tree, index, mut scene, mut diag)
+        true
+    } else {
+        false
+    }
+    (move roots, move index.occurrences, linked)
+}
+
+priv fn report_missing_displays(
+    tree: AssemblyTree, occurrences: [TessOccurrence], scene: typeo_core.SceneIR, mut diag: typeo_core.DiagnosticLog,
+) {
+    let missing: u64 = 0u64
+    for ni in 0..occurrences.len() {
+        let occ = occurrences[ni]
+        if !occ.visible || !scene.nodes[ni].mesh_indices.is_empty() { continue }
+        if tree.instances[occ.instance.to_u64()].children.is_empty() { missing += 1u64 }
+    }
+    if missing > 0u64 {
+        diag.warn("sw.tess_missing_component", "$missing visible leaf occurrence(s) lack a matched display mesh; assembly geometry is incomplete")
+    }
+}

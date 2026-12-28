@@ -38,6 +38,25 @@ pub struct StepAssemblyPart {
     pub transform_in_mm: bool = true
 }
 
+@derive(Copy, Eq, Show)
+pub enum StepComponent {
+    Part { index: u64 }
+    Assembly { index: u64 }
+}
+
+@derive(Eq, Show)
+pub struct StepOccurrence {
+    pub component: StepComponent
+    pub name: str
+    pub placement_mm: typeo_core.Mat4 = typeo_core.Mat4.identity()
+}
+
+@derive(Eq, Show)
+pub struct StepAssemblyGroup {
+    pub name: str
+    pub children: Vec<StepOccurrence>
+}
+
 /// Sequential STEP Part 21 entity buffer with deterministic `#1, #2, ...` numbering.
 /// Streams directly into a pre-sized `std.bytes.Bytes` buffer and converts via zero-copy move.
 priv struct StepWriter {
@@ -112,33 +131,28 @@ priv fn StepWriter.push_real_list(mut w: StepWriter, vals: [f64]) fails { typeo_
     w.buf.push_byte(')')
 }
 
-/// Appends a STEP Part 21 single-quoted string literal with `'` escaped as `''` and control
-/// characters sanitized to spaces, using a single-slice fast path when clean.
 priv fn push_step_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('\'')
-    let n = s.len()
-    let chunk_start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b = s.byte(i)
-        if b == '\'' || b < 32u8 || b == 127u8 {
-            if i > chunk_start {
-                out.push_str_range(s, chunk_start, i - chunk_start)
-            }
-            if b == '\'' {
-                out.push_str("''")
-            } else {
-                out.push_byte(' ')
-            }
-            chunk_start = i + 1u64
+    let width = 0u64
+    for cp in s.chars() {
+        let next = if cp > 0xffffu32 { 8u64 } else if cp > 127u32 { 4u64 } else { 0u64 }
+        if width != next {
+            if width != 0u64 { out.push_str("\\X0\\") }
+            if next == 4u64 { out.push_str("\\X2\\") }
+            if next == 8u64 { out.push_str("\\X4\\") }
+            width = next
         }
-        i += 1u64
+        if width != 0u64 {
+            out.push_hex(cp.to_u64(), width, std.enc.Case.Upper)
+        } else if cp < 32u32 || cp == 127u32 {
+            out.push_byte(' ')
+        } else {
+            let b = cp.to_u8()
+            if b == '\'' || b == '\\' { out.push_byte(b) }
+            out.push_byte(b)
+        }
     }
-    if chunk_start == 0u64 {
-        out.push_str(s)
-    } else if chunk_start < n {
-        out.push_str_range(s, chunk_start, n - chunk_start)
-    }
+    if width != 0u64 { out.push_str("\\X0\\") }
     out.push_byte('\'')
 }
 
@@ -302,8 +316,13 @@ priv fn emit_axis2_from_frame(
 }
 
 /// Extracts a rigid `AXIS2_PLACEMENT_3D` from a 4x4 row-major placement transform.
-priv fn emit_axis2_from_mat4(mut w: StepWriter, name: str, mat: typeo_core.Mat4, trans_scale: f64) -> u64 fails { typeo_core.ExportError } {
-    let origin = typeo_core.Vec3.new(mat.m[3] * trans_scale, mat.m[7] * trans_scale, mat.m[11] * trans_scale)
+priv fn emit_axis2_from_mat4(mut w: StepWriter, name: str, mat: typeo_core.Mat4) -> u64 fails { typeo_core.ExportError } {
+    if !mat.is_rigid_placement() {
+        fail typeo_core.ExportError.UnsupportedGeometry {
+            detail: "assembly occurrence '$name' requires a finite, right-handed rigid placement",
+        }
+    }
+    let origin = typeo_core.Vec3.new(mat.m[3], mat.m[7], mat.m[11])
     let x_raw = typeo_core.Vec3.new(mat.m[0], mat.m[4], mat.m[8])
     let z_raw = typeo_core.Vec3.new(mat.m[2], mat.m[6], mat.m[10])
     emit_axis2(mut w, name, origin, z_raw, x_raw)?
@@ -631,8 +650,9 @@ priv fn emit_surface(
     body_gen: u32,
     mut surf_step: Vec<u64>,
     mut surf_gen: Vec<u32>,
+    datum: Option<typeo_core.Vec3>,
 ) -> u64 fails { typeo_core.ExportError } {
-    emit_surface_depth(mut w, model, m, is_id, scale, uniform_scale, reflected, surf_id, 0u64, body_gen, mut surf_step, mut surf_gen)?
+    emit_surface_depth(mut w, model, m, is_id, scale, uniform_scale, reflected, surf_id, 0u64, body_gen, mut surf_step, mut surf_gen, datum)?
 }
 
 priv fn emit_surface_depth(
@@ -648,6 +668,7 @@ priv fn emit_surface_depth(
     body_gen: u32,
     mut surf_step: Vec<u64>,
     mut surf_gen: Vec<u32>,
+    datum: Option<typeo_core.Vec3> = .None,
 ) -> u64 fails { typeo_core.ExportError } {
     if depth >= MAX_SURFACE_CHAIN_DEPTH {
         fail typeo_core.ExportError.InvalidTopology { detail: "cyclic or overly deep offset surface chain" }
@@ -686,7 +707,9 @@ priv fn emit_surface_depth(
             if !r_val.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
-            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+            let placement = frame.clone()
+            if datum is .Some(direction) { placement.ref_direction = direction }
+            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, placement)?
             let id = w.begin_entity("CYLINDRICAL_SURFACE('',")
             w.push_ref(ax)
             w.buf.push_byte(',')
@@ -696,7 +719,8 @@ priv fn emit_surface_depth(
             id
         },
         .Cone { frame, radius, semi_angle_rad } => {
-            if radius < 0.0f64 || !radius.is_finite() || !semi_angle_rad.is_finite() {
+            if radius < 0.0f64 || !radius.is_finite() || !semi_angle_rad.is_finite()
+                || semi_angle_rad == 0.0f64 || semi_angle_rad.abs() >= 0.5f64 * std.f64.PI {
                 fail typeo_core.ExportError.InvalidTopology { detail: "cone radius/angle invalid" }
             }
             let (rad_scale, out_angle) = match uniform_scale {
@@ -718,13 +742,18 @@ priv fn emit_surface_depth(
             if !r_val.is_finite() || !out_angle.is_finite() {
                 fail typeo_core.ExportError.EncodeFailed { detail: "non-finite floating-point value in STEP export" }
             }
-            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, frame)?
+            if out_angle == 0.0f64 || out_angle.abs() >= 0.5f64 * std.f64.PI {
+                fail typeo_core.ExportError.InvalidTopology { detail: "degenerate transformed cone angle" }
+            }
+            let placement = frame.clone()
+            if out_angle < 0.0f64 { placement.axis = placement.axis.neg() }
+            let ax = emit_axis2_from_frame(mut w, m, is_id, scale, placement)?
             let id = w.begin_entity("CONICAL_SURFACE('',")
             w.push_ref(ax)
             w.buf.push_byte(',')
             push_step_real(mut w.buf, r_val)?
             w.buf.push_byte(',')
-            push_step_real(mut w.buf, out_angle)?
+            push_step_real(mut w.buf, out_angle.abs())?
             w.buf.push_byte(')')
             w.end_entity()
             id
@@ -1153,20 +1182,80 @@ priv fn emit_curve_3d(
 /// Largest `UNCERTAINTY_MEASURE_WITH_UNIT` written, in millimeters. Readers simplify and merge
 /// geometry within it across the whole file, so one loose edge must not coarsen every other face.
 priv const MAX_UNCERTAINTY_MM: f64 = 5.0e-3f64
+priv const MIN_UNCERTAINTY_MM: f64 = 1.0e-5f64
 
-/// Computes the geometric tolerance in millimeters across a model, from `1e-5` to `MAX_UNCERTAINTY_MM`.
-priv fn compute_uncertainty_mm(model: typeo_core.BRepModel) -> f64 {
-    let scale = if model.units_mm { 1.0f64 } else { 1000.0f64 }
-    let tol = 1.0e-5f64
-    for v in model.vertices {
-        let vt = v.tolerance * scale
-        if vt.is_finite() && vt > tol && vt <= 1.0f64 { tol = vt }
+priv fn emitted_step_loops(model: typeo_core.BRepModel) -> Vec<bool> {
+    let used = Vec.filled(model.loops.len(), false)
+    for body in model.bodies {
+        for shell in body.shells {
+            for face in model.shells[shell.to_u64()].faces {
+                for ring in model.faces[face.to_u64()].loops { used[ring.to_u64()] = true }
+            }
+        }
     }
-    for e in model.edges {
-        let et = e.tolerance * scale
-        if et.is_finite() && et > tol && et <= 1.0f64 { tol = et }
+    used
+}
+
+priv fn compute_uncertainty_mm(model: typeo_core.BRepModel, used: [bool]) -> f64 {
+    let scale = if model.units_mm { 1.0f64 } else { 1000.0f64 }
+    let tol = MIN_UNCERTAINTY_MM
+    for i in 0..model.loops.len() {
+        if !used[i] { continue }
+        for coedge in model.loops[i].coedges {
+            let e = model.edges[coedge.edge.to_u64()]
+            let a = model.vertices[e.start_vertex.to_u64()]
+            let b = model.vertices[e.end_vertex.to_u64()]
+            for t in [e.tolerance, a.tolerance, b.tolerance] {
+                let mm = t * scale
+                if mm.is_finite() && mm > tol && mm <= 1.0f64 { tol = mm }
+            }
+        }
     }
     std.f64.min(tol, MAX_UNCERTAINTY_MM)
+}
+
+priv fn spline_within_chord(
+    model: typeo_core.BRepModel, curve: typeo_core.Curve3DId, origin: typeo_core.Vec3,
+    axis: typeo_core.Vec3, length: f64, radius: f64,
+) -> bool {
+    let .Some(i) = peek_curve3d_index(model, curve.to_u64()) else { return false }
+    let .BSplineCurve { control_points, closed, .. } = model.curves_3d[i] else { return false }
+    if closed || control_points.len() < 3u64 || control_points.len() > 256u64 { return false }
+    let curved = false
+    for p in control_points {
+        let delta = p.sub(origin)
+        let along = delta.dot(axis)
+        if along < -radius || along > length + radius { return false }
+        let sag_sq = delta.cross(axis).norm_sq()
+        if sag_sq > radius * radius { return false }
+        if sag_sq > 1.0e-20f64 * length * length { curved = true }
+    }
+    curved
+}
+
+priv fn has_subtolerance_lens(model: typeo_core.BRepModel, used: [bool], uncertainty_mm: f64) -> bool {
+    if uncertainty_mm <= MIN_UNCERTAINTY_MM { return false }
+    let tol = if model.units_mm { uncertainty_mm } else { uncertainty_mm * 0.001f64 }
+    for i in 0..model.loops.len() {
+        if !used[i] { continue }
+        let ring = model.loops[i]
+        if !ring.outer || ring.coedges.len() != 2u64 { continue }
+        let a = model.edges[ring.coedges[0].edge.to_u64()]
+        let b = model.edges[ring.coedges[1].edge.to_u64()]
+        if a.start_vertex == a.end_vertex || a.curve == b.curve { continue }
+        if !(a.start_vertex == b.start_vertex && a.end_vertex == b.end_vertex)
+            && !(a.start_vertex == b.end_vertex && a.end_vertex == b.start_vertex) { continue }
+        let .Some(ca) = a.curve else { continue }
+        let .Some(cb) = b.curve else { continue }
+        let start = model.vertices[a.start_vertex.to_u64()].point
+        let chord = model.vertices[a.end_vertex.to_u64()].point.sub(start)
+        let .Some(axis) = chord.normalize() else { continue }
+        let length = chord.norm()
+        let radius = std.f64.min(tol, 0.1f64 * length)
+        if spline_within_chord(model, ca, start, axis, length, radius)
+            && spline_within_chord(model, cb, start, axis, length, radius) { return true }
+    }
+    false
 }
 
 /// Validates a [[typeo_core.BRepModel]] before STEP emission.
@@ -1412,6 +1501,91 @@ priv fn revolution_enclosed_pole(
     }
 }
 
+priv struct MajorArc {
+    priv origin: typeo_core.Vec3
+    priv radius: f64
+    priv axis: typeo_core.Vec3
+    priv midpoint: typeo_core.Vec3
+}
+
+priv fn major_arc(model: typeo_core.BRepModel, ei: u64) -> Option<MajorArc> {
+    let edge = model.edges[ei]
+    let .Some(cid) = edge.curve else { return .None }
+    let .Some(ci) = peek_curve3d_index(model, cid.to_u64()) else { return .None }
+    let .Circle { frame, radius } = model.curves_3d[ci] else { return .None }
+    let .Some(axis) = frame.axis.normalize() else { return .None }
+    let start = model.vertices[edge.start_vertex.to_u64()].point.sub(frame.origin)
+    let end = model.vertices[edge.end_vertex.to_u64()].point.sub(frame.origin)
+    let .Some(a) = start.sub(axis.scale(start.dot(axis))).normalize() else { return .None }
+    let .Some(b) = end.sub(axis.scale(end.dot(axis))).normalize() else { return .None }
+    let directed_axis = if edge.same_sense { axis } else { axis.neg() }
+    if a.cross(b).dot(directed_axis) >= -1.0e-8f64 { return .None }
+    let .Some(bisector) = a.add(b).normalize() else { return .None }
+    .Some(MajorArc {
+        origin: frame.origin, radius, axis: directed_axis,
+        midpoint: frame.origin.sub(bisector.scale(radius)),
+    })
+}
+
+priv fn thin_annular_arc_splits(model: typeo_core.BRepModel) -> Vec<bool> {
+    let split: Vec<bool> = Vec.filled(model.edges.len(), false)
+    for face in model.faces {
+        let .Some(si) = peek_surface_index(model, face.surface.to_u64()) else { continue }
+        if !(model.surfaces[si] is .Plane { .. }) { continue }
+        for lid in face.loops {
+            let uses = model.loops[lid.to_u64()].coedges.view_of()
+            if uses.len() != 4u64 { continue }
+            for i in 0..2u64 {
+                let left = uses[i]
+                let right = uses[i + 2u64]
+                let .Some(a) = major_arc(model, left.edge.to_u64()) else { continue }
+                let .Some(b) = major_arc(model, right.edge.to_u64()) else { continue }
+                let gap = (a.radius - b.radius).abs()
+                if gap <= 0.0f64 || gap > 0.001f64 * std.f64.min(a.radius, b.radius) { continue }
+                if a.origin.dist(b.origin) > 1.0e-8f64 * a.radius { continue }
+                let orientation = if left.forward == right.forward { -1.0f64 } else { 1.0f64 }
+                if orientation * a.axis.dot(b.axis) < 1.0f64 - 1.0e-10f64 { continue }
+                split[left.edge.to_u64()] = true
+                split[right.edge.to_u64()] = true
+            }
+        }
+    }
+    split
+}
+
+priv fn emit_vertex_point(mut w: StepWriter, point: typeo_core.Vec3) -> u64 fails { typeo_core.ExportError } {
+    let cp = emit_cartesian_point(mut w, "", point)?
+    let vp = w.begin_entity("VERTEX_POINT('',")
+    w.push_ref(cp)
+    w.buf.push_byte(')')
+    w.end_entity()
+    vp
+}
+
+priv fn emit_edge_curve(mut w: StepWriter, start: u64, end: u64, curve: u64, sense: bool) -> u64 {
+    let ec = w.begin_entity("EDGE_CURVE('',")
+    w.push_ref(start)
+    w.buf.push_byte(',')
+    w.push_ref(end)
+    w.buf.push_byte(',')
+    w.push_ref(curve)
+    w.buf.push_byte(',')
+    w.buf.push_str(step_bool(sense))
+    w.buf.push_byte(')')
+    w.end_entity()
+    ec
+}
+
+priv fn emit_oriented_edge(mut w: StepWriter, ec: u64, forward: bool) -> u64 {
+    let oe = w.begin_entity("ORIENTED_EDGE('',*,*,")
+    w.push_ref(ec)
+    w.buf.push_byte(',')
+    w.buf.push_str(step_bool(forward))
+    w.buf.push_byte(')')
+    w.end_entity()
+    oe
+}
+
 /// Emits all bodies, shells, faces, loops, edges, vertices, surfaces, curves, and color styles
 /// for `model`, sharing emitted `VERTEX_POINT`, `EDGE_CURVE`, and `SURFACE` entities within each body.
 priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> EmittedBodies fails { typeo_core.ExportError } {
@@ -1422,13 +1596,20 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
     // Allocate vertex/edge/surface STEP ID caches ONCE and reuse across bodies via generation stamps.
     let vtx_step: Vec<u64> = Vec.filled(model.vertices.len(), 0u64)
     let vtx_gen: Vec<u32> = Vec.filled(model.vertices.len(), 0u32)
-    let edge_step: Vec<u64> = Vec.filled(model.edges.len(), 0u64)
+    let split = thin_annular_arc_splits(model)
+    let edge_step: Vec<(u64, u64)> = Vec.filled(model.edges.len(), (0u64, 0u64))
     let edge_gen: Vec<u32> = Vec.filled(model.edges.len(), 0u32)
     let surf_step: Vec<u64> = Vec.filled(model.surfaces.len(), 0u64)
     let surf_gen: Vec<u32> = Vec.filled(model.surfaces.len(), 0u32)
+    let surface_uses = Vec.filled(model.surfaces.len(), 0u8)
+    for face in model.faces {
+        let si = face.surface.to_u64()
+        if surface_uses[si] < 2u8 { surface_uses[si] += 1u8 }
+    }
 
     for bi in 0..model.bodies.len() {
         let body_gen = (bi + 1u64).to_u32()
+        let sheet = model.bodies[bi].kind is .Sheet
         let body_is_id = is_identity_mat4(model.bodies[bi].transform)
         let body_mat = model.bodies[bi].transform.clone()
         let (uniform_scale, body_reflected) = body_mat_check(body_mat, body_is_id)?
@@ -1441,19 +1622,22 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
             let face_step_ids: Vec<u64> = Vec.with_capacity(model.shells[si].faces.len())
             for fid in model.shells[si].faces {
                 let fi = fid.to_u64()
+                let surface = model.faces[fi].surface
+                let datum: Option<typeo_core.Vec3> = if sheet && surface_uses[surface.to_u64()] == 1u8 {
+                    sheet_cylinder_datum(model, model.faces[fi])
+                } else { .None }
                 let surf_id_step = emit_surface(
                     mut w, model, body_mat, body_is_id, scale, uniform_scale, body_reflected,
-                    model.faces[fi].surface, body_gen, mut surf_step, mut surf_gen,
+                    surface, body_gen, mut surf_step, mut surf_gen, datum,
                 )?
+                let distinguish_outer = !sheet || model.faces[fi].loops.len() == 1u64 || model.surfaces[surface.to_u64()] is .Plane
                 let bound_ids: Vec<u64> = Vec.with_capacity(model.faces[fi].loops.len() + 1u64)
                 for lid in model.faces[fi].loops {
                     let li = lid.to_u64()
                     let oe_ids: Vec<u64> = Vec.with_capacity(model.loops[li].coedges.len())
                     for ce in model.loops[li].coedges {
                         let ei = ce.edge.to_u64()
-                        let ec_id = if edge_gen[ei] == body_gen {
-                            edge_step[ei]
-                        } else {
+                        if edge_gen[ei] != body_gen {
                             let e = model.edges[ei]
                             let sv_i = e.start_vertex.to_u64()
                             let ev_i = e.end_vertex.to_u64()
@@ -1462,11 +1646,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                             let sv_step = if vtx_gen[sv_i] == body_gen {
                                 vtx_step[sv_i]
                             } else {
-                                let cp = emit_cartesian_point(mut w, "", sv_pt)?
-                                let vp = w.begin_entity("VERTEX_POINT('',")
-                                w.push_ref(cp)
-                                w.buf.push_byte(')')
-                                w.end_entity()
+                                let vp = emit_vertex_point(mut w, sv_pt)?
                                 vtx_step[sv_i] = vp
                                 vtx_gen[sv_i] = body_gen
                                 vp
@@ -1474,11 +1654,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                             let ev_step = if vtx_gen[ev_i] == body_gen {
                                 vtx_step[ev_i]
                             } else {
-                                let cp = emit_cartesian_point(mut w, "", ev_pt)?
-                                let vp = w.begin_entity("VERTEX_POINT('',")
-                                w.push_ref(cp)
-                                w.buf.push_byte(')')
-                                w.end_entity()
+                                let vp = emit_vertex_point(mut w, ev_pt)?
                                 vtx_step[ev_i] = vp
                                 vtx_gen[ev_i] = body_gen
                                 vp
@@ -1489,28 +1665,21 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                                 .None => false,
                             }
                             let ec_sense = if flip_ec { !e.same_sense } else { e.same_sense }
-                            let ec = w.begin_entity("EDGE_CURVE('',")
-                            w.push_ref(sv_step)
-                            w.buf.push_byte(',')
-                            w.push_ref(ev_step)
-                            w.buf.push_byte(',')
-                            w.push_ref(c_step)
-                            w.buf.push_byte(',')
-                            w.buf.push_str(step_bool(ec_sense))
-                            w.buf.push_byte(')')
-                            w.end_entity()
-                            edge_step[ei] = ec
+                            if split[ei] && major_arc(model, ei) is .Some(arc) {
+                                let mid = emit_vertex_point(mut w, transform_point_mm(body_mat, body_is_id, scale, arc.midpoint))?
+                                let first = emit_edge_curve(mut w, sv_step, mid, c_step, ec_sense)
+                                let second = emit_edge_curve(mut w, mid, ev_step, c_step, ec_sense)
+                                edge_step[ei] = (first, second)
+                            } else {
+                                edge_step[ei] = (emit_edge_curve(mut w, sv_step, ev_step, c_step, ec_sense), 0u64)
+                            }
                             edge_gen[ei] = body_gen
-                            ec
                         }
+                        let (first, second) = edge_step[ei]
                         let oe_fwd = if body_reflected { !ce.forward } else { ce.forward }
-                        let oe = w.begin_entity("ORIENTED_EDGE('',*,*,")
-                        w.push_ref(ec_id)
-                        w.buf.push_byte(',')
-                        w.buf.push_str(step_bool(oe_fwd))
-                        w.buf.push_byte(')')
-                        w.end_entity()
-                        oe_ids.push(oe)
+                        if second != 0u64 && !ce.forward { oe_ids.push(emit_oriented_edge(mut w, second, oe_fwd)) }
+                        oe_ids.push(emit_oriented_edge(mut w, first, oe_fwd))
+                        if second != 0u64 && ce.forward { oe_ids.push(emit_oriented_edge(mut w, second, oe_fwd)) }
                     }
                     if body_reflected {
                         oe_ids.reverse()
@@ -1519,7 +1688,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                     w.push_ref_list(oe_ids.view_of())
                     w.buf.push_byte(')')
                     w.end_entity()
-                    let bound_id = if model.loops[li].outer {
+                    let bound_id = if distinguish_outer && model.loops[li].outer {
                         let id = w.begin_entity("FACE_OUTER_BOUND('',")
                         w.push_ref(el_id)
                         w.buf.push_str(",.T.)")
@@ -1536,11 +1705,7 @@ priv fn emit_model_bodies(mut w: StepWriter, model: typeo_core.BRepModel) -> Emi
                 }
                 if revolution_enclosed_pole(model, fi) is .Some(pole_pt) {
                     let pole_mm = transform_point_mm(body_mat, body_is_id, scale, pole_pt)
-                    let cp_pole = emit_cartesian_point(mut w, "", pole_mm)?
-                    let vp_pole = w.begin_entity("VERTEX_POINT('',")
-                    w.push_ref(cp_pole)
-                    w.buf.push_byte(')')
-                    w.end_entity()
+                    let vp_pole = emit_vertex_point(mut w, pole_mm)?
                     let vl_pole = w.begin_entity("VERTEX_LOOP('',")
                     w.push_ref(vp_pole)
                     w.buf.push_byte(')')
@@ -1807,19 +1972,11 @@ priv fn estimate_step_cap(model: typeo_core.BRepModel) -> u64 {
     std.num.min<u64>(est, 64u64 * 1024u64 * 1024u64)
 }
 
-/// Exports a single [[typeo_core.BRepModel]] to ISO 10303-21 STEP (AP214 or AP242).
-pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fails { typeo_core.ExportError } {
-    validate_brep_for_step(model)?
-    let w = StepWriter.new(estimate_step_cap(model))
-    emit_step_header(mut w.buf, options)
-
-    let unc = compute_uncertainty_mm(model)
-    let ctx = emit_shared_context(mut w, options.schema, unc)?
-
+priv fn emit_product(mut w: StepWriter, name: str, ctx: StepContextIds) -> (u64, u64, u64) {
     let prod = w.begin_entity("PRODUCT(")
-    push_step_str(mut w.buf, options.product_name)
+    push_step_str(mut w.buf, name)
     w.buf.push_byte(',')
-    push_step_str(mut w.buf, options.product_name)
+    push_step_str(mut w.buf, name)
     w.buf.push_str(",'',(")
     w.push_ref(ctx.prod_ctx)
     w.buf.push_str("))")
@@ -1827,11 +1984,10 @@ pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fai
     let pdf = w.emit("PRODUCT_DEFINITION_FORMATION('','',#$prod)")
     let pd = w.emit("PRODUCT_DEFINITION('design','',#$pdf,#${ctx.pd_ctx})")
     let pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$pd)")
-    let _cat = w.emit("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$prod))")
+    (prod, pd, pds)
+}
 
-    let bodies = emit_model_bodies(mut w, model)?
-    let _ = emit_product_shape(mut w, options.product_name, pds, ctx.geom_ctx, bodies)?
-
+priv fn finish_step(move w: StepWriter, ctx: StepContextIds) -> str {
     if !w.styled_items.is_empty() {
         let _pres = w.begin_entity("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',")
         w.push_ref_list(w.styled_items.view_of())
@@ -1845,112 +2001,204 @@ pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fai
     w.buf.into_str_lossy()
 }
 
-/// Internal per-part emitted STEP handles for assembly linking (keeps zero forward references).
-priv struct EmittedPartHandle {
-    priv prod_id: u64
-    priv pd_id: u64
-    priv sr_id: u64
-    priv child_origin_ax: u64
-    priv placed_ax: u64
-    priv inst_name: str
+/// Exports a single [[typeo_core.BRepModel]] to ISO 10303-21 STEP (AP214 or AP242).
+pub fn export_step(model: typeo_core.BRepModel, options: StepOptions) -> str fails { typeo_core.ExportError } {
+    let (text, _) = export_step_with_uncertainty(model, options)?
+    text
 }
 
-/// Exports a multi-part assembly to ISO 10303-21 STEP (AP214 or AP242) using
-/// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`, `ITEM_DEFINED_TRANSFORMATION`, and
-/// `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`.
+pub fn export_step_with_uncertainty(
+    model: typeo_core.BRepModel, options: StepOptions,
+) -> (str, f64) fails { typeo_core.ExportError } {
+    validate_brep_for_step(model)?
+    let w = StepWriter.new(estimate_step_cap(model))
+    emit_step_header(mut w.buf, options)
+    let used = emitted_step_loops(model)
+    let uncertainty = compute_uncertainty_mm(model, used.view_of())
+    if has_subtolerance_lens(model, used.view_of(), uncertainty) { uncertainty = MIN_UNCERTAINTY_MM }
+    let ctx = emit_shared_context(mut w, options.schema, uncertainty)?
+    let (prod, _, pds) = emit_product(mut w, options.product_name, ctx)
+    let _cat = w.emit("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$prod))")
+    let bodies = emit_model_bodies(mut w, model)?
+    let _ = emit_product_shape(mut w, options.product_name, pds, ctx.geom_ctx, bodies)?
+    (finish_step(move w, ctx), uncertainty)
+}
+
+@derive(Copy)
+priv struct ProductHandle {
+    priv pd_id: u64
+    priv sr_id: u64
+    priv origin_ax: u64
+}
+
 pub fn export_step_assembly(parts: [StepAssemblyPart], options: StepOptions) -> str fails { typeo_core.ExportError } {
-    if parts.is_empty() {
-        fail typeo_core.ExportError.EmptyModel
+    let children: Vec<StepOccurrence> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let name = if parts[i].instance_name.is_empty() {
+            let base = if parts[i].name.is_empty() { "Part_$i" } else { parts[i].name.clone() }
+            "${base}-${i + 1u64}"
+        } else {
+            parts[i].instance_name.clone()
+        }
+        let scale = if parts[i].transform_in_mm { 1.0f64 } else { 1000.0f64 }
+        children.push(StepOccurrence {
+            component: .Part { index: i },
+            name,
+            placement_mm: parts[i].transform.scaled_translation(scale),
+        })
     }
-    let max_unc = 1.0e-5f64
+    let root = StepAssemblyGroup { name: options.product_name.clone(), children: move children }
+    export_step_hierarchy(parts, [move root], options)?
+}
+
+priv fn validate_hierarchy(part_count: u64, groups: [StepAssemblyGroup]) fails { typeo_core.ExportError } {
+    if part_count == 0u64 || groups.is_empty() { fail typeo_core.ExportError.EmptyModel }
+    let used: Vec<bool> = Vec.with_capacity(part_count + groups.len())
+    for _ in 0..part_count + groups.len() { used.push(false) }
+    for i in 0..groups.len() {
+        if groups[i].children.is_empty() { fail typeo_core.ExportError.EmptyModel }
+        for child in groups[i].children {
+            match child.component {
+                .Part { index } => {
+                    if index >= part_count {
+                        fail typeo_core.ExportError.InvalidTopology { detail: "unknown assembly part index $index" }
+                    }
+                    used[index] = true
+                },
+                .Assembly { index } => {
+                    if index >= i {
+                        fail typeo_core.ExportError.InvalidTopology { detail: "subassembly $index must precede group $i" }
+                    }
+                    used[part_count + index] = true
+                },
+            }
+        }
+    }
+    for i in 0..used.len() - 1u64 {
+        if !used[i] {
+            fail typeo_core.ExportError.InvalidTopology { detail: "unreferenced STEP assembly product" }
+        }
+    }
+}
+
+priv fn emit_occurrence(
+    mut w: StepWriter,
+    number: u64,
+    name: str,
+    parent: ProductHandle,
+    child: ProductHandle,
+    placed_ax: u64,
+) {
+    let nauo = w.begin_entity("NEXT_ASSEMBLY_USAGE_OCCURRENCE('")
+    w.buf.push_u64(number)
+    w.buf.push_str("',")
+    push_step_str(mut w.buf, name)
+    w.buf.push_str(",'',")
+    w.push_ref(parent.pd_id)
+    w.buf.push_byte(',')
+    w.push_ref(child.pd_id)
+    w.buf.push_str(",$)")
+    w.end_entity()
+    let nauo_pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$nauo)")
+    let idt = w.emit("ITEM_DEFINED_TRANSFORMATION('','',#${child.origin_ax},#$placed_ax)")
+    let rr = w.emit("(REPRESENTATION_RELATIONSHIP('','',#${child.sr_id},#${parent.sr_id})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$idt)SHAPE_REPRESENTATION_RELATIONSHIP())")
+    let _cdsr = w.emit("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rr,#$nauo_pds)")
+}
+
+priv fn part_export_error(name: str, move err: typeo_core.ExportError) -> typeo_core.ExportError {
+    match move err {
+        .InvalidTopology { detail } => .InvalidTopology { detail: "$name: $detail" },
+        .UnsupportedGeometry { detail } => .UnsupportedGeometry { detail: "$name: $detail" },
+        .EncodeFailed { detail } => .EncodeFailed { detail: "$name: $detail" },
+        .InvalidMesh { detail } => .InvalidMesh { detail: "$name: $detail" },
+        .EmptyModel => .InvalidTopology { detail: "$name: no exportable bodies" },
+    }
+}
+
+pub fn export_step_hierarchy(
+    parts: [StepAssemblyPart],
+    groups: [StepAssemblyGroup],
+    options: StepOptions,
+) -> str fails { typeo_core.ExportError } {
+    let (text, _) = export_step_hierarchy_with_uncertainty(parts, groups, options)?
+    text
+}
+
+pub fn export_step_hierarchy_with_uncertainty(
+    parts: [StepAssemblyPart],
+    groups: [StepAssemblyGroup],
+    options: StepOptions,
+) -> (str, f64) fails { typeo_core.ExportError } {
+    validate_hierarchy(parts.len(), groups)?
+    let max_unc = MIN_UNCERTAINTY_MM
+    let used: Vec<Vec<bool>> = Vec.with_capacity(parts.len())
     let est_cap: u64 = 8192u64
     for i in 0..parts.len() {
-        validate_brep_for_step(parts[i].model)?
-        let u = compute_uncertainty_mm(parts[i].model)
+        try {
+            validate_brep_for_step(parts[i].model)?
+        } catch {
+            e => fail part_export_error(parts[i].name, move e),
+        }
+        used.push(emitted_step_loops(parts[i].model))
+        let u = compute_uncertainty_mm(parts[i].model, used[i].view_of())
         if u > max_unc { max_unc = u }
         est_cap = std.num.min<u64>(est_cap + estimate_step_cap(parts[i].model), 64u64 * 1024u64 * 1024u64)
     }
 
+    for i in 0..parts.len() {
+        if has_subtolerance_lens(parts[i].model, used[i].view_of(), max_unc) {
+            max_unc = MIN_UNCERTAINTY_MM
+            break
+        }
+    }
     let w = StepWriter.new(est_cap)
     emit_step_header(mut w.buf, options)
     let ctx = emit_shared_context(mut w, options.schema, max_unc)?
 
-    let asm_prod = w.begin_entity("PRODUCT(")
-    push_step_str(mut w.buf, options.product_name)
-    w.buf.push_byte(',')
-    push_step_str(mut w.buf, options.product_name)
-    w.buf.push_str(",'',(")
-    w.push_ref(ctx.prod_ctx)
-    w.buf.push_str("))")
-    w.end_entity()
-    let asm_pdf = w.emit("PRODUCT_DEFINITION_FORMATION('','',#$asm_prod)")
-    let asm_pd = w.emit("PRODUCT_DEFINITION('design','',#$asm_pdf,#${ctx.pd_ctx})")
-    let asm_pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$asm_pd)")
-    let asm_origin_ax = emit_axis2_world(mut w, "")?
-
-    let all_prods: Vec<u64> = [asm_prod]
-    let asm_items: Vec<u64> = [asm_origin_ax]
-    let handles: Vec<EmittedPartHandle> = Vec.with_capacity(parts.len())
+    let all_prods: Vec<u64> = Vec.with_capacity(parts.len() + groups.len())
+    let handles: Vec<ProductHandle> = Vec.with_capacity(parts.len() + groups.len())
 
     for i in 0..parts.len() {
         let pname = if parts[i].name.len() > 0u64 { parts[i].name.clone() } else { "Part_$i" }
-        let inst = if parts[i].instance_name.len() > 0u64 { parts[i].instance_name.clone() } else { "${pname}-${i + 1u64}" }
-        let prod = w.begin_entity("PRODUCT(")
-        push_step_str(mut w.buf, pname)
-        w.buf.push_byte(',')
-        push_step_str(mut w.buf, pname)
-        w.buf.push_str(",'',(")
-        w.push_ref(ctx.prod_ctx)
-        w.buf.push_str("))")
-        w.end_entity()
-        let pdf = w.emit("PRODUCT_DEFINITION_FORMATION('','',#$prod)")
-        let pd = w.emit("PRODUCT_DEFINITION('design','',#$pdf,#${ctx.pd_ctx})")
-        let pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$pd)")
+        let (prod, pd_id, pds) = emit_product(mut w, pname, ctx)
         all_prods.push(prod)
-
-        let bodies = emit_model_bodies(mut w, parts[i].model)?
-        let (sr_id, child_origin_ax) = emit_product_shape(mut w, pname, pds, ctx.geom_ctx, bodies)?
-
-        let trans_scale = if parts[i].transform_in_mm { 1.0f64 } else { 1000.0f64 }
-        let placed_ax = emit_axis2_from_mat4(mut w, inst, parts[i].transform, trans_scale)?
-        asm_items.push(placed_ax)
-        handles.push(EmittedPartHandle {
-            prod_id: prod,
-            pd_id: pd,
-            sr_id,
-            child_origin_ax,
-            placed_ax,
-            inst_name: inst,
-        })
+        let (sr_id, origin_ax) = try {
+            let bodies = emit_model_bodies(mut w, parts[i].model)?
+            emit_product_shape(mut w, pname, pds, ctx.geom_ctx, bodies)?
+        } catch {
+            e => fail part_export_error(pname, move e),
+        }
+        handles.push(ProductHandle { pd_id, sr_id, origin_ax })
     }
 
-    let asm_sr = w.begin_entity("SHAPE_REPRESENTATION(")
-    push_step_str(mut w.buf, options.product_name)
-    w.buf.push_byte(',')
-    w.push_ref_list(asm_items.view_of())
-    w.buf.push_byte(',')
-    w.push_ref(ctx.geom_ctx)
-    w.buf.push_byte(')')
-    w.end_entity()
-    let _asm_sdr = w.emit("SHAPE_DEFINITION_REPRESENTATION(#$asm_pds,#$asm_sr)")
-
-    for i in 0..handles.len() {
-        let nauo = w.begin_entity("NEXT_ASSEMBLY_USAGE_OCCURRENCE('")
-        w.buf.push_u64(i + 1u64)
-        w.buf.push_str("',")
-        push_step_str(mut w.buf, handles[i].inst_name)
-        w.buf.push_str(",'',")
-        w.push_ref(asm_pd)
+    let number = 0u64
+    for group in groups {
+        let (prod, pd_id, pds) = emit_product(mut w, group.name, ctx)
+        all_prods.push(prod)
+        let origin_ax = emit_axis2_world(mut w, "")?
+        let items: Vec<u64> = [origin_ax]
+        for occ in group.children {
+            items.push(emit_axis2_from_mat4(mut w, occ.name, occ.placement_mm)?)
+        }
+        let sr_id = w.begin_entity("SHAPE_REPRESENTATION(")
+        push_step_str(mut w.buf, group.name)
         w.buf.push_byte(',')
-        w.push_ref(handles[i].pd_id)
-        w.buf.push_str(",$)")
+        w.push_ref_list(items.view_of())
+        w.buf.push_byte(',')
+        w.push_ref(ctx.geom_ctx)
+        w.buf.push_byte(')')
         w.end_entity()
-        let nauo_pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$nauo)")
-        let idt = w.emit("ITEM_DEFINED_TRANSFORMATION('','',#${handles[i].child_origin_ax},#${handles[i].placed_ax})")
-        // Alphabetical complex entity: REPRESENTATION_RELATIONSHIP < REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION < SHAPE_REPRESENTATION_RELATIONSHIP
-        let rr = w.emit("(REPRESENTATION_RELATIONSHIP('','',#${handles[i].sr_id},#$asm_sr)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$idt)SHAPE_REPRESENTATION_RELATIONSHIP())")
-        let _cdsr = w.emit("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rr,#$nauo_pds)")
-        let _keep = handles[i].prod_id
+        let _sdr = w.emit("SHAPE_DEFINITION_REPRESENTATION(#$pds,#$sr_id)")
+        let parent = ProductHandle { pd_id, sr_id, origin_ax }
+        for i in 0..group.children.len() {
+            let slot = match group.children[i].component {
+                .Part { index } => index,
+                .Assembly { index } => parts.len() + index,
+            }
+            number += 1u64
+            emit_occurrence(mut w, number, group.children[i].name, parent, handles[slot], items[i + 1u64])
+        }
+        handles.push(parent)
     }
 
     let _cat = w.begin_entity("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',")
@@ -1958,15 +2206,5 @@ pub fn export_step_assembly(parts: [StepAssemblyPart], options: StepOptions) -> 
     w.buf.push_byte(')')
     w.end_entity()
 
-    if !w.styled_items.is_empty() {
-        let _pres = w.begin_entity("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',")
-        w.push_ref_list(w.styled_items.view_of())
-        w.buf.push_byte(',')
-        w.push_ref(ctx.geom_ctx)
-        w.buf.push_byte(')')
-        w.end_entity()
-    }
-
-    w.buf.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
-    w.buf.into_str_lossy()
+    (finish_step(move w, ctx), max_unc)
 }

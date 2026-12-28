@@ -1,0 +1,243 @@
+namespace typeo_sw
+
+@derive(Eq, Show)
+pub struct AssemblyBody {
+    pub instance: u32
+    pub stream: str
+    pub partition: bool
+    pub transmit: Vec<u8>
+}
+
+priv fn read_mfc_class(mut r: std.bytes.Reader, name: [u8]) -> Option<()> {
+    if r.u32_le()? != 0x0001_FFFFu32 || r.u16_le()?.to_u64() != name.len()
+        || r.take(name.len())? != name { return .None }
+    .Some(())
+}
+
+priv fn attachment_header(mut r: std.bytes.Reader, count: u64, depth: u32) -> Option<()> {
+    read_mfc_class(mut r, b"moAttachment_c")?
+    if r.u32_le()? != 0u32 { return .None }
+    read_mfc_class(mut r, b"suObArray")?
+    if r.u16_le()?.to_u64() != count { return .None }
+    read_mfc_class(mut r, b"moComponentAttachment_c")?
+    read_mfc_class(mut r, b"moChainComponent_c")?
+    if r.u16_le()? != 0u16 { return .None }
+    read_mfc_class(mut r, b"moReferenceChain_c")?
+    if r.u16_le()? != 0u16 { return .None }
+    read_mfc_class(mut r, b"moExtFeatureList_c")?
+    if r.u32_le()? != depth { return .None }
+    read_mfc_class(mut r, b"moExtFeature_c")?
+    read_mfc_class(mut r, b"moCStringHandle_c")?
+    .Some(())
+}
+
+priv fn attachment_owner(mut r: std.bytes.Reader, path: str) -> Option<()> {
+    if path_basename(read_mfc_string(mut r)?) != path_basename(path)
+        || r.u16_le()? != 0x800Fu16 || read_mfc_string(mut r)? != path_stem(path) { return .None }
+    .Some(())
+}
+
+priv fn attachment_occurrence(
+    mut r: std.bytes.Reader, modern: bool, shared_label: Option<str> = .None,
+) -> Option<(u32, str)> {
+    if r.u16_le()? != 3u16 || r.u8()? != 0u8 { return .None }
+    r.skip(4u64)?
+    let strings = if modern { 3u64 } else { 1u64 }
+    for _ in 0..strings { if !read_mfc_string(mut r)?.is_empty() { return .None } }
+    if r.u32_le()? != std.u32.MAX || r.u8()? > 1u8 { return .None }
+    let id = r.u32_le()?
+    let tag = r.u16_le()?
+    if shared_label is .Some(label) {
+        if tag != 0x0012u16 { return .None }
+        return .Some((id, label.clone()))
+    }
+    if tag != 0x800Fu16 { return .None }
+    .Some((id, read_mfc_string(mut r)?))
+}
+
+priv fn attachment_target(
+    mut r: std.bytes.Reader, tree: AssemblyTree, modern: bool, nested: bool, repeated: bool,
+) -> Option<u64> {
+    if repeated {
+        if r.u16_le()? != 0x8005u16 || r.u16_le()? != 0x8007u16 || r.u16_le()? != 0u16
+            || r.u16_le()? != 0x8009u16 || r.u16_le()? != 0u16 || r.u16_le()? != 0x800Bu16
+            || r.u32_le()? != (if nested { 2u32 } else { 1u32 }) || r.u16_le()? != 0x800Du16
+            || r.u16_le()? != 16u16 || r.u16_le()? != 17u16 { return .None }
+    } else {
+        attachment_owner(mut r, tree.top_file_path)?
+    }
+    let (id, name) = attachment_occurrence(mut r, modern)?
+    let found: Option<u64> = .None
+    for i in 0..tree.body_targets.len() {
+        let target = tree.body_targets[i]
+        let top = tree.instances[(target.parent ?? target.instance).to_u64()]
+        if top.component_id == "$id" && top.occurrence_name() == name {
+            if found is .Some(_) { return .None }
+            found = .Some(i)
+        }
+    }
+    let index = found?
+    let target = tree.body_targets[index]
+    if target.parent is .Some(parent) {
+        if r.u16_le()? != 0u16 { return .None }
+        let reference = r.u32_le()?
+        if modern && reference != std.u32.MAX { return .None }
+        if repeated {
+            if r.u16_le()? != 19u16 { return .None }
+        } else {
+            if r.u16_le()? != 0x800Du16 || r.u16_le()? != 0x800Fu16 { return .None }
+            attachment_owner(mut r, tree.instances[parent.to_u64()].file_path)?
+            let reused: Option<str> = if modern { .None } else { .Some(name) }
+            let (child_id, label) = attachment_occurrence(mut r, modern, reused)?
+            let inst = tree.instances[target.instance.to_u64()]
+            if inst.component_id != "$child_id" || inst.occurrence_name() != label { return .None }
+        }
+    }
+    .Some(index)
+}
+
+priv fn attachment_source(
+    mut r: std.bytes.Reader, part: AssemblyInstance, modern: bool, repeated: bool, nested: bool,
+) -> Option<u32> {
+    if !repeated {
+        read_mfc_class(mut r, b"suObList")?
+        if r.u16_le()? != 1u16 { return .None }
+        read_mfc_class(mut r, b"moExtObject_c")?
+        if r.u16_le()? != 0x800Fu16 || path_basename(read_mfc_string(mut r)?) != path_basename(part.file_path) { return .None }
+        if modern {
+            if r.u16_le()? != 0x800Fu16 || read_mfc_string(mut r)? != path_stem(part.file_path) { return .None }
+        } else if r.u16_le()? != 21u16 { return .None }
+        if r.u16_le()? != 2u16 || r.u8()? != 0u8 { return .None }
+        r.skip(4u64)?
+        if modern {
+            if !read_mfc_string(mut r)?.is_empty() || !read_mfc_string(mut r)?.is_empty() { return .None }
+        }
+        r.skip(17u64)?
+        if read_mfc_string(mut r)? != part.config_name || r.u64_le()? != 0u64 { return .None }
+        let token = r.u32_le()?
+        if !modern { return .Some(token) }
+    } else {
+        let list_tag = if nested { 0x8017u16 } else { 0x8013u16 }
+        let object_tag = if nested { 26u16 } else { 22u16 }
+        if r.u16_le()? != list_tag || r.u16_le()? != 1u16 || r.u16_le()? != object_tag { return .None }
+    }
+    if !read_mfc_string(mut r)?.is_empty() { return .None }
+    let key = r.u32_le()?
+    if repeated {
+        if r.u16_le()? != (if nested { 0x801Du16 } else { 0x8019u16 }) { return .None }
+    } else {
+        read_mfc_class(mut r, b"moReplaceBodyPosition_c")?
+    }
+    .Some(key)
+}
+
+priv fn default_body_position(mut r: std.bytes.Reader) -> Option<()> {
+    for _ in 0..3u64 { if r.u32_le()? != std.u32.MAX { return .None } }
+    .Some(())
+}
+
+priv fn partition_trailer(mut r: std.bytes.Reader, key: u32, feature: u32, nested: bool) -> Option<()> {
+    if r.u32_le()? != 2u32 || r.u32_le()? != std.u32.MAX || r.u32_le()? != 2u32 || r.u32_le()? != key { return .None }
+    let object = r.u32_le()?
+    if r.u32_le()? != 0u32 || r.u32_le()? != std.u32.MAX { return .None }
+    r.skip(4u64)?
+    if r.u32_le()? != 0u32 || r.u32_le()? != 1u32 || r.u32_le()? != object
+        || r.u16_le()? != 0x8003u16 || r.u16_le()? != 1u16
+        || r.u16_le()? != (if nested { 0x801Du16 } else { 0x8019u16 }) { return .None }
+    default_body_position(mut r)?
+    if r.u32_le()? != 1u32 || r.u32_le()? != 1u32 || r.u32_le()? != feature { return .None }
+    r.skip(4u64)?
+    if r.u32_le()? != 0u32 { return .None }
+    .Some(())
+}
+
+priv fn attachment_names(bytes: [u8], tree: AssemblyTree) -> Option<Vec<str>> {
+    let count = tree.body_targets.len()
+    if count == 0u64 || count > 2u64 || bytes.len() > 131_072u64 { return .None }
+    let modern = tree.body_targets[0].explicit_name.is_empty()
+    let nested = tree.body_targets[0].parent is .Some(_)
+    if !modern && (!nested || count != 1u64) { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    attachment_header(mut r, count, if nested { 2u32 } else { 1u32 })?
+    let names = Vec.filled(count, "")
+    let shared_key = 0u32
+    for i in 0..count {
+        let repeated = i != 0u64
+        let index = attachment_target(mut r, tree, modern, nested, repeated)?
+        if !names[index].is_empty() { return .None }
+        let target = tree.body_targets[index]
+        let part = tree.instances[target.instance.to_u64()]
+        if !repeated || !nested {
+            if r.u16_le()? != 0u16 { return .None }
+            let reference = r.u32_le()?
+            if modern && reference != std.u32.MAX { return .None }
+        }
+        r.skip(4u64)?
+        if !read_mfc_string(mut r)?.is_empty() || r.u32_le()? != std.u32.MAX { return .None }
+        let token = r.u32_le()?
+        let key = attachment_source(mut r, part, modern, repeated, nested)?
+        if modern {
+            if repeated && key != shared_key { return .None }
+            shared_key = key
+            default_body_position(mut r)?
+            if r.u16_le()? != 0u16 || r.u32_le()? != token || r.u64_le()? != 0u64 { return .None }
+        }
+        let name = read_mfc_string(mut r)?
+        if modern {
+            let prefix = "Config-${tree.active_config_id}_caBodyPartition_"
+            if !name.starts_with(prefix) || name.len() != prefix.len() + 16u64 { return .None }
+            for c in std.bytes.of_str(name[prefix.len()..]) {
+                if !(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'F') { return .None }
+            }
+            partition_trailer(mut r, key, target.feature, nested)?
+        } else {
+            if name != target.explicit_name { return .None }
+            r.skip(4u64)?
+            read_mfc_class(mut r, b"moReplaceBodyPosition_c")?
+            default_body_position(mut r)?
+            if r.u16_le()? != 0x8003u16 || r.u16_le()? != 0u16 || r.u32_le()? != token || r.u32_le()? != 0u32 { return .None }
+        }
+        if names.contains(name) { return .None }
+        names[index] = move name
+    }
+    if r.remaining() != 0u64 { return .None }
+    .Some(move names)
+}
+
+priv fn attachment_transmit(bytes: [u8], partition: bool, mut budget: TransmitBudget) -> Option<Vec<u8>> {
+    if bytes.len() < 29u64 { return .None }
+    let marker = if partition { 4u64 } else { 9u64 }
+    if !partition && (std.bytes.load_u32_le(bytes, 0u64).to_u64() != bytes.len() - 4u64 || bytes[4] != 0u8) { return .None }
+    if std.bytes.load_u32_le(bytes, marker - 4u64) == 0u32 || bytes[marker..marker + 16u64] != PARASOLID_BLOB_GUID { return .None }
+    let (body, end) = inflate_transmit(bytes, marker, mut budget) ?? return .None
+    if classify_parasolid_payload(body.view_of()) != 1u8 { return .None }
+    if partition {
+        if end + 20u64 > bytes.len() || std.bytes.load_u32_le(bytes, end) == 0u32
+            || bytes[end + 4u64..end + 20u64] != PARASOLID_BLOB_GUID { return .None }
+        let (deltas, tail) = inflate_transmit(bytes, end + 4u64, mut budget) ?? return .None
+        if tail != bytes.len() || classify_parasolid_payload(deltas.view_of()) != 2u8 { return .None }
+    } else if end != bytes.len() { return .None }
+    .Some(move body)
+}
+
+pub fn read_assembly_bodies(archive: typeo_core.ContainerArchive, tree: AssemblyTree) -> Option<Vec<AssemblyBody>> {
+    for target in tree.body_targets {
+        if target.instance.to_u64() >= tree.instances.len() { return .None }
+        if target.parent is .Some(p) && p.to_u64() >= tree.instances.len() { return .None }
+    }
+    let slot = tree.active_config_id
+    let index = archive.get_bytes_ci("Contents/Config-$slot-Attachment")?
+    let names = attachment_names(index, tree)?
+    if archive.find_by_prefix_ci("Attachments/Config-${slot}_caBody").len() != names.len() { return .None }
+    let budget = TransmitBudget { remaining: PARASOLID_MAX_OUT }
+    let bodies: Vec<AssemblyBody> = []
+    for i in 0..names.len() {
+        let stream = "Attachments/${names[i]}"
+        let bytes = archive.get_bytes(stream)?
+        let target = tree.body_targets[i]
+        let partition = target.explicit_name.is_empty()
+        let transmit = attachment_transmit(bytes, partition, mut budget)?
+        bodies.push(AssemblyBody { instance: target.instance, stream: move stream, partition, transmit: move transmit })
+    }
+    .Some(move bodies)
+}

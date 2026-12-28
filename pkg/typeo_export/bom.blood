@@ -31,6 +31,14 @@ priv fn push_csv_field(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+pub fn append_csv_row(mut out: std.bytes.Bytes, cells: [str]) {
+    for i in 0..cells.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_csv_field(mut out, cells[i])
+    }
+    out.push_str("\r\n")
+}
+
 /// Exports a [[typeo_core.BomReport]] as RFC 4180 CSV (`CRLF` line endings, proper quoting/escaping).
 pub fn export_bom_csv(bom: typeo_core.BomReport) -> str {
     let out = std.bytes.Bytes.with_capacity(bom.items.len() * 96u64 + 128u64)

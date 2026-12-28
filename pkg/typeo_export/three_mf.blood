@@ -1,0 +1,217 @@
+/// 3MF Core 1.4 reference surfaces and separately checked solid model packages.
+namespace typeo_export
+
+priv const MF_XML_LIMIT: u64 = 128u64 * 1024u64 * 1024u64
+priv const MF_OBJECT_LIMIT: u64 = 100_000u64
+priv const MF_MESH_LIMIT: u64 = 1_000_000u64
+priv const MF_TRIANGLE_LIMIT: u64 = 2_000_000u64
+priv const MF_SIP_KEY: [u8; 16] = b"TypeO3MFSurfaces"
+
+priv struct MfWriter {
+    xml: str
+    scale: f64
+    model: bool = false
+    groups: std.SecureMap<Vec<u8>, MfGroup>
+    visited: Vec<bool>
+    next_id: u64 = 2u64
+    visits: u64 = 0u64
+    references: u64 = 0u64
+    mesh_uses: u64 = 0u64
+    vertices: u64 = 0u64
+    spans: u64 = 0u64
+    triangles: u64 = 0u64
+    expanded: u64 = 0u64
+}
+
+priv struct MfPlacement {
+    id: u64
+    transform: typeo_core.Mat4 = typeo_core.Mat4.identity()
+}
+
+priv fn mf_room(xml: str, required: u64) fails { typeo_core.ExportError } {
+    if xml.len() > MF_XML_LIMIT || required > MF_XML_LIMIT - xml.len() {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF model XML exceeds 128 MiB" }
+    }
+}
+
+priv fn mf_name(mut xml: str, name: str) fails { typeo_core.ExportError } {
+    if name.len() > 4096u64 {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF name exceeds 4096 bytes" }
+    }
+    mf_room(xml, 128u64 + name.len() * 6u64)?
+    for c in std.text.chars(name) {
+        if c == 38u32 { std.text.push(mut xml, "&amp;") }
+        else if c == 60u32 { std.text.push(mut xml, "&lt;") }
+        else if c == 62u32 { std.text.push(mut xml, "&gt;") }
+        else if c == 34u32 { std.text.push(mut xml, "&quot;") }
+        else if c == 39u32 { std.text.push(mut xml, "&apos;") }
+        else if c == 9u32 { std.text.push(mut xml, "&#9;") }
+        else if c == 10u32 { std.text.push(mut xml, "&#10;") }
+        else if c == 13u32 { std.text.push(mut xml, "&#13;") }
+        else if c < 32u32 || c == 0xFFFEu32 || c == 0xFFFFu32 {
+            fail typeo_core.ExportError.EncodeFailed { detail: "3MF name contains a forbidden XML character" }
+        } else {
+            std.text.push_char(mut xml, c)
+        }
+    }
+}
+
+priv fn mf_materials(mut xml: str, materials: [typeo_core.MaterialInfo]) fails { typeo_core.ExportError } {
+    if materials.is_empty() { return }
+    std.text.push(mut xml, "<basematerials id=\"1\">")
+    for mat in materials {
+        std.text.push(mut xml, "<base name=\"")
+        mf_name(mut xml, mat.name)?
+        std.text.push(mut xml, "\" displaycolor=\"#")
+        let c = mat.color_rgba
+        let values = [c.r, c.g, c.b, c.a]
+        let rgba = [0u8; 4]
+        for i in 0..4u64 {
+            let v = values[i]
+            if !v.is_finite() || v < 0.0f32 || v > 1.0f32 {
+                fail typeo_core.ExportError.InvalidMesh { detail: "3MF display color outside [0, 1]" }
+            }
+            let linear = v.to_f64()
+            let channel = if i == 3u64 {
+                linear
+            } else if linear <= 0.0031308f64 {
+                12.92f64 * linear
+            } else {
+                1.055f64 * linear.pow(1.0f64 / 2.4f64) - 0.055f64
+            }
+            rgba[i] = (channel * 255.0f64 + 0.5f64).to_u8()
+        }
+        std.enc.push_hex_in(mut xml, rgba, 4u64, .Upper)
+        std.text.push(mut xml, "\"/>")
+    }
+    std.text.push(mut xml, "</basematerials>")
+}
+
+priv fn mf_object_id(mut out: MfWriter) -> u64 fails { typeo_core.ExportError } {
+    if out.next_id >= MF_OBJECT_LIMIT + 2u64 {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF object limit exceeded" }
+    }
+    let id = out.next_id
+    out.next_id += 1u64
+    id
+}
+
+priv fn mf_start_object(mut out: MfWriter, id: u64) {
+    let kind = if out.model { "model" } else { "surface" }
+    std.text.push(mut out.xml, "<object id=\"$id\" type=\"$kind\" name=\"")
+}
+
+priv fn mf_components(mut out: MfWriter, name: str, parts: [MfPlacement]) -> u64 fails { typeo_core.ExportError } {
+    let id = mf_object_id(mut out)?
+    mf_start_object(mut out, id)
+    mf_name(mut out.xml, name)?
+    std.text.push(mut out.xml, "\"><components>")
+    for part in parts {
+        mf_room(out.xml, 512u64)?
+        std.text.push(mut out.xml, "<component objectid=\"${part.id}\"")
+        if part.transform != typeo_core.Mat4.identity() {
+            std.text.push(mut out.xml, " transform=\"")
+            for i in 0..12u64 {
+                if i != 0u64 { std.text.push(mut out.xml, " ") }
+                std.text.push_f64_shortest_compact(mut out.xml, part.transform.m[(i % 3u64) * 4u64 + i / 3u64])
+            }
+            std.text.push(mut out.xml, "\"")
+        }
+        std.text.push(mut out.xml, "/>")
+    }
+    std.text.push(mut out.xml, "</components></object>")
+    id
+}
+
+priv fn mf_visit(
+    scene: typeo_core.SceneIR,
+    index: u64,
+    parent: typeo_core.Mat4,
+    depth: u64,
+    mut out: MfWriter,
+) -> Option<MfPlacement> fails { typeo_core.ExportError } {
+    if depth >= 256u64 || out.visits >= MF_OBJECT_LIMIT {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF scene traversal limit exceeded" }
+    }
+    out.visits += 1u64
+    if index >= scene.nodes.len() || out.visited[index] {
+        fail typeo_core.ExportError.InvalidMesh { detail: "invalid or cyclic 3MF scene node $index" }
+    }
+    let node = scene.nodes[index]
+    if node.hidden || node.suppressed { return .None }
+    if node.mesh_indices.is_empty() && node.children.is_empty() {
+        fail typeo_core.ExportError.InvalidMesh { detail: "visible 3MF scene node $index has no saved mesh" }
+    }
+    out.visited[index] = true
+    let local = node.transform.scaled_translation(out.scale)
+    let _ = checked_f32_mirror(local)?
+    let world = parent.mul(local)
+    let flipped = checked_f32_mirror(world)?
+    let parts: Vec<MfPlacement> = []
+    if !node.mesh_indices.is_empty() {
+        mf_add_group(scene, node.mesh_indices.view_of(), node.name, world, flipped, mut out, mut parts)?
+    }
+    for child in node.children {
+        if move mf_visit(scene, child.to_u64(), world, depth + 1u64, mut out)? is .Some(part) {
+            parts.push(move part)
+        }
+    }
+    out.visited[index] = false
+    if parts.is_empty() { return .None }
+    let id = mf_components(mut out, node.name, parts.view_of())?
+    if flipped {
+        for r in 0..3u64 { local.m[4u64 * r] = -local.m[4u64 * r] }
+    }
+    if parent.determinant_3x3() < 0.0f64 {
+        for c in 0..4u64 { local.m[c] = -local.m[c] }
+    }
+    .Some(MfPlacement { id, transform: move local })
+}
+
+/// Exports a 3MF Core surface package, preserving source axes. Pass `scene.units.to_mm_scale()`
+/// for millimeters. This does not heal, close or certify the cached display geometry for printing.
+pub fn export_3mf_surface(scene: typeo_core.SceneIR, unit_scale: f64) -> Vec<u8> fails { typeo_core.ExportError } {
+    mf_write(scene, unit_scale, false)?
+}
+
+priv fn mf_write(scene: typeo_core.SceneIR, unit_scale: f64, model: bool) -> Vec<u8> fails { typeo_core.ExportError } {
+    if scene.meshes.is_empty() { fail typeo_core.ExportError.EmptyModel }
+    if !unit_scale.to_f32().is_finite() || unit_scale.to_f32() <= 0.0f32 {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF unit_scale must be positive and finite at reader precision" }
+    }
+    if scene.nodes.len() > MF_OBJECT_LIMIT || scene.meshes.len() > MF_MESH_LIMIT || scene.materials.len() > 65_535u64 {
+        fail typeo_core.ExportError.EncodeFailed { detail: "3MF input resource limit exceeded" }
+    }
+    let description = if model { "Tessellated solid bodies. Check clearances, overlaps and printability separately." }
+        else { "Saved display surfaces for reference only; not printable solids." }
+    let out = MfWriter {
+        xml: "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" unit=\"millimeter\" xml:lang=\"und\"><metadata name=\"Application\">TypeO</metadata><metadata name=\"Description\">$description</metadata><resources>",
+        scale: unit_scale,
+        model,
+        groups: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(MF_SIP_KEY)),
+        visited: Vec.filled(scene.nodes.len(), false),
+    }
+    mf_materials(mut out.xml, scene.materials.view_of())?
+    let roots: Vec<MfPlacement> = []
+    let identity = typeo_core.Mat4.identity()
+    if scene.nodes.is_empty() && scene.root_nodes.is_empty() {
+        for i in 0..scene.meshes.len() {
+            mf_add_group(scene, [i.to_u32()], scene.meshes[i].name, identity, false, mut out, mut roots)?
+        }
+    } else {
+        for id in scene.root_nodes {
+            if move mf_visit(scene, id.to_u64(), identity, 0u64, mut out)? is .Some(root) {
+                roots.push(move root)
+            }
+        }
+    }
+    if roots.is_empty() { fail typeo_core.ExportError.EmptyModel }
+    let top = if roots.len() == 1u64 && roots[0].transform == identity {
+        roots[0].id
+    } else {
+        mf_components(mut out, if model { "Solid bodies" } else { "Saved display surfaces" }, roots.view_of())?
+    }
+    mf_room(out.xml, 128u64)?
+    std.text.push(mut out.xml, "</resources><build><item objectid=\"$top\"/></build></model>")
+    mf_package(out.xml)?
+}

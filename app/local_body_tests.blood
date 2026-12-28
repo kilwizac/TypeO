@@ -1,0 +1,126 @@
+namespace typeo
+
+priv fn local_body_payload(mut w: std.bytes.Writer, inactive: u32, dx: f64) {
+    let payload = e2e_wrap_xt_blob(e2e_build_xt_box_at(dx))
+    w.push_u32_le(inactive)
+    w.push_u8(0u8)
+    w.push_u32_le(payload.len().to_u32() + 1u32)
+    w.push_u8(0u8)
+    w.push_bytes(payload.view_of())
+}
+
+priv fn local_body_record(mut w: std.bytes.Writer, modern: bool, inactive: u32, dx: f64) {
+    edit_mfc(mut w, "Body")
+    if modern {
+        w.push_u32_le(0u32)
+        w.push_u32_le(1u32)
+    }
+    local_body_payload(mut w, inactive, dx)
+}
+
+priv fn local_body_pair(modern: bool) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(2u32)
+    local_body_record(mut w, modern, 1u32, 1.0f64)
+    local_body_record(mut w, modern, 0u32, 0.0f64)
+    w.into_vec()
+}
+
+test "LocalBodies history stays extractable but only the saved current body reaches the model" {
+    for modern in [false, true] {
+        let part = exchange_document([
+            ("Contents/Config-0-FeatureBodies/LocalBodies", local_body_pair(modern)),
+        ])
+        let loaded = load_sw_from_bytes(part.view_of(), "part.SLDPRT")?
+        assert loaded.doc.parasolid_blobs.len() == 2u64
+        assert loaded.doc.parasolid_blobs[0].bytes == e2e_build_xt_box_at(1.0f64)
+        assert loaded.doc.parasolid_blobs[1].bytes == e2e_build_xt_box_at(0.0f64)
+        let diag = typeo_core.DiagnosticLog.new()
+        let model = decode_active_configuration(loaded.doc, mut diag)?
+        assert model.bodies.len() == 1u64
+        for v in model.vertices { assert v.point.x < 101.0f64 }
+    }
+}
+
+test "LocalBodies state overrides vertex overlap with a coincident partition solid" {
+    let part = exchange_document([
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+        ("Contents/Config-0-FeatureBodies/LocalBodies", local_body_pair(true)),
+    ])
+    let loaded = load_sw_from_bytes(part.view_of(), "part.SLDPRT")?
+    let diag = typeo_core.DiagnosticLog.new()
+    let model = decode_active_configuration(loaded.doc, mut diag, .Some(loaded.doc.parasolid_blobs[0].config_name.clone()))?
+    assert model.bodies.len() == 2u64
+    for v in model.vertices { assert v.point.x < 101.0f64 }
+}
+
+test "LocalBodies can group multiple independently selected bodies under one feature name" {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(2u32)
+    w.push_bytes(b"\xFF\xFE\xFF\xFF")
+    w.push_u16_le(256u16)
+    for _ in 0..256u64 { w.push_u16_le(65u16) }
+    w.push_u32_le(0u32)
+    w.push_u32_le(3u32)
+    local_body_payload(mut w, 0u32, 0.0f64)
+    local_body_payload(mut w, 1u32, 1.0f64)
+    local_body_payload(mut w, 0u32, 0.0f64)
+    local_body_record(mut w, true, 0u32, 0.0f64)
+    let path = "Config-0-FeatureBodies/LocalBodies"
+    let data = w.into_vec()
+    let part = exchange_document([(path.clone(), data.clone())])
+    let loaded = load_sw_from_bytes(part.view_of(), "part.SLDPRT")?
+    assert loaded.doc.parasolid_blobs.len() == 4u64
+    let diag = typeo_core.DiagnosticLog.new()
+    let model = decode_active_configuration(loaded.doc, mut diag)?
+    assert model.bodies.len() == 3u64
+    for v in model.vertices { assert v.point.x < 101.0f64 }
+    let limit = 3u64 * e2e_build_xt_box_at(0.0f64).len() + e2e_build_xt_box_at(1.0f64).len()
+    assert typeo_sw.extract_parasolid_from_stream(path, "Base", data.view_of(), limit - 1u64, mut diag).is_empty()
+    assert diag.entries[diag.len() - 1u64].code == "sw.parasolid_max_out"
+}
+
+test "a part with only inactive imported bodies has raw geometry but no STEP model" {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(1u32)
+    local_body_record(mut w, true, 1u32, 0.0f64)
+    let data = exchange_document([("Contents/Config-0-FeatureBodies/LocalBodies", w.into_vec())])
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("empty.SLDPRT", data)?
+        let part = std.path.OsPath.from_str("empty.SLDPRT")
+        assert run_extract_xt(part, .None, .Some(std.path.OsPath.from_str("raw"))) == 0u8
+        assert std.sys.Fs.list("raw")?.len() == 1u64
+        let report = StepReport { file_path: part.display_safe() }
+        assert prepare_step(part, ExchangeSelection {}, typeo_export.StepOptions {}, 1.0f64, mut report) is .None
+        assert has_code(report, "parasolid.empty_model")
+    }
+}
+
+test "damaged LocalBodies directories cannot publish a partial part" {
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(2u32)
+    local_body_record(mut w, false, 1u32, 1.0f64)
+    local_body_record(mut w, true, 0u32, 0.0f64)
+    let original = local_body_pair(false)
+    let broken: Vec<Vec<u8>> = [w.into_vec()]
+    for i in [0u64, 5u64, 7u64, 16u64, 20u64, 21u64, 25u64, 26u64, 30u64, original.len() - 1u64] {
+        let data = original.clone()
+        data[i] += 1u8
+        broken.push(move data)
+    }
+    let extra = original.clone()
+    extra.push(0u8)
+    broken.push(move extra)
+    let missing = local_body_pair(true)
+    missing[20] = 0u8
+    broken.push(move missing)
+    for data in move broken {
+        let archive = typeo_core.ContainerArchive.new(.ModernSw)
+        archive.add_stream("Config-0-Partition", e2e_build_xt_box_at(3.0f64), false)
+        archive.add_stream("Config-0-FeatureBodies/LocalBodies", move data, false)
+        let diag = typeo_core.DiagnosticLog.new()
+        let configs = [typeo_sw.ConfigInfo { index: 0u32, name: "Base" }]
+        assert typeo_sw.extract_parasolid_blobs(archive, configs, mut diag).is_empty()
+        assert diag.warning_count() == 1u64
+    }
+}

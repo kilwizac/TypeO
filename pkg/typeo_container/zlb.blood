@@ -1,0 +1,64 @@
+namespace typeo_container
+
+priv const ZLB_GUID: [u8; 16] = [
+    0x23u8, 0x1Du8, 0xD5u8, 0x71u8, 0xDAu8, 0x81u8, 0x48u8, 0xA2u8,
+    0xA8u8, 0x58u8, 0x98u8, 0xB2u8, 0x1Bu8, 0x89u8, 0xEFu8, 0x99u8,
+]
+
+priv fn inflate_zlb(
+    raw: [u8],
+    limit: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+) -> Option<Vec<u8>> fails { typeo_core.ContainerError } {
+    let bytes: Vec<u8> = []
+    let pos = ZLB_GUID.len()
+    while pos + 8u64 <= raw.len() {
+        let dsz = std.bytes.load_u32_le(raw, pos).to_u64()
+        let csz = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        pos += 8u64
+        if dsz == 0u64 && csz == 0u64 && pos == raw.len() { return .Some(move bytes) }
+        if dsz == 0u64 || csz == 0u64 || csz > raw.len() - pos { return .None }
+        if dsz > limit - bytes.len() {
+            fail typeo_core.ContainerError.LimitExceeded { detail: "decoded __ZLB stream exceeds remaining budget of $limit bytes" }
+        }
+        let options = std.compress.deflate.Options { max_out: dsz, size_hint: std.num.min<u64>(dsz, 1_048_576u64) }
+        let chunk = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+            raw[pos..pos + csz], options, mut scratch, mut bytes,
+        ) ?? return .None
+        if chunk.written != dsz || chunk.consumed != csz { return .None }
+        pos += csz
+    }
+    .None
+}
+
+priv fn decode_cfb_zlb(
+    mut archive: typeo_core.ContainerArchive,
+    max_stream_bytes: u64,
+    max_archive_bytes: u64,
+    mut total_extracted: u64,
+) fails { typeo_core.ContainerError } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    for i in 0..archive.len() {
+        if !typeo_core.str_ends_with_ascii_ci(archive.entries_view()[i].path, "__zlb") { continue }
+        let path = archive.entries_view()[i].path.clone()
+        if path.len() <= 5u64 { continue }
+        let .Some(raw) = archive.payload_at(i) else { continue }
+        if raw.len() < 16u64 || !raw[0..16u64].eq(ZLB_GUID) {
+            archive.diagnostics.push(typeo_core.Diagnostic.warn("cfb.invalid_zlb", "missing GUID on classic zlib stream").with_stream(path))
+            continue
+        }
+        let prefix: view str = path[0..path.len() - 5u64]
+        let name = prefix.to_owned()
+        if archive.contains_ci(name) {
+            archive.diagnostics.push(typeo_core.Diagnostic.warn("cfb.duplicate_zlb", "a stream named '$name' already exists").with_stream(path))
+            continue
+        }
+        let limit = std.num.min<u64>(max_stream_bytes, max_archive_bytes - total_extracted)
+        let .Some(data) = inflate_zlb(raw, limit, mut scratch)? else {
+            archive.diagnostics.push(typeo_core.Diagnostic.warn("cfb.invalid_zlb", "invalid or truncated zlib chunk sequence").with_stream(path))
+            continue
+        }
+        total_extracted += data.len()
+        archive.add_decoded_alias(move name, move data)
+    }
+}

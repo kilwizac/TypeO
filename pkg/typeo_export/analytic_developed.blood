@@ -1,0 +1,279 @@
+namespace typeo_export
+
+@derive(Copy)
+priv struct DevelopedRim {
+    first: u64
+    end: u64
+}
+
+priv struct DevelopedChart {
+    uv: Vec<typeo_core.Vec2> = []
+    indices: Vec<u32> = []
+    ends: Vec<u32> = []
+}
+
+priv fn developed_delta(angle: f64) -> f64 {
+    if angle > std.f64.PI { angle - std.f64.TAU }
+    else if angle < -std.f64.PI { angle + std.f64.TAU }
+    else { angle }
+}
+
+priv fn developed_offset(angle: f64, base: f64) -> f64 {
+    let u = angle - base
+    if u < 0.0f64 { u + std.f64.TAU } else { u }
+}
+
+priv fn developed_clear_cut(p: [typeo_core.Vec2], ends: [u32], a: u64, b: u64, skew: f64) -> bool {
+    let low = std.f64.max(0.0f64, skew) + 1.0e-10f64
+    let high = std.f64.TAU + std.f64.min(0.0f64, skew) - 1.0e-10f64
+    let first = 0u64
+    for stop in ends {
+        let end = stop.to_u64()
+        for i in first..end {
+            if i == a || i == b { continue }
+            let u = developed_offset(p[i].x, p[a].x)
+            if u <= low || u >= high { return false }
+            let j = if i + 1u64 == end { first } else { i + 1u64 }
+            if j != a && j != b && (developed_offset(p[j].x, p[a].x) - u).abs() >= std.f64.PI { return false }
+        }
+        first = end
+    }
+    true
+}
+
+priv fn developed_cut(
+    p: [typeo_core.Vec2], ends: [u32], lower: DevelopedRim, upper: DevelopedRim, mut budget: u64,
+) -> Option<(u64, u64)> {
+    for a in lower.first..lower.end {
+        if !planar_spend(mut budget, p.len() + upper.end - upper.first) { return .None }
+        let b = upper.first
+        let skew = std.f64.PI
+        for j in upper.first..upper.end {
+            let d = developed_delta(p[j].x - p[a].x)
+            if d.abs() < skew.abs() { b = j; skew = d }
+        }
+        if p[a].y < p[b].y && developed_clear_cut(p, ends, a, b, skew) { return .Some((a, b)) }
+    }
+    .None
+}
+
+priv fn developed_periodic(
+    p: [typeo_core.Vec2], ends: [u32], lower: DevelopedRim, upper: DevelopedRim, same_sense: bool, mut budget: u64,
+) -> Option<DevelopedChart> {
+    if p.len() > 8190u64 { return .None }
+    let (a, b) = developed_cut(p, ends, lower, upper, mut budget)?
+    let base = p[a].x
+    let chart = DevelopedChart {}
+    for bottom in [true, false] {
+        let rim = if bottom { lower } else { upper }
+        let start = if bottom { a } else { b }
+        let n = rim.end - rim.first
+        let skew = developed_delta(p[start].x - base)
+        for k in 0..(n + 1u64) {
+            let advance = if same_sense { k } else { n - k }
+            let i = rim.first + (start - rim.first + advance) % n
+            let u = if i == start {
+                if (k == 0u64) == bottom { skew } else { skew + std.f64.TAU }
+            } else { developed_offset(p[i].x, base) }
+            chart.uv.push(typeo_core.Vec2.new(u, p[i].y))
+            chart.indices.push(i.to_u32())
+        }
+    }
+    chart.ends.push(chart.uv.len().to_u32())
+    let first = 0u64
+    for stop in ends {
+        if first != lower.first && first != upper.first {
+            for i in first..stop.to_u64() {
+                chart.uv.push(typeo_core.Vec2.new(developed_offset(p[i].x, base), p[i].y))
+                chart.indices.push(i.to_u32())
+            }
+            chart.ends.push(chart.uv.len().to_u32())
+        }
+        first = stop.to_u64()
+    }
+    .Some(move chart)
+}
+
+priv fn developed_chart(p: [typeo_core.Vec2], ends: [u32], same_sense: bool, mut budget: u64) -> Option<DevelopedChart> {
+    let lower: Option<DevelopedRim> = .None
+    let upper: Option<DevelopedRim> = .None
+    let center = 0.0f64
+    let width = 0.0f64
+    let first = 0u64
+    for stop in ends {
+        let end = stop.to_u64()
+        if end < first + 3u64 || end > p.len() { return .None }
+        let turns = 0i32
+        let low = p[first].x
+        let high = low
+        for i in first..end {
+            let u = p[i].x + turns.to_f64() * std.f64.TAU
+            low = std.f64.min(low, u)
+            high = std.f64.max(high, u)
+            let j = if i + 1u64 == end { first } else { i + 1u64 }
+            let delta = p[j].x - p[i].x
+            if delta > std.f64.PI { turns -= 1i32 }
+            else if delta < -std.f64.PI { turns += 1i32 }
+        }
+        if turns == 0i32 {
+            if high - low >= std.f64.TAU - 1.0e-10f64 { return .None }
+            if high - low > width { width = high - low; center = 0.5f64 * (high + low) }
+        } else if turns != 1i32 && turns != -1i32 {
+            return .None
+        } else if (turns > 0i32) == same_sense {
+            if lower.is_some() { return .None }
+            lower = .Some(DevelopedRim { first, end })
+        } else {
+            if upper.is_some() { return .None }
+            upper = .Some(DevelopedRim { first, end })
+        }
+        first = end
+    }
+    if first != p.len() { return .None }
+    if lower.is_some() || upper.is_some() { return developed_periodic(p, ends, lower?, upper?, same_sense, mut budget) }
+    let chart = DevelopedChart {}
+    for i in 0..p.len() {
+        chart.uv.push(typeo_core.Vec2.new(developed_delta(p[i].x - center), p[i].y))
+        chart.indices.push(i.to_u32())
+    }
+    for stop in ends { chart.ends.push(stop) }
+    .Some(move chart)
+}
+
+priv fn developed_prev(i: u64) -> u64 {
+    if i % 3u64 == 0u64 { i + 2u64 } else { i - 1u64 }
+}
+
+priv fn developed_twins(tri: [u32]) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity(tri.len())
+    let twins: Vec<u64> = Vec.with_capacity(tri.len())
+    for i in 0..tri.len() {
+        let a = tri[i].to_u64()
+        let b = tri[if i % 3u64 == 2u64 { i - 2u64 } else { i + 1u64 }].to_u64()
+        let edge = if a < b { (a << 16u32) + b } else { (b << 16u32) + a }
+        keys.push((edge << 32u32) + i)
+        twins.push(tri.len())
+    }
+    keys.sort_u64()
+    for i in 1..keys.len() {
+        if keys[i] >> 32u32 == keys[i - 1u64] >> 32u32 {
+            let a = keys[i] & 0xFFFF_FFFFu64
+            let b = keys[i - 1u64] & 0xFFFF_FFFFu64
+            twins[a] = b
+            twins[b] = a
+        }
+    }
+    twins
+}
+
+priv fn developed_quality(a: typeo_core.Vec2, b: typeo_core.Vec2, c: typeo_core.Vec2) -> f64 {
+    planar_cross(a, b, c) / (a.sub(b).norm_sq() + a.sub(c).norm_sq() + b.sub(c).norm_sq())
+}
+
+priv fn developed_refine(uv: [typeo_core.Vec2], mut tri: Vec<u32>, span: f64, mut budget: u64) -> bool {
+    let n = tri.len()
+    if !planar_spend(mut budget, n * 20u64) { return false }
+    let twins = developed_twins(tri.view_of())
+    let polish = 0u64
+    for _ in 0..(uv.len() + 9u64) {
+        if !planar_spend(mut budget, n) { return false }
+        let complete = true
+        let changed = false
+        for i in 0..n {
+            let j = twins[i]
+            if j <= i || j == n { continue }
+            let a = uv[tri[i].to_u64()]
+            let b = uv[tri[j].to_u64()]
+            let width = (a.x - b.x).abs()
+            if polish == 0u64 && width <= span { continue }
+            let k = developed_prev(i)
+            let l = developed_prev(j)
+            let c = uv[tri[k].to_u64()]
+            let d = uv[tri[l].to_u64()]
+            if polish == 0u64 {
+                complete = false
+                if (c.x - d.x).abs() >= width { continue }
+            } else {
+                if (c.x - d.x).abs() > span { continue }
+                let old = std.f64.min(developed_quality(a, b, c), developed_quality(b, a, d))
+                let new = std.f64.min(developed_quality(c, d, b), developed_quality(d, c, a))
+                if new <= 1.01f64 * old { continue }
+            }
+            if planar_turn(c, d, b) <= 0.0f64 || planar_turn(d, c, a) <= 0.0f64 { continue }
+            tri[i] = tri[l]
+            tri[j] = tri[k]
+            twins[i] = twins[l]
+            twins[j] = twins[k]
+            if twins[i] != n { twins[twins[i]] = i }
+            if twins[j] != n { twins[twins[j]] = j }
+            twins[k] = l
+            twins[l] = k
+            changed = true
+        }
+        if polish != 0u64 && (!changed || polish == 8u64) { return true }
+        if complete { polish += 1u64 }
+        else if !changed { return false }
+    }
+    false
+}
+
+priv fn facet_developed_cylinder(
+    mut sampled: SampledEdges, mut boundary: FaceBoundary, frame: typeo_core.Axis2Placement3D,
+    radius: f64, same_sense: bool,
+) -> Option<FaceFacets> {
+    let n = boundary.ids.len()
+    if n < 3u64 || n > 8192u64 || boundary.ends.is_empty() || boundary.ends.len() > n / 3u64
+        || !radius.is_finite() || radius <= 0.0f64 || !sampled.error.is_finite() || sampled.error <= 0.0f64
+        || !frame.origin.is_finite() || !planar_spend(mut sampled.planar_work, 8u64 * n) { return .None }
+    let axis = frame.axis.normalize()?
+    let y = axis.cross(frame.ref_direction).normalize()?
+    let x = y.cross(axis)
+    let params: Vec<typeo_core.Vec2> = Vec.with_capacity(n)
+    let normals: Vec<typeo_core.Vec3> = Vec.with_capacity(n)
+    for id in boundary.ids {
+        if id.to_u64() >= sampled.points.len() { return .None }
+        let p = sampled.points[id.to_u64()].sub(frame.origin)
+        let height = p.dot(axis)
+        let ray = p.sub(axis.scale(height))
+        if !height.is_finite() || (ray.norm() - radius).abs() > 0.1f64 * sampled.error { return .None }
+        let normal = ray.normalize()?
+        normals.push(if same_sense { normal } else { normal.neg() })
+        params.push(typeo_core.Vec2.new(std.f64.atan2(normal.dot(y), normal.dot(x)), height))
+    }
+    let chart = developed_chart(params.view_of(), boundary.ends.view_of(), same_sense, mut sampled.planar_work)?
+    if chart.uv.len() + 2u64 * chart.ends.len() - 4u64 > sampled.triangles_left { return .None }
+    for point in mut chart.uv { point.x *= radius }
+    let span = 0.0f64
+    let first = 0u64
+    for stop in chart.ends {
+        let prev = stop.to_u64() - 1u64
+        for i in first..stop.to_u64() {
+            span = std.f64.max(span, (chart.uv[i].x - chart.uv[prev].x).abs())
+            prev = i
+        }
+        first = stop.to_u64()
+    }
+    span *= 1.0f64 + 1.0e-6f64
+    if !(span > 0.0f64 && span < 0.5f64 * std.f64.PI * radius) { return .None }
+    let sine = (0.25f64 * span / radius).sin()
+    if 2.0f64 * radius * sine * sine > 0.85f64 * sampled.error { return .None }
+    let tri = triangulate_planar(chart.uv.view_of(), chart.ends.view_of(), mut sampled.planar_work)?
+    if !developed_refine(chart.uv.view_of(), mut tri, span, mut sampled.planar_work) {
+        return .None
+    }
+    for index in mut tri { index = chart.indices[index.to_u64()] }
+    for t in 0..(tri.len() / 3u64) {
+        if !same_sense { tri.swap(3u64 * t + 1u64, 3u64 * t + 2u64) }
+        let i = tri[3u64 * t].to_u64()
+        let j = tri[3u64 * t + 1u64].to_u64()
+        let k = tri[3u64 * t + 2u64].to_u64()
+        let a = sampled.points[boundary.ids[i].to_u64()]
+        let b = sampled.points[boundary.ids[j].to_u64()]
+        let c = sampled.points[boundary.ids[k].to_u64()]
+        let area = b.sub(a).cross(c.sub(a))
+        if !(area.dot(normals[i]) > 0.0f64 && area.dot(normals[j]) > 0.0f64 && area.dot(normals[k]) > 0.0f64) {
+            return .None
+        }
+    }
+    .Some(FaceFacets { normals, triangles: move tri })
+}

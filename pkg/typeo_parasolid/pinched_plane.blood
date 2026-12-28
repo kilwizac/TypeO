@@ -1,0 +1,250 @@
+namespace typeo_parasolid
+
+@derive(Copy)
+priv struct PlanarArc {
+    priv center: typeo_core.Vec3
+    priv axis: typeo_core.Vec3
+    priv radius: f64
+    priv start: typeo_core.VertexId
+    priv end: typeo_core.VertexId
+}
+
+priv fn planar_arc(
+    m: typeo_core.BRepModel,
+    plane: typeo_core.Axis2Placement3D,
+    use: typeo_core.CoEdge,
+) -> Option<PlanarArc> {
+    if use.pcurve.is_some() { return .None }
+    let e = m.edges[use.edge.to_u64()]
+    let cid = e.curve?
+    let .Circle { frame, radius } = m.curves_3d[cid.to_u64()] else { return .None }
+    let axis = frame.axis.normalize()?
+    let normal = plane.axis.normalize()?
+    let tol = INTERSECTION_NEWTON_TOL_MM
+    if !radius.is_finite() || radius <= INTERSECTION_CHORD_TOL_MM || !frame.origin.is_finite()
+        || axis.cross(normal).norm() > 1.0e-10f64 || frame.origin.sub(plane.origin).dot(normal).abs() > tol { return .None }
+    for v in [e.start_vertex, e.end_vertex] {
+        let d = m.vertices[v.to_u64()].point.sub(frame.origin)
+        if !d.is_finite() || (d.norm() - radius).abs() > tol || d.dot(axis).abs() > tol { return .None }
+    }
+    let (start, end) = if use.forward { (e.start_vertex, e.end_vertex) } else { (e.end_vertex, e.start_vertex) }
+    .Some(PlanarArc { center: frame.origin, axis: if use.forward == e.same_sense { axis } else { axis.neg() }, radius, start, end })
+}
+
+/// A complete, oppositely wound bore shares one vertex with the larger circular rim.
+priv fn tangent_radius(m: typeo_core.BRepModel, bore: PlanarArc, rim: PlanarArc) -> Option<typeo_core.Vec3> {
+    if bore.start != bore.end || bore.end != rim.start || rim.start == rim.end || bore.axis.dot(rim.axis) >= 0.0f64 {
+        return .None
+    }
+    let offset = bore.center.sub(rim.center)
+    let radial = offset.normalize()?
+    if (offset.norm() + bore.radius - rim.radius).abs() > INTERSECTION_NEWTON_TOL_MM { return .None }
+    let apex = m.vertices[bore.start.to_u64()].point
+    if apex.dist(rim.center.add(radial.scale(rim.radius))) > INTERSECTION_NEWTON_TOL_MM { return .None }
+    .Some(radial)
+}
+
+/// In a round-ended slot the two flanks run parallel to the radius, and the end cap
+/// and tangent hole are concentric. Their inward antipodes bound one material segment.
+priv fn pinched_slot_cut(
+    m: typeo_core.BRepModel,
+    plane: typeo_core.Axis2Placement3D,
+    boundary: typeo_core.Loop,
+) -> Option<PinchedLoopCut> {
+    let uses = boundary.coedges.view_of()
+    if !boundary.outer || uses.len() != 6u64 { return .None }
+    let i = for k in 0..6u64 {
+        let e = m.edges[uses[k].edge.to_u64()]
+        if e.start_vertex == e.end_vertex { break k }
+    } else { return .None }
+    let bore = planar_arc(m, plane, uses[i])?
+    let rim = planar_arc(m, plane, uses[(i + 1u64) % 6u64])?
+    let cap = planar_arc(m, plane, uses[(i + 3u64) % 6u64])?
+    let back = planar_arc(m, plane, uses[(i + 5u64) % 6u64])?
+    let radial = tangent_radius(m, bore, rim)?
+    let eps = INTERSECTION_NEWTON_TOL_MM
+    if back.end != bore.start || back.center.dist(rim.center) > eps || (back.radius - rim.radius).abs() > eps
+        || back.axis.dot(rim.axis) <= 0.0f64 || cap.axis.dot(rim.axis) <= 0.0f64 || cap.center.dist(bore.center) > eps
+        || cap.radius <= bore.radius + INTERSECTION_CHORD_TOL_MM || cap.radius >= rim.radius { return .None }
+    let reach = (rim.radius * rim.radius - cap.radius * cap.radius).sqrt()
+    if !reach.is_finite() || reach <= rim.center.dist(bore.center) + INTERSECTION_CHORD_TOL_MM { return .None }
+    let span = rim.axis.cross(radial).scale(cap.radius)
+    for side in [true, false] {
+        let ce = uses[(i + (if side { 2u64 } else { 4u64 })) % 6u64]
+        if ce.pcurve.is_some() { return .None }
+        let e = m.edges[ce.edge.to_u64()]
+        let cid = e.curve?
+        let .Line { origin, direction } = m.curves_3d[cid.to_u64()] else { return .None }
+        let dir = direction.normalize()?
+        let (s, t) = if ce.forward { (e.start_vertex, e.end_vertex) } else { (e.end_vertex, e.start_vertex) }
+        let (u, v, shift) = if side { (rim.end, cap.start, span) } else { (back.start, cap.end, span.neg()) }
+        if (if side { (s, t) } else { (t, s) }) != (u, v) { return .None }
+        let outer = rim.center.add(radial.scale(reach)).add(shift)
+        let inner = bore.center.add(shift)
+        if m.vertices[u.to_u64()].point.dist(outer) > eps || m.vertices[v.to_u64()].point.dist(inner) > eps
+            || !origin.is_finite() || outer.sub(origin).cross(dir).norm() > eps || inner.sub(origin).cross(dir).norm() > eps {
+            return .None
+        }
+    }
+    let on_outer = cap.center.sub(radial.scale(cap.radius))
+    .Some(PinchedLoopCut {
+        ring_index: i, outer_index: (i + 3u64) % 6u64, on_ring: bore.center.sub(radial.scale(bore.radius)), on_outer,
+        section: typeo_core.Curve3D.Line { origin: on_outer, direction: radial }, same_sense: true,
+    })
+}
+
+priv struct AnnularCut {
+    priv bore: typeo_core.CoEdge
+    priv rim: typeo_core.CoEdge
+    priv bore_other: typeo_core.LoopId
+    priv rim_other: typeo_core.LoopId
+    priv radial: typeo_core.Vec3
+    priv on_bore: typeo_core.Vec3
+    priv on_core: typeo_core.Vec3
+    priv rim_start: typeo_core.Vec3
+    priv rim_end: typeo_core.Vec3
+}
+
+priv struct AnnularCuts {
+    priv outer: typeo_core.LoopId
+    priv inner: typeo_core.LoopId
+    priv inner_other: typeo_core.LoopId
+    priv first: u64
+    priv cuts: Vec<AnnularCut>
+}
+
+/// Certify a single winding of disjoint, equal tangent bores around a concentric hole.
+/// Each radial cut runs only from a bore's inward antipode to the central hole. Bound the
+/// first rim chord's radial drop to keep it outside the discretized bore at the tangency.
+priv fn annular_cuts(
+    m: typeo_core.BRepModel,
+    faces: [typeo_core.FaceId],
+    face: typeo_core.Face,
+    plane: typeo_core.Axis2Placement3D,
+) -> Option<AnnularCuts> {
+    let a = face.loops[0]
+    let b = face.loops[1]
+    let (outer, inner) = if m.loops[a.to_u64()].outer { (a, b) } else { (b, a) }
+    let uses = m.loops[outer.to_u64()].coedges.view_of()
+    let n = uses.len() / 2u64
+    if n < 3u64 || n > 64u64 || uses.len() != 2u64 * n || !m.loops[outer.to_u64()].outer
+        || m.loops[inner.to_u64()].outer || m.loops[inner.to_u64()].coedges.len() != 1u64 { return .None }
+    let core_use = m.loops[inner.to_u64()].coedges[0]
+    let core = planar_arc(m, plane, core_use)?
+    if core.start != core.end { return .None }
+    let vertex = m.vertices[core.start.to_u64()].point
+    let ref_dir = vertex.sub(core.center).normalize()?
+    let e = m.edges[uses[0].edge.to_u64()]
+    let offset = if e.start_vertex == e.end_vertex { 0u64 } else { 1u64 }
+    let radius = planar_arc(m, plane, uses[offset])?.radius
+    let outside = planar_arc(m, plane, uses[offset + 1u64])?.radius
+    if outside <= 2.0f64 * radius + core.radius + INTERSECTION_CHORD_TOL_MM { return .None }
+    let h = INTERSECTION_CHORD_TOL_MM
+    let side = std.f64.min(radius, (h * (2.0f64 * outside - h)).sqrt())
+    let reach = (outside * outside - side * side).sqrt()
+    if !reach.is_finite() { return .None }
+    let first = 0u64
+    let closest = std.f64.TAU
+    let sweep = 0.0f64
+    let cuts: Vec<AnnularCut> = []
+    let eps = INTERSECTION_NEWTON_TOL_MM
+    for i in 0..n {
+        let k = offset + 2u64 * i
+        let hole = uses[k]
+        let arc = uses[(k + 1u64) % uses.len()]
+        let bore = planar_arc(m, plane, hole)?
+        let rim = planar_arc(m, plane, arc)?
+        let next = planar_arc(m, plane, uses[(k + 2u64) % uses.len()])?
+        let u = tangent_radius(m, bore, rim)?
+        let v = next.center.sub(core.center).normalize()?
+        if rim.end != next.start || core.axis.dot(rim.axis) >= 0.0f64 || core.center.dist(rim.center) > eps
+            || (bore.radius - radius).abs() > eps || (rim.radius - outside).abs() > eps
+            || bore.center.dist(next.center) <= 2.0f64 * radius + INTERSECTION_CHORD_TOL_MM { return .None }
+        let sin_a = u.cross(v).dot(rim.axis)
+        if sin_a <= 0.0f64 { return .None }
+        sweep += std.f64.atan2(sin_a, u.dot(v))
+        let on_core = core.center.add(u.scale(core.radius))
+        if on_core.dist(vertex) <= INTERSECTION_CHORD_TOL_MM { return .None }
+        let angle = wrap_angle_tau(std.f64.atan2(ref_dir.cross(u).dot(core.axis), ref_dir.dot(u)))
+        if angle < closest { first = i; closest = angle }
+        cuts.push(AnnularCut {
+            bore: hole, rim: arc, bore_other: opposite_loop(m, faces, outer, hole)?, rim_other: opposite_loop(m, faces, outer, arc)?,
+            radial: u, on_core, on_bore: bore.center.sub(u.scale(radius)),
+            rim_start: rim.center.add(u.scale(reach)).add(rim.axis.cross(u).scale(side)),
+            rim_end: rim.center.add(v.scale(reach)).sub(rim.axis.cross(v).scale(side)),
+        })
+    }
+    if (sweep - std.f64.TAU).abs() > 1.0e-9f64 { return .None }
+    .Some(AnnularCuts { outer, inner, inner_other: opposite_loop(m, faces, inner, core_use)?, first, cuts })
+}
+
+priv struct AnnularSector {
+    priv first: typeo_core.CoEdge
+    priv last: typeo_core.CoEdge
+    priv rim: [typeo_core.CoEdge; 3]
+    priv inward: typeo_core.EdgeId
+    priv core: typeo_core.CoEdge
+}
+
+priv fn split_annulus(
+    mut m: typeo_core.BRepModel,
+    mut faces: Vec<typeo_core.FaceId>,
+    fi: u64,
+    plan: AnnularCuts,
+) {
+    let n = plan.cuts.len()
+    let remaining = m.loops[plan.inner.to_u64()].coedges[0]
+    let sectors: Vec<AnnularSector> = []
+    for j in 0..n {
+        let cut = plan.cuts[(plan.first + n - j) % n]
+        let (vi, core, rest) = split_section_edge(mut m, remaining, plan.inner_other, cut.on_core)
+        remaining = rest
+        let (vo, first, last) = split_section_edge(mut m, cut.bore, cut.bore_other, cut.on_bore)
+        let (_, r0, rem) = split_section_edge(mut m, cut.rim, cut.rim_other, cut.rim_start)
+        let (_, r1, r2) = split_section_edge(mut m, rem, cut.rim_other, cut.rim_end)
+        let curve = m.add_curve_3d(typeo_core.Curve3D.Line { origin: cut.on_bore, direction: cut.radial.neg() })
+        let inward = m.add_edge(typeo_core.Edge { start_vertex: vo, end_vertex: vi, curve: .Some(curve) })
+        sectors.push(AnnularSector { first, last, rim: [r0, r1, r2], inward, core })
+    }
+    for j in 0..n {
+        let a = sectors[j]
+        let b = sectors[(j + n - 1u64) % n]
+        let path: Vec<typeo_core.CoEdge> = [a.last, a.rim[0], a.rim[1], a.rim[2], b.first, typeo_core.CoEdge { edge: b.inward }]
+        if j == 0u64 { path.push(remaining) }
+        path.push(a.core)
+        path.push(typeo_core.CoEdge { edge: a.inward, forward: false })
+        let piece = typeo_core.Loop { coedges: path }
+        if j == 0u64 {
+            m.loops[plan.outer.to_u64()] = move piece
+            m.faces[fi].loops = [plan.outer]
+        } else {
+            let lid = if j == 1u64 {
+                m.loops[plan.inner.to_u64()] = move piece
+                plan.inner
+            } else {
+                m.add_loop(move piece)
+            }
+            let face = typeo_core.Face {
+                surface: m.faces[fi].surface, same_sense: m.faces[fi].same_sense, color: m.faces[fi].color,
+                name: "${m.faces[fi].name}_sector${j}", loops: [lid],
+            }
+            faces.push(m.add_face(move face))
+        }
+    }
+}
+
+priv fn split_pinched_planes(mut m: typeo_core.BRepModel, mut faces: Vec<typeo_core.FaceId>) {
+    let count = faces.len()
+    for j in 0..count {
+        let fi = faces[j].to_u64()
+        let .Plane { frame } = m.surfaces[m.faces[fi].surface.to_u64()] else { continue }
+        if m.faces[fi].loops.len() == 1u64 {
+            let lid = m.faces[fi].loops[0]
+            let .Some(cut) = pinched_slot_cut(m, frame, m.loops[lid.to_u64()]) else { continue }
+            split_pinched_loop(mut m, mut faces, fi, move cut)
+        } else if m.faces[fi].loops.len() == 2u64 {
+            let .Some(plan) = annular_cuts(m, faces.view_of(), m.faces[fi], frame) else { continue }
+            split_annulus(mut m, mut faces, fi, plan)
+        }
+    }
+}

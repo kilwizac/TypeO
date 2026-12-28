@@ -1,0 +1,51 @@
+namespace typeo_sw
+
+priv fn inline_face_probe(middle: [u8], mut diag: typeo_core.DiagnosticLog) -> typeo_core.SceneIR {
+    let display = std.bytes.Writer.new()
+    tess_fixture_display(mut display, "Pin-1@Top", 31u32, "A", 101u32)
+    display.push_bytes(build_synthetic_face_tess("Pin.SLDPRT").view_of())
+    display.push_bytes(middle)
+    display.push_bytes(build_synthetic_face_tess("Pin.SLDPRT").view_of())
+    let archive = typeo_core.ContainerArchive.new(.ModernSw)
+    archive.add_stream("Contents/DisplayLists", display.into_vec(), false)
+    let tree = tess_fixture_tree()
+    tree.instances[1].suppressed = true
+    build_scene(archive, [], .Some(tree), "Top", mut diag)
+}
+
+test "inline face scanning reports damaged middle tables without losing their neighbors" {
+    let good = build_synthetic_face_tess("Pin.SLDPRT")
+    let at = good.view_of().find(0u64, good.len(), TESS_STRIPS)
+    for index in [at, at + 16u64, at + 24u64, at + 36u64, at + 124u64, at + 136u64,
+        at + 224u64, at + 280u64, good.len() - 30u64, good.len() - 14u64] {
+        let bad = good.clone()
+        bad[index] ^= 1u8
+        let diag = typeo_core.DiagnosticLog.new()
+        let scene = inline_face_probe(bad.view_of(), mut diag)
+        assert scene.meshes.len() == 1u64 && scene.meshes[0].face_spans.len() == 2u64
+        assert tess_has_diag(diag, "sw.tess_partial_display")
+    }
+}
+
+test "standalone vector pairs with and without strip counts are not face tables" {
+    let data = build_synthetic_face_tess("Pin.SLDPRT")
+    let at = data.view_of().find(0u64, data.len(), TESS_STRIPS)
+    for start in [at, at + 24u64] {
+        let wire = data.slice(start, at + 224u64)
+        wire.push_bytes([1u8, 0u8, 0u8, 0u8])
+        let diag = typeo_core.DiagnosticLog.new()
+        let scene = inline_face_probe(wire.view_of(), mut diag)
+        assert scene.meshes[0].face_spans.len() == 2u64
+        assert !tess_has_diag(diag, "sw.tess_partial_display")
+    }
+}
+
+test "inline face scanning does not mistake padding or secondary strip descriptors for damaged faces" {
+    let data = build_synthetic_face_tess("Pin.SLDPRT")
+    let extra = data.slice(data.len() - 106u64, data.len())
+    for middle in [data, extra, [0u8; 50].to_vec()] {
+        let diag = typeo_core.DiagnosticLog.new()
+        let _ = inline_face_probe(middle.view_of(), mut diag)
+        assert !tess_has_diag(diag, "sw.tess_partial_display")
+    }
+}

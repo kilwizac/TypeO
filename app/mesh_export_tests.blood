@@ -1,0 +1,37 @@
+namespace typeo
+
+test "CLI 3MF emits only deterministic reference surfaces, never replacing inputs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw = build_synthetic_sw2024_sldprt()
+        std.sys.Fs.write("Part.SLDPRT", raw)?
+        let command = cli.parse<TypeoCmd>(["convert", "Part.SLDPRT", "--to", "3MF", "--strict-mesh", "-o", "out/a.3mf"])?
+        assert dispatch_command(move command) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not printable solids")
+        let bytes = std.sys.Fs.read("out/a.3mf")?
+        assert bytes.len() > 128u64 && bytes.view_of()[0u64..4u64].eq(b"PK\x03\x04")
+        let file = std.path.OsPath.from_str("Part.SLDPRT")
+        let dest = std.path.OsPath.from_str("out/b.3mf")
+        assert run_convert(file, .ThreeMf, dest, false, .None, .None) == 0u8
+        assert std.sys.Fs.read("out/b.3mf")? == bytes
+        assert run_convert(file, .ThreeMf, file, false, .None, .None) == 1u8
+        assert std.sys.Fs.read("Part.SLDPRT")? == raw
+        assert run_convert(file, .ThreeMf, dest, false, .Some(1.0e45f64), .None) == 1u8
+        assert std.sys.Fs.read("out/b.3mf")? == bytes
+        let bad = cli.parse<TypeoCmd>(["convert", "Part.SLDPRT", "--to", "step", "--strict-mesh", "-o", "out/b.3mf"])?
+        assert dispatch_command(move bad) == 2u8 && std.sys.Fs.read("out/b.3mf")? == bytes
+    }
+}
+
+test "strict mesh checks and 3MF reject unsafe cache placements" {
+    for code in ["sw.tess_missing_component", "sw.tess_unplaced", "sw.tess_configuration_mismatch", "sw.bad_transform"] {
+        let diag = typeo_core.DiagnosticLog.new()
+        diag.warn(code.clone(), "omission")
+        assert mesh_diagnostics_ok(diag, false, false)
+        assert !mesh_diagnostics_ok(diag, true, false)
+        assert !mesh_diagnostics_ok(diag, false, true)
+    }
+    let stale = typeo_core.DiagnosticLog.new()
+    stale.warn("sw.tess_revision_mismatch", "revision")
+    assert mesh_diagnostics_ok(stale, false, true)
+    assert !mesh_diagnostics_ok(stale, true, false)
+}

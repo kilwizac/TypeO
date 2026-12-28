@@ -1,0 +1,110 @@
+namespace typeo_sw
+
+priv fn bend_face(
+    mut model: typeo_core.BRepModel, move surface: typeo_core.Surface, positive: bool,
+    a: u32, a_forward: bool, b: u32, b_forward: bool,
+) {
+    let sid = model.add_surface(move surface)
+    let outer = model.add_loop(typeo_core.Loop {
+        coedges: [typeo_core.CoEdge { edge: typeo_core.EdgeId { index: a }, forward: a_forward }],
+    })
+    let inner = model.add_loop(typeo_core.Loop {
+        outer: false, coedges: [typeo_core.CoEdge { edge: typeo_core.EdgeId { index: b }, forward: b_forward }],
+    })
+    let _ = model.add_face(typeo_core.Face { surface: sid, same_sense: positive, loops: [outer, inner] })
+}
+
+priv fn hollow_return(b: SavedBend) -> typeo_core.BRepModel {
+    let m = typeo_core.BRepModel.new(true)
+    for radius in [4.0f64, 2.5f64] {
+        for origin in [b.fixed_port, b.measured_port, b.fixed_join, b.measured_join] {
+            let v = m.add_vertex(typeo_core.Vertex { point: origin.add(typeo_core.VEC3_X.scale(radius)) })
+            let cid = m.add_curve_3d(.Circle { frame: typeo_core.Axis2Placement3D { origin }, radius })
+            let _ = m.add_edge(typeo_core.Edge { start_vertex: v, end_vertex: v, curve: .Some(cid) })
+        }
+    }
+    for (i, origin) in [(0u32, b.fixed_port), (1u32, b.measured_port)] {
+        let placement = typeo_core.Axis2Placement3D { origin, axis: typeo_core.VEC3_Z.neg() }
+        bend_face(mut m, .Plane { frame: move placement }, true, i, false, i + 4u32, true)
+    }
+    for (offset, radius, outer) in [(0u32, 4.0f64, true), (4u32, 2.5f64, false)] {
+        for (side, origin) in [(0u32, b.fixed_port), (1u32, b.measured_join)] {
+            let i = offset + side
+            let cylinder = typeo_core.Surface.Cylinder { frame: typeo_core.Axis2Placement3D { origin }, radius }
+            bend_face(mut m, move cylinder, outer, i, outer, i + 2u32, !outer)
+        }
+        let frame = typeo_core.Axis2Placement3D.new(b.center, typeo_core.VEC3_Y, typeo_core.VEC3_X.neg())
+        let torus = typeo_core.Surface.Torus { frame: move frame, major_radius: 15.0f64, minor_radius: radius }
+        bend_face(mut m, move torus, outer, offset + 2u32, outer, offset + 3u32, outer)
+    }
+    let ids: Vec<typeo_core.FaceId> = []
+    for i in 0..8u64 { ids.push(typeo_core.FaceId { index: 7u32 - i.to_u32() }) }
+    let shell = m.add_shell(typeo_core.Shell { faces: move ids })
+    let _ = m.add_body(typeo_core.BRepBody { kind: .Solid, shells: [shell] })
+    m
+}
+
+test "return bend extends and shortens just the joins, keeps both ports and cannot be applied twice" {
+    for (level, text, solved) in [(20.0f64, "20", 85.0f64), (40.0f64, "40", 75.0f64), (30.0f64, "30", 80.0f64)] {
+        let payload = bend_fixture(level, 30.0f64, solved)
+        let .Some(b) = read_fixture_bend(payload.view_of(), text) else { assert false; return }
+        let m = hollow_return(b)
+        let before = m.clone()
+        let .Some(check) = reconcile_bend(mut m, b, false) else { assert false; return }
+        assert check.applied_delta_mm == 0.0f64 && m == before
+        let .Some(edit) = reconcile_bend(mut m, b, true) else { assert false; return }
+        let delta = solved - 80.0f64
+        assert edit.applied_delta_mm == delta && !m.validate().has_errors()
+        assert m.edges == before.edges && m.loops == before.loops && m.faces == before.faces
+        for i in 0..8u64 {
+            let shift = if i % 4u64 >= 2u64 { delta } else { 0.0f64 }
+            let .Circle { frame, .. } = m.curves_3d[i] else { assert false; return }
+            assert m.vertices[i].point.z == before.vertices[i].point.z + shift
+            assert frame.origin.z == m.vertices[i].point.z
+            if shift == 0.0f64 { assert m.curves_3d[i] == before.curves_3d[i] }
+        }
+        for i in [0u64, 1u64, 2u64, 5u64] { assert m.surfaces[i] == before.surfaces[i] }
+        for i in [4u64, 7u64] {
+            let .Torus { frame, .. } = m.surfaces[i] else { assert false; return }
+            assert frame.origin.z == b.center.z + delta
+        }
+        if delta != 0.0f64 {
+            let after = m.clone()
+            assert reconcile_bend(mut m, b, true).is_none() && m == after
+        } else { assert m == before }
+    }
+}
+
+test "return bend refuses partial, displaced, inverted and ambiguous shells before any edits" {
+    let payload = bend_fixture(20.0f64, 30.0f64, 85.0f64)
+    let .Some(b) = read_fixture_bend(payload.view_of(), "20") else { assert false; return }
+    for i in 0..16u64 {
+        let m = hollow_return(b)
+        if i == 0u64 { m.vertices[2].point.y += 0.5f64 }
+        if i == 1u64 { m.shells[0].closed = false }
+        if i == 2u64 { m.faces[4].same_sense = false }
+        if i == 3u64 { m.edges[0].end_vertex.index = 1u32 }
+        if i == 4u64 { m.edges[2].same_sense = false }
+        if i == 5u64 { m.edges[3].curve = m.edges[2].curve }
+        if i == 6u64 { m.faces[0].surface.index = 50u32 }
+        if i == 7u64 { m.loops[4].coedges[0].forward = false }
+        if i == 8u64 { m.bodies[0].transform = typeo_core.Mat4.translation(typeo_core.VEC3_X) }
+        if i == 9u64 { m.shells[0].faces[0].index = 1u32 }
+        if i == 10u64 { m.bodies[0].kind = .Sheet }
+        if i == 11u64 { m.faces[4].loops[1].index = 5u32 }
+        if i == 12u64 { m.loops[10].coedges[0].edge.index = 0u32 }
+        if i == 13u64 { m.units_mm = false }
+        if i == 14u64 { m.bodies.push(m.bodies[0].clone()) }
+        if i == 15u64 { m.surfaces[3] = typeo_core.Surface.Cylinder { frame: typeo_core.Axis2Placement3D.standard(), radius: 4.0f64 } }
+        let before = m.clone()
+        assert reconcile_bend(mut m, b, true).is_none() && m == before
+    }
+    let m = hollow_return(b)
+    let too_short = b.clone()
+    too_short.lengths.evaluated_mm = 10.0f64
+    assert reconcile_bend(mut m, too_short, true).is_none()
+    let off_axis = b.clone()
+    off_axis.measured_port.x += 0.1f64
+    assert reconcile_bend(mut m, off_axis, true).is_none()
+    assert m == hollow_return(b)
+}

@@ -1,0 +1,342 @@
+namespace typeo_export
+
+@derive(Copy)
+priv struct PlanarRing {
+    first: u64
+    end: u64
+    anchor: u64
+    right: f64
+    area: f64
+    magnitude: f64
+}
+
+@derive(Copy)
+priv struct PlanarNode {
+    point: u64
+    prev: u64
+    next: u64
+}
+
+@derive(Copy)
+priv struct PlanarKey {
+    slot: u64
+    x: f64
+}
+
+priv fn planar_spend(mut budget: u64, work: u64) -> bool {
+    if budget < work { return false }
+    budget -= work
+    true
+}
+
+@inline
+priv fn planar_cross(a: typeo_core.Vec2, b: typeo_core.Vec2, c: typeo_core.Vec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+@inline
+priv fn planar_turn(a: typeo_core.Vec2, b: typeo_core.Vec2, c: typeo_core.Vec2) -> f64 {
+    let det = planar_cross(a, b, c)
+    let scale = a.sub(b).norm_sq() + a.sub(c).norm_sq() + b.sub(c).norm_sq()
+    if det.abs() <= 1.0e-14f64 * scale { 0.0f64 } else { det }
+}
+
+priv fn planar_meet(a: typeo_core.Vec2, b: typeo_core.Vec2, c: typeo_core.Vec2, d: typeo_core.Vec2) -> bool {
+    if std.f64.max(a.x, b.x) < std.f64.min(c.x, d.x) || std.f64.max(c.x, d.x) < std.f64.min(a.x, b.x)
+        || std.f64.max(a.y, b.y) < std.f64.min(c.y, d.y) || std.f64.max(c.y, d.y) < std.f64.min(a.y, b.y) {
+        return false
+    }
+    let u = planar_turn(a, b, c)
+    let v = planar_turn(a, b, d)
+    if (u > 0.0f64 && v > 0.0f64) || (u < 0.0f64 && v < 0.0f64) { return false }
+    let x = planar_turn(c, d, a)
+    let y = planar_turn(c, d, b)
+    !((x > 0.0f64 && y > 0.0f64) || (x < 0.0f64 && y < 0.0f64))
+}
+
+priv fn planar_contains(points: [typeo_core.Vec2], ring: PlanarRing, p: typeo_core.Vec2) -> bool {
+    let inside = false
+    let a = points[ring.end - 1u64]
+    for i in ring.first..ring.end {
+        let b = points[i]
+        if (a.y > p.y) != (b.y > p.y) && (planar_cross(a, b, p) > 0.0f64) == (b.y > a.y) {
+            inside = !inside
+        }
+        a = b
+    }
+    inside
+}
+
+priv fn planar_sorted(points: [typeo_core.Vec2], nodes: [PlanarNode], by_edge: bool) -> Vec<PlanarKey> {
+    let order: Vec<PlanarKey> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let x = points[node.point].x
+        if by_edge { x = std.f64.min(x, points[nodes[node.next].point].x) }
+        order.push(PlanarKey { slot: i, x })
+    }
+    order.sort_by { a, b =>
+        if a.x < b.x { Ordering.Less } else if a.x > b.x { Ordering.Greater } else { Ordering.Equal }
+    }
+    order
+}
+
+priv fn planar_disjoint(points: [typeo_core.Vec2], nodes: [PlanarNode], mut budget: u64) -> bool {
+    let order = planar_sorted(points, nodes, true)
+    for k in 0..order.len() {
+        let i = order[k].slot
+        let next = nodes[i].next
+        let high = std.f64.max(points[i].x, points[next].x)
+        for l in (k + 1u64)..order.len() {
+            if order[l].x > high { break }
+            if !planar_spend(mut budget, 1u64) { return false }
+            let j = order[l].slot
+            let other = nodes[j].next
+            if next != j && other != i && planar_meet(points[i], points[next], points[j], points[other]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn planar_rings(
+    points: [typeo_core.Vec2],
+    ends: [u32],
+    span: f64,
+    mut nodes: Vec<PlanarNode>,
+    mut budget: u64,
+) -> Option<Vec<PlanarRing>> {
+    let min_edge_sq = span * span * 1.0e-28f64
+    let rings: Vec<PlanarRing> = Vec.with_capacity(ends.len())
+    let first = 0u64
+    for stop in ends {
+        let end = stop.to_u64()
+        if end < first + 3u64 || end > points.len() { return .None }
+        let anchor = first
+        let area = 0.0f64
+        let magnitude = 0.0f64
+        for i in first..end {
+            let prev = if i == first { end - 1u64 } else { i - 1u64 }
+            let next = if i + 1u64 == end { first } else { i + 1u64 }
+            let p = points[i]
+            let edge = points[next].sub(p)
+            if edge.norm_sq() <= min_edge_sq { return .None }
+            if planar_turn(points[prev], p, points[next]) == 0.0f64 && edge.dot(p.sub(points[prev])) <= 0.0f64 {
+                return .None
+            }
+            if p.x > points[anchor].x { anchor = i }
+            let wedge = planar_cross(points[first], p, points[next])
+            area += wedge
+            magnitude += wedge.abs()
+            nodes.push(PlanarNode { point: i, prev, next })
+        }
+        if area.abs() <= magnitude * 1.0e-13f64 { return .None }
+        rings.push(PlanarRing { first, end, anchor, right: points[anchor].x, area, magnitude })
+        first = end
+    }
+    if !planar_disjoint(points, nodes.view_of(), mut budget) { return .None }
+    rings.sort_by { a, b =>
+        if a.right > b.right { Ordering.Less } else if a.right < b.right { Ordering.Greater } else { Ordering.Equal }
+    }
+    for i in 0..rings.len() {
+        let ring = rings[i]
+        for j in 0..i {
+            if planar_contains(points, rings[j], points[ring.anchor]) != (j == 0u64) { return .None }
+        }
+        if (ring.area > 0.0f64) != (i == 0u64) {
+            for j in ring.first..ring.end {
+                let prev = nodes[j].prev
+                nodes[j].prev = nodes[j].next
+                nodes[j].next = prev
+            }
+        }
+    }
+    .Some(move rings)
+}
+
+priv fn planar_in_cone(points: [typeo_core.Vec2], nodes: [PlanarNode], node: PlanarNode, p: typeo_core.Vec2) -> bool {
+    let a = points[nodes[node.prev].point]
+    let b = points[node.point]
+    let c = points[nodes[node.next].point]
+    let incoming = planar_turn(a, b, p) > 0.0f64
+    let outgoing = planar_turn(b, c, p) > 0.0f64
+    if planar_turn(a, b, c) < 0.0f64 { incoming || outgoing } else { incoming && outgoing }
+}
+
+priv fn planar_bridge(
+    points: [typeo_core.Vec2],
+    nodes: [PlanarNode],
+    root: u64,
+    count: u64,
+    hole: u64,
+    span: f64,
+    mut budget: u64,
+) -> Option<u64> {
+    let p = points[hole]
+    let tried = -1.0f64
+    let last = 0u64
+    for _ in 0..count {
+        if !planar_spend(mut budget, count * 2u64) { return .None }
+        let best = nodes.len()
+        let distance = 0.0f64
+        let current = root
+        for _ in 0..count {
+            let i = current
+            let node = nodes[i]
+            current = node.next
+            let q = points[node.point]
+            if q.x - p.x <= 1.0e-12f64 * span { continue }
+            let d = q.sub(p).norm_sq()
+            if d < tried || (d == tried && i <= last) { continue }
+            if best != nodes.len() && (d > distance || (d == distance && i >= best)) { continue }
+            if planar_in_cone(points, nodes, node, p) {
+                best = i
+                distance = d
+            }
+        }
+        if best == nodes.len() { return .None }
+        let target = nodes[best].point
+        let clear = for _ in 0..count {
+            let edge = nodes[current]
+            current = edge.next
+            let other = nodes[current].point
+            if edge.point != target && other != target && planar_meet(p, points[target], points[edge.point], points[other]) {
+                break false
+            }
+        } else { true }
+        if clear { return .Some(best) }
+        last = best
+        tried = distance
+    }
+    .None
+}
+
+priv fn planar_join(mut nodes: Vec<PlanarNode>, target: u64, hole: u64) {
+    let h = nodes.len()
+    let t = h + 1u64
+    let prev = nodes[hole].prev
+    let next = nodes[target].next
+    let id = nodes[target].point
+    nodes.push(PlanarNode { point: hole, prev, next: t })
+    nodes.push(PlanarNode { point: id, prev: h, next })
+    nodes[prev].next = h
+    nodes[next].prev = t
+    nodes[hole].prev = target
+    nodes[target].next = hole
+}
+
+priv fn planar_ear(
+    points: [typeo_core.Vec2],
+    nodes: [PlanarNode],
+    order: [PlanarKey],
+    b: PlanarNode,
+    pad: f64,
+    mut budget: u64,
+) -> Option<f64> {
+    let a = nodes[b.prev]
+    let c = nodes[b.next]
+    let p = points[a.point]
+    let q = points[b.point]
+    let r = points[c.point]
+    let turn = planar_turn(p, q, r)
+    if turn <= 0.0f64 { return .Some(0.0f64) }
+    let min_x = std.f64.min(p.x, std.f64.min(q.x, r.x))
+    let max_x = std.f64.max(p.x, std.f64.max(q.x, r.x))
+    let min_y = std.f64.min(p.y, std.f64.min(q.y, r.y))
+    let max_y = std.f64.max(p.y, std.f64.max(q.y, r.y))
+    let slack = pad * ((max_x - min_x) + (max_y - min_y))
+    if turn <= slack { return .Some(0.0f64) }
+    if !planar_spend(mut budget, 16u64) { return .None }
+    let start = 0u64
+    let end = order.len()
+    while start < end {
+        let mid = (start + end) / 2u64
+        if order[mid].x < min_x - pad { start = mid + 1u64 } else { end = mid }
+    }
+    for i in start..order.len() {
+        if order[i].x > max_x + pad { break }
+        if !planar_spend(mut budget, 1u64) { return .None }
+        let slot = order[i].slot
+        let node = nodes[slot]
+        if node.next == slot { continue }
+        if node.point == a.point || node.point == b.point || node.point == c.point { continue }
+        let s = points[node.point]
+        if s.y >= min_y - pad && s.y <= max_y + pad
+            && planar_turn(p, q, s) >= -slack && planar_turn(q, r, s) >= -slack && planar_turn(r, p, s) >= -slack {
+            return .Some(0.0f64)
+        }
+    }
+    .Some(turn)
+}
+
+priv fn triangulate_planar(points: [typeo_core.Vec2], ends: [u32], mut budget: u64) -> Option<Vec<u32>> {
+    let n = points.len()
+    let m = ends.len()
+    if n < 3u64 || n > 8192u64 || m == 0u64 || m > n / 3u64 || ends[m - 1u64].to_u64() != n {
+        return .None
+    }
+    if !planar_spend(mut budget, n * (m + 48u64) + m * m) { return .None }
+    let span = 0.0f64
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() { return .None }
+        let delta = p.sub(points[0])
+        span = std.f64.max(span, std.f64.max(delta.x.abs(), delta.y.abs()))
+    }
+    if span < 1.0e-140f64 || span > 1.0e140f64 { return .None }
+    let nodes: Vec<PlanarNode> = Vec.with_capacity(n + 2u64 * (m - 1u64))
+    let rings = planar_rings(points, ends, span, mut nodes, mut budget)?
+    let root = rings[0]
+    let area = root.area.abs()
+    let magnitude = root.magnitude
+    let remaining = root.end - root.first
+    for i in 1..m {
+        let ring = rings[i]
+        let target = planar_bridge(points, nodes.view_of(), root.first, remaining, ring.anchor, span, mut budget)?
+        planar_join(mut nodes, target, ring.anchor)
+        remaining += ring.end - ring.first + 2u64
+        area -= ring.area.abs()
+        magnitude += ring.magnitude
+    }
+    if area <= 1.0e-13f64 * magnitude { return .None }
+    let out: Vec<u32> = Vec.with_capacity(3u64 * (remaining - 2u64))
+    let order = planar_sorted(points, nodes.view_of(), false)
+    let cursor = root.first
+    let misses = 0u64
+    let adjacent = false
+    let retry_prev = false
+    let pad = 1.0e-7f64 * span
+    let total = 0.0f64
+    while remaining >= 3u64 {
+        if !planar_spend(mut budget, 1u64) { return .None }
+        let node = nodes[cursor]
+        let turn = planar_ear(points, nodes.view_of(), order.view_of(), node, pad, mut budget)?
+        if turn > 0.0f64 {
+            out.push(nodes[node.prev].point.to_u32())
+            out.push(node.point.to_u32())
+            out.push(nodes[node.next].point.to_u32())
+            total += turn
+            nodes[cursor].next = cursor
+            nodes[node.prev].next = node.next
+            nodes[node.next].prev = node.prev
+            adjacent = adjacent || misses > 0u64
+            retry_prev = adjacent
+            cursor = if adjacent { node.next } else { nodes[node.next].next }
+            remaining -= 1u64
+            misses = 0u64
+        } else if retry_prev {
+            cursor = node.prev
+            retry_prev = false
+        } else {
+            cursor = node.next
+            misses += 1u64
+            if misses >= remaining {
+                if pad == 0.0f64 { return .None }
+                pad = 0.0f64
+                misses = 0u64
+            }
+        }
+    }
+    if (total - area).abs() > 1.0e-9f64 * area + 1.0e-13f64 * magnitude { return .None }
+    .Some(move out)
+}

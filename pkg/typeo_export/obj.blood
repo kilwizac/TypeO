@@ -12,10 +12,20 @@ pub struct ObjOutput {
     pub mtl: str
 }
 
-priv struct ObjInstance {
-    priv object_name: str
-    priv mesh_idx: u64
-    priv world: typeo_core.Mat4
+priv fn obj_normal_matrix(world: typeo_core.Mat4, flipped: bool) -> typeo_core.Mat4 {
+    let x = world.transform_dir(typeo_core.VEC3_X)
+    let y = world.transform_dir(typeo_core.VEC3_Y)
+    let z = world.transform_dir(typeo_core.VEC3_Z)
+    let sign = if flipped { -1.0f64 } else { 1.0f64 }
+    let nx = y.cross(z).scale(sign)
+    let ny = z.cross(x).scale(sign)
+    let nz = x.cross(y).scale(sign)
+    typeo_core.Mat4.from_array([
+        nx.x, ny.x, nz.x, 0.0f64,
+        nx.y, ny.y, nz.y, 0.0f64,
+        nx.z, ny.z, nz.z, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 1.0f64,
+    ])
 }
 
 /// Appends a whitespace/control-sanitized OBJ/MTL token directly into `out`.
@@ -30,7 +40,7 @@ priv fn push_sanitized_obj_token(mut out: str, raw: str, fallback_prefix: str, f
     let i: u64 = 0u64
     while i < n {
         let b = raw.byte(i)
-        if b <= 32u8 || b == 127u8 {
+        if b <= 32u8 || b == 127u8 || b == '#' || b == '\\' {
             if i > chunk_start {
                 let seg: view str = raw[chunk_start..i]
                 std.text.push(mut out, seg)
@@ -66,38 +76,6 @@ priv fn push_obj_f32(mut out: str, x: f32) fails { typeo_core.ExportError } {
     if x == 1.0f32 { std.text.push(mut out, "1.0"); return }
     if x == -1.0f32 { std.text.push(mut out, "-1.0"); return }
     std.text.push_f32_shortest(mut out, x)
-}
-
-priv fn collect_obj_instances(
-    scene: typeo_core.SceneIR,
-    node_idx: u64,
-    parent_world: typeo_core.Mat4,
-    depth: u64,
-    mut visited: Vec<bool>,
-    mut out: Vec<ObjInstance>,
-) fails { typeo_core.ExportError } {
-    if node_idx >= scene.nodes.len() || depth > 256u64 { return }
-    if visited[node_idx] {
-        fail typeo_core.ExportError.InvalidMesh { detail: "cycle detected in SceneIR node hierarchy" }
-    }
-    if scene.nodes[node_idx].suppressed { return }
-    visited[node_idx] = true
-
-    let world = parent_world.mul(scene.nodes[node_idx].transform)
-    for mi in scene.nodes[node_idx].mesh_indices {
-        let idx = mi.to_u64()
-        if idx < scene.meshes.len() {
-            out.push(ObjInstance {
-                object_name: scene.nodes[node_idx].name.clone(),
-                mesh_idx: idx,
-                world: world.clone(),
-            })
-        }
-    }
-    for cid in scene.nodes[node_idx].children {
-        collect_obj_instances(scene, cid.to_u64(), world, depth + 1u64, mut visited, mut out)?
-    }
-    visited[node_idx] = false
 }
 
 /// Computes smooth vertex normals in local space when a mesh omits `normals`.
@@ -144,20 +122,14 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
     if !unit_scale.is_finite() || unit_scale <= 0.0f64 {
         fail typeo_core.ExportError.EncodeFailed { detail: "unit_scale must be positive finite" }
     }
-
-    let instances: Vec<ObjInstance> = []
-    if !scene.root_nodes.is_empty() {
-        let visited: Vec<bool> = Vec.filled(scene.nodes.len(), false)
-        let id_mat = typeo_core.Mat4.identity()
-        for rid in scene.root_nodes {
-            collect_obj_instances(scene, rid.to_u64(), id_mat, 0u64, mut visited, mut instances)?
-        }
-    } else {
-        for mi in 0..scene.meshes.len() {
-            let name = if scene.meshes[mi].name.len() > 0u64 { scene.meshes[mi].name.clone() } else { "mesh_$mi" }
-            instances.push(ObjInstance { object_name: name, mesh_idx: mi, world: typeo_core.Mat4.identity() })
+    for i in 0..mtl_filename.len() {
+        let b = mtl_filename.byte(i)
+        if b < 32u8 || b == 127u8 || b == '#' || b == '\\' || b == '/' || b == ':' {
+            fail typeo_core.ExportError.EncodeFailed { detail: "expected a local MTL filename without path separators, comments or control characters" }
         }
     }
+
+    let instances = mesh_instances(scene)?
 
     let total_tris: u64 = 0u64
     let total_verts: u64 = 0u64
@@ -182,6 +154,11 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         std.text.push(mut unique, "_")
         std.text.push_u64(mut unique, i)
         let c = scene.materials[i].color_rgba
+        for channel in [c.r, c.g, c.b, c.a] {
+            if !channel.is_finite() || channel < 0.0f32 || channel > 1.0f32 {
+                fail typeo_core.ExportError.InvalidMesh { detail: "invalid OBJ color or opacity in material $i" }
+            }
+        }
         std.text.push(mut mtl, "\nnewmtl ")
         std.text.push(mut mtl, unique)
         std.text.push(mut mtl, "\nKd ")
@@ -210,6 +187,8 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
     let vn_offset: u64 = 1u64
     let id_mat = typeo_core.Mat4.identity()
     let scale_is_one = unit_scale == 1.0f64
+    let active_material: Option<u32> = .None
+    let has_unassigned = false
 
     for idx_inst in 0..instances.len() {
         let mi = instances[idx_inst].mesh_idx
@@ -218,7 +197,11 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         if vcount == 0u64 || icount == 0u64 { continue }
 
         std.text.push(mut obj, "\no ")
-        push_sanitized_obj_token(mut obj, instances[idx_inst].object_name, "object_", idx_inst)
+        if instances[idx_inst].node is .Some(index) {
+            push_sanitized_obj_token(mut obj, scene.nodes[index].name, "object_", idx_inst)
+        } else {
+            push_sanitized_obj_token(mut obj, scene.meshes[mi].name, "mesh_", mi)
+        }
         std.text.push(mut obj, "\ng ")
         push_sanitized_obj_token(mut obj, scene.meshes[mi].name, "mesh_", mi)
         std.text.push(mut obj, "\n")
@@ -226,6 +209,7 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
         let world = instances[idx_inst].world
         let is_id = world == id_mat
         let flipped = !is_id && world.determinant_3x3() < 0.0f64
+        let normal_matrix = obj_normal_matrix(world, flipped)
         let has_normals = !scene.meshes[mi].normals.is_empty()
         let fallback_norms: Vec<f64> = if !has_normals {
             obj_fallback_normals(scene.meshes[mi])
@@ -233,45 +217,24 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
             []
         }
 
-        if is_id && scale_is_one {
-            for v in 0..vcount {
-                let b = v * 3u64
-                std.text.push(mut obj, "v ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b])?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 1u64])?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 2u64])?
-                std.text.push(mut obj, "\n")
-            }
-        } else if is_id {
-            for v in 0..vcount {
-                let b = v * 3u64
-                std.text.push(mut obj, "v ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b] * unit_scale)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 1u64] * unit_scale)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, scene.meshes[mi].positions[b + 2u64] * unit_scale)?
-                std.text.push(mut obj, "\n")
-            }
-        } else {
-            for v in 0..vcount {
-                let b = v * 3u64
-                let lp = typeo_core.Vec3.new(
-                    scene.meshes[mi].positions[b],
-                    scene.meshes[mi].positions[b + 1u64],
-                    scene.meshes[mi].positions[b + 2u64],
-                )
-                let wp = world.transform_point(lp).scale(unit_scale)
-                std.text.push(mut obj, "v ")
-                push_obj_f64(mut obj, wp.x)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, wp.y)?
-                std.text.push(mut obj, " ")
-                push_obj_f64(mut obj, wp.z)?
-                std.text.push(mut obj, "\n")
-            }
+        let points: Vec<typeo_core.Vec3> = Vec.with_capacity(vcount)
+        for v in 0..vcount {
+            let b = v * 3u64
+            let local = typeo_core.Vec3.new(
+                scene.meshes[mi].positions[b],
+                scene.meshes[mi].positions[b + 1u64],
+                scene.meshes[mi].positions[b + 2u64],
+            )
+            let p = if is_id { local } else { world.transform_point(local) }
+            let point = if scale_is_one { p } else { p.scale(unit_scale) }
+            std.text.push(mut obj, "v ")
+            push_obj_f64(mut obj, point.x)?
+            std.text.push(mut obj, " ")
+            push_obj_f64(mut obj, point.y)?
+            std.text.push(mut obj, " ")
+            push_obj_f64(mut obj, point.z)?
+            std.text.push(mut obj, "\n")
+            points.push(move point)
         }
 
         for v in 0..vcount {
@@ -285,12 +248,11 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
             } else {
                 typeo_core.Vec3.new(fallback_norms[b], fallback_norms[b + 1u64], fallback_norms[b + 2u64])
             }
-            let wn_raw = if is_id {
+            let wn = if is_id {
                 ln.normalize() ?? typeo_core.VEC3_Z
             } else {
-                world.transform_dir(ln).normalize() ?? typeo_core.VEC3_Z
+                normal_matrix.transform_dir(ln).normalize() ?? typeo_core.VEC3_Z
             }
-            let wn = if flipped { wn_raw.neg() } else { wn_raw }
             std.text.push(mut obj, "vn ")
             push_obj_f64(mut obj, wn.x)?
             std.text.push(mut obj, " ")
@@ -300,64 +262,31 @@ pub fn export_obj(scene: typeo_core.SceneIR, mtl_filename: str, unit_scale: f64)
             std.text.push(mut obj, "\n")
         }
 
-        let emitted_spans: bool = false
-        if !scene.meshes[mi].face_spans.is_empty() {
-            for sp in scene.meshes[mi].face_spans {
-                let start = sp.start_index.to_u64()
-                let cnt = sp.index_count.to_u64()
-                if cnt == 0u64 || start > icount || cnt > icount - start || (cnt % 3u64) != 0u64 {
-                    continue
-                }
-                let mat_opt: Option<u32> = match sp.material_index {
-                    .Some(m) => .Some(m),
-                    .None => scene.meshes[mi].material_index,
-                }
-                if mat_opt is .Some(m) {
-                    if m.to_u64() < mat_names.len() {
-                        std.text.push(mut obj, "usemtl ")
-                        std.text.push(mut obj, mat_names[m.to_u64()])
-                        std.text.push(mut obj, "\n")
-                    }
-                }
-                let tcount = cnt / 3u64
-                for t in 0..tcount {
-                    let a = scene.meshes[mi].indices[start + t * 3u64].to_u64()
-                    let b_raw = scene.meshes[mi].indices[start + t * 3u64 + 1u64].to_u64()
-                    let c_raw = scene.meshes[mi].indices[start + t * 3u64 + 2u64].to_u64()
-                    let b_i = if flipped { c_raw } else { b_raw }
-                    let c_i = if flipped { b_raw } else { c_raw }
-                    std.text.push(mut obj, "f ")
-                    std.text.push_u64(mut obj, v_offset + a)
-                    std.text.push(mut obj, "//")
-                    std.text.push_u64(mut obj, vn_offset + a)
-                    std.text.push(mut obj, " ")
-                    std.text.push_u64(mut obj, v_offset + b_i)
-                    std.text.push(mut obj, "//")
-                    std.text.push_u64(mut obj, vn_offset + b_i)
-                    std.text.push(mut obj, " ")
-                    std.text.push_u64(mut obj, v_offset + c_i)
-                    std.text.push(mut obj, "//")
-                    std.text.push_u64(mut obj, vn_offset + c_i)
-                    std.text.push(mut obj, "\n")
-                }
-                emitted_spans = true
-            }
-        }
-        if !emitted_spans {
-            if scene.meshes[mi].material_index is .Some(m) {
-                if m.to_u64() < mat_names.len() {
+        for run in material_runs(scene.meshes[mi], mat_names.len())? {
+            if !mtl_filename.is_empty() && (run.start == 0u64 || run.material != active_material) {
+                if run.material is .Some(m) {
                     std.text.push(mut obj, "usemtl ")
                     std.text.push(mut obj, mat_names[m.to_u64()])
                     std.text.push(mut obj, "\n")
+                } else if active_material is .Some(_) {
+                    if !has_unassigned {
+                        std.text.push(mut mtl, "\nnewmtl TypeO_Unassigned\nKd 0.8 0.8 0.8\nd 1.0\n")
+                        has_unassigned = true
+                    }
+                    std.text.push(mut obj, "usemtl TypeO_Unassigned\n")
                 }
+                active_material = run.material
             }
-            let tcount = icount / 3u64
-            for t in 0..tcount {
+            for t in (run.start / 3u64)..(run.end / 3u64) {
                 let a = scene.meshes[mi].indices[t * 3u64].to_u64()
                 let b_raw = scene.meshes[mi].indices[t * 3u64 + 1u64].to_u64()
                 let c_raw = scene.meshes[mi].indices[t * 3u64 + 2u64].to_u64()
                 let b_i = if flipped { c_raw } else { b_raw }
                 let c_i = if flipped { b_raw } else { c_raw }
+                let normal = points[b_i].sub(points[a]).cross(points[c_i].sub(points[a]))
+                if !normal.is_finite() || normal == typeo_core.VEC3_ZERO {
+                    fail typeo_core.ExportError.InvalidMesh { detail: "triangle $t in mesh $mi collapses at OBJ precision" }
+                }
                 std.text.push(mut obj, "f ")
                 std.text.push_u64(mut obj, v_offset + a)
                 std.text.push(mut obj, "//")

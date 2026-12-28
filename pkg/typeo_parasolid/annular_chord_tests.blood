@@ -1,0 +1,19 @@
+namespace typeo_parasolid
+
+test "tangent annulus outer chord starts remain on the rim within the radial drop bound" {
+    for reverse in [true, false] {
+        let (m, faces) = planar_pinch_fixture(true, reverse)
+        let start = m.vertices.len()
+        split_pinched_planes(mut m, mut faces)
+        let guards = 0u64
+        for i in start..m.vertices.len() {
+            let p = m.vertices[i].point
+            if p.norm() < 11.0f64 { continue }
+            assert (p.norm() - 12.0f64).abs() < 1.0e-10f64
+            let drop = 12.0f64 - std.f64.max(p.x.abs(), p.y.abs())
+            assert drop > 0.0f64 && drop <= INTERSECTION_CHORD_TOL_MM + 1.0e-12f64
+            guards += 1u64
+        }
+        assert guards == 8u64
+    }
+}
