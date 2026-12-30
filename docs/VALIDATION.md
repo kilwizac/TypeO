@@ -105,6 +105,16 @@ For the 639 solid-only parts, the 95th percentile absolute volume difference was
 
 Separately, eight named part configurations and ten selectable assembly configurations retained their solid counts without new faults. Four requested flexible poses were not selectable and are not counted. Six imported-body controls retained the intended current bodies. Sixteen generated native controls passed both AP242 and AP214 body and face counts without reported faults.
 
+### Planar bounds, periodic curves and saved displays
+
+A separate comparison to [8791a67](https://github.com/kilwizac/TypeO/commit/8791a678f75d5fbfeefe02fdd141ae580a8b64f0) used the same 1,875-path inventory below. The 1,770 ready default STEP files retained their solid counts and passed the Open CASCADE checks before and after meshing. The same six paths still lacked complete triangulation. Bytes changed on 47 part and 39 assembly paths. On those 86 paths, AP214 and AP242 readback agreed on solid, shell, face and triangle counts and the number of unmeshed faces. Both grouped and occurrence BOM reports were byte-identical on all 183 assemblies.
+
+For each multi-loop planar part face, compare its STEP `FACE_OUTER_BOUND` to `ShapeAnalysis::OuterWire` after transfer. Match by transfer identity, not wire order. Of 14,867 faces, 14,837 matched directly; check the other 30 by vertex distances or transferred edges, including a circular edge split in two. All agreed after mapping. **26 outer-loop declarations changed across 17 part paths.** For example, the unused spline tails inside ARIG `20181010-0239.SLDPRT` used to put the inner gear profile outside the rim's projected box. These results test boundary selection, not general trim validity.
+
+On 18 targeted public parts (15 with changed STEP bytes), SOLIDWORKS 2025 SP5.0 opened each native copy and both AP242 versions, then rebuilt them without reported body-check faults. Solid and sheet counts and their face totals matched before and after rebuild. The maximum absolute relative volume difference between new STEP and native was under 6 ppm on the 17 solid-bearing controls. The sheet-only control had no comparable STEP volume. These 54 opens are separate from the 713-pair study above.
+
+Two small trims on ARIG `Batterie_Slot.SLDPRT` now retain distinct endpoints. Both forced GLB and model 3MF at 0.02 mm produced a closed, oriented 2,060-triangle mesh where regeneration previously failed. On `Igus_ChainePorteCable_ExtremiteB_modif2019.SLDPRT`, the saved active rebuild flag now rejects `--strict-mesh` for a cached display just as it did for forced regeneration. The ordinary preview remains byte-identical with a warning. That flag records saved state, not proof of a dimensional difference after a rebuild.
+
 ### Sheet transfer checks
 
 The 31 sheet-only paths above contained 5,653 sheets and 51,049 faces. The original AP242 output had the same number of surface models and `ADVANCED_FACE` records. SOLIDWORKS returned 48,818 faces and 163 solids on reimport. All seven sheet-only controls exported by SOLIDWORKS itself also returned with faults. This does not identify which import operation caused each change.
