@@ -120,6 +120,7 @@ priv struct SwModelRecord {
 priv struct AssemblyDisplaySelection {
     slot: Option<u32> = .None
     saved_active: bool = false
+    needs_update: bool = false
 }
 
 /// Recursively expands `<swReference>` children of `model_node_id` into `tree.instances`,
@@ -509,6 +510,7 @@ priv fn parse_comp_instance_tree_with_display(
         }
         tree.active_config_id = models[ci].config_id ?? 0u32
         display.slot = models[ci].config_id
+        display.needs_update = stale[ci]
         display.saved_active = active_count == 1u64 && saved_active == .Some(ci)
         tree.active_config_name = models[ci].config_name.clone()
         let ancestors: Vec<str> = [models[ci].id.clone()]
@@ -847,11 +849,63 @@ pub fn resolve_external_path(
     .None
 }
 
+priv struct AssemblyOwners {
+    priv ids: std.SecureMap<str, u32>
+    priv ancestors: Vec<(str, u32)>
+}
+
+priv fn assembly_owners(tree: AssemblyTree) -> AssemblyOwners {
+    AssemblyOwners {
+        ids: sw_secure_map(),
+        ancestors: [(std.text.lower(path_stem(tree.top_file_path)), 1u32)],
+    }
+}
+
+priv fn instance_scope(inst: AssemblyInstance, owners: AssemblyOwners) -> Option<u32> {
+    if !inst.virtual_component {
+        if !typeo_core.str_contains_ascii_ci(inst.file_path, "VC~~")
+            || !std.text.lower(inst.file_path.replace("\\", "/")).split("/").contains("vc~~") {
+            return .Some(0u32)
+        }
+    }
+    let stem = path_stem(inst.file_path)
+    let caret = stem.find("^") ?? {
+        if owners.ancestors.len() == 1u64 && !stem.is_empty() { return .Some(1u32) }
+        return .None
+    }
+    let owner = std.text.lower(stem[caret + 1u64..])
+    if caret == 0u64 || owner.is_empty() || owner.contains("^") { return .None }
+    let scope: Option<u32> = .None
+    for i in 0..owners.ancestors.len() {
+        if owners.ancestors[i].0 != owner { continue }
+        if scope.is_some() || (i != 0u64 && i + 1u64 != owners.ancestors.len()) { return .None }
+        scope = .Some(owners.ancestors[i].1)
+    }
+    scope
+}
+
+priv fn scoped_path_key(scope: Option<u32>, instance: u32, path: str) -> str {
+    let prefix = if scope is .Some(id) { "$id" } else { "?$instance" }
+    "$prefix:${path.len()}:$path"
+}
+
+priv fn push_assembly_owner(mut owners: AssemblyOwners, scope: Option<u32>, id: u32, path: str) {
+    let saved = std.text.lower(path.replace("\\", "/"))
+    let key = scoped_path_key(scope, id, saved)
+    let owner = owners.ids.get_cloned_str(key) ?? {
+        let fresh = id + 2u32
+        owners.ids.insert(move key, fresh)
+        fresh
+    }
+    owners.ancestors.push((path_stem(saved), owner))
+}
+
 /// Recursively collects BOM entries from an [[AssemblyTree]] with visited cycle protection.
 priv fn accumulate_bom_nodes(
     tree: AssemblyTree,
     node_ids: [u32],
     mut visited: Vec<u32>,
+    mut owners: AssemblyOwners,
     mut group_index: std.SecureMap<str, u64>,
     mut items: Vec<typeo_core.BomItem>,
     mut total_instances: u32,
@@ -874,7 +928,8 @@ priv fn accumulate_bom_nodes(
         } else {
             std.text.lower(part_name)
         }
-        let group_key = "${key_path.len()}:$key_path$cfg"
+        let scope = instance_scope(inst, owners)
+        let group_key = "${scoped_path_key(scope, nid, key_path)}$cfg"
 
         if !inst.exclude_from_bom || inst.suppressed {
             if group_index.get_cloned_str(group_key) is .Some(idx) {
@@ -902,14 +957,17 @@ priv fn accumulate_bom_nodes(
         }
 
         if !inst.children.is_empty() && !inst.suppressed {
+            push_assembly_owner(mut owners, scope, nid, inst.file_path)
             accumulate_bom_nodes(
                 tree,
                 inst.children.view_of(),
                 mut visited,
+                mut owners,
                 mut group_index,
                 mut items,
                 mut total_instances,
             )
+            owners.ancestors.truncate(saved + 1u64)
         }
         visited.truncate(saved)
     }
@@ -938,12 +996,14 @@ pub fn build_bom(
     let group_index: std.SecureMap<str, u64> = sw_secure_map()
     let items: Vec<typeo_core.BomItem> = []
     let visited: Vec<u32> = []
+    let owners = assembly_owners(tree)
     let total_instances: u32 = 0u32
 
     accumulate_bom_nodes(
         tree,
         tree.root_instances.view_of(),
         mut visited,
+        mut owners,
         mut group_index,
         mut items,
         mut total_instances,

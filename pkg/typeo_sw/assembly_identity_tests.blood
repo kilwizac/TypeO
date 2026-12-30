@@ -1,0 +1,107 @@
+namespace typeo_sw
+
+test "an indexed alias cannot restore a mesh recorded for a different configuration" {
+    for forward in [false, true] {
+        for alias_record in [false, true] {
+            let dir = tess_fixture_directory(2u32)
+            if forward { tess_fixture_row(mut dir, "Pin-2@Top", 8u64, 7u64, std.u32.MAX) }
+            tess_fixture_row(mut dir, "Pin-1@Top", 7u64, 0u64, 0u32)
+            if !forward { tess_fixture_row(mut dir, "Pin-2@Top", 8u64, 7u64, std.u32.MAX) }
+            let slots = std.bytes.Writer.new()
+            tess_fixture_slot(mut slots, 0u32, 7u64, 2u32)
+            let a = tess_fixture_archive(move dir, move slots)
+            let display = std.bytes.Writer.new()
+            tess_fixture_display(mut display, "Pin-1@Top", 31u32, "B", 101u32)
+            if alias_record { tess_fixture_display(mut display, "Pin-2@Top", 32u32, "A", 101u32) }
+            a.add_stream("Contents/DisplayLists", display.into_vec(), false)
+            let tree = tess_fixture_tree()
+            tree.instances[0].hidden = forward
+            let diag = typeo_core.DiagnosticLog.new()
+            let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+            assert scene.nodes[0].mesh_indices.is_empty() && scene.nodes[1].mesh_indices.is_empty()
+            let rejected = [0u32; 2]
+            for d in diag.entries_view() {
+                if d.code == "sw.tess_configuration_mismatch" && d.entity_id is .Some(id) {
+                    assert id < 2u64
+                    rejected[id] += 1u32
+                }
+            }
+            assert rejected[0] == 1u32 && rejected[1] == 1u32
+        }
+    }
+}
+
+test "a valid direct mesh is reusable only by aliases compatible with its saved configuration" {
+    for config in ["A", "B"] {
+        let dir = tess_fixture_directory(2u32)
+        tess_fixture_row(mut dir, "Pin-1@Top", 7u64, 0u64, 0u32)
+        tess_fixture_row(mut dir, "Pin-2@Top", 8u64, 7u64, std.u32.MAX)
+        let slots = std.bytes.Writer.new()
+        tess_fixture_slot(mut slots, 0u32, 7u64, 2u32)
+        let a = tess_fixture_archive(move dir, move slots)
+        let display = std.bytes.Writer.new()
+        tess_fixture_display(mut display, "Pin-1@Top", 31u32, "A", 101u32)
+        tess_fixture_display(mut display, "Pin-2@Top", 32u32, config, 101u32)
+        a.add_stream("Contents/DisplayLists", display.into_vec(), false)
+        let tree = tess_fixture_tree()
+        tree.instances[1].config_name = config.clone()
+        let diag = typeo_core.DiagnosticLog.new()
+        let scene = build_scene(a, [], .Some(tree), "Top", mut diag)
+        assert scene.nodes[0].mesh_indices.len() == 1u64
+        assert (scene.nodes[1].mesh_indices == scene.nodes[0].mesh_indices) == (config == "A")
+        assert tess_has_diag(diag, "sw.tess_configuration_mismatch") == (config != "A")
+    }
+}
+
+test "grouped BOM distinguishes independent virtual files but shares repeated owners" {
+    for (right, root, pin, group) in [
+        ("right\\Holder.SLDASM", "Cell.SLDASM", "VC~~\\Holder\\Pin^Holder.SLDPRT", false),
+        ("LEFT/holder.SLDASM", "Cell.SLDASM", "VC~~\\Holder\\Pin^Holder.SLDPRT", true),
+        ("right\\Holder.SLDASM", "Cell.SLDASM", "VC~~\\Cell\\Pin^Cell.SLDPRT", true),
+        ("left\\Holder.SLDASM", "Holder.SLDASM", "VC~~\\Holder\\Pin^Holder.SLDPRT", false),
+        ("right\\Holder.SLDASM", "Cell.SLDASM", "Pin^Holder.SLDPRT", false),
+        ("left\\Holder.SLDASM", "Cell.SLDASM", "Pin.SLDPRT", false),
+    ] {
+        let tree = virtual_display_tree(right, root)
+        for i in [0u64, 2u64] {
+            tree.instances[i].file_path = pin.clone()
+            tree.instances[i].virtual_component = !pin.starts_with("VC~~")
+        }
+        let diag = typeo_core.DiagnosticLog.new()
+        let bom = build_bom(root, .Some(tree), [], mut diag)
+        assert bom.total_instances == 4u32
+        let rows = 0u64
+        for item in bom.items {
+            if item.part_name.starts_with("Pin") {
+                assert item.quantity == (if group { 2u32 } else { 1u32 })
+                rows += 1u64
+            }
+        }
+        assert rows == (if group { 1u64 } else { 2u64 })
+    }
+}
+
+test "virtual BOM grouping normalizes saved paths but preserves configuration case" {
+    let tree = virtual_display_tree("LEFT/holder.sldasm", "Cell.SLDASM")
+    tree.instances[0].file_path = "VC~~\\Holder\\Pin^Holder.SLDPRT"
+    tree.instances[2].file_path = "vc~~/holder/pin^holder.sldprt"
+    tree.instances[0].config_name = "Long"
+    for config in ["Long", "long"] {
+        tree.instances[2].config_name = config.clone()
+        let diag = typeo_core.DiagnosticLog.new()
+        let bom = build_bom("Cell", .Some(tree), [], mut diag)
+        assert bom.total_instances == 4u32
+        assert bom.items.len() == (if config == "Long" { 2u64 } else { 3u64 })
+    }
+}
+
+test "same-path virtual and external instances do not share BOM quantities" {
+    let tree = tess_fixture_tree()
+    tree.instances[0].virtual_component = true
+    tree.instances[1].suppressed = true
+    let diag = typeo_core.DiagnosticLog.new()
+    let bom = build_bom("Top", .Some(tree), [], mut diag)
+    assert bom.items.len() == 2u64
+    assert bom.items[0].quantity == 1u32 && bom.items[0].suppressed_count == 0u32
+    assert bom.items[1].quantity == 0u32 && bom.items[1].suppressed_count == 1u32
+}

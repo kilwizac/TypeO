@@ -15,8 +15,7 @@ priv struct TessOccurrence {
 priv struct TessSceneIndex {
     by_path: std.SecureMap<str, u32>
     by_component: std.SecureMap<str, u32>
-    owners: std.SecureMap<str, u32>
-    ancestors: Vec<(str, u32)>
+    owners: AssemblyOwners
     occurrences: Vec<TessOccurrence> = []
     visited: Vec<bool>
     visited_count: u64 = 0u64
@@ -33,29 +32,6 @@ priv fn index_tess_key(mut map: std.SecureMap<str, u32>, move key: str, node: u3
 priv fn tess_part_identity(inst: AssemblyInstance) -> str {
     let path = std.text.lower(inst.file_path.replace("\\", "/"))
     "${path.len()}:$path${inst.config_name}:${inst.virtual_component}:${inst.last_modified_stamp}"
-}
-
-priv fn tess_reuse_scope(inst: AssemblyInstance, ancestors: [(str, u32)]) -> Option<u32> {
-    if !inst.virtual_component {
-        if !typeo_core.str_contains_ascii_ci(inst.file_path, "VC~~")
-            || !std.text.lower(inst.file_path.replace("\\", "/")).split("/").contains("vc~~") {
-            return .Some(0u32)
-        }
-    }
-    let stem = path_stem(inst.file_path)
-    let caret = stem.find("^") ?? {
-        if ancestors.len() == 1u64 && !stem.is_empty() { return .Some(1u32) }
-        return .None
-    }
-    let owner = std.text.lower(stem[caret + 1u64..])
-    if caret == 0u64 || owner.is_empty() || owner.contains("^") { return .None }
-    let scope: Option<u32> = .None
-    for i in 0..ancestors.len() {
-        if ancestors[i].0 != owner { continue }
-        if scope.is_some() || (i != 0u64 && i + 1u64 != ancestors.len()) { return .None }
-        scope = .Some(ancestors[i].1)
-    }
-    scope
 }
 
 priv fn add_assembly_scene_nodes(
@@ -91,18 +67,11 @@ priv fn add_assembly_scene_nodes(
             break
         }
         let visible = parent_visible && !inst.suppressed && !inst.hidden
-        let reuse_scope = tess_reuse_scope(inst, index.ancestors.view_of())
+        let reuse_scope = instance_scope(inst, index.owners)
         let children = if !inst.children.is_empty() {
-            let saved = std.text.lower(inst.file_path.replace("\\", "/"))
-            let key = "${inst.virtual_component}:$saved"
-            let owner = index.owners.get_cloned_str(key) ?? {
-                let fresh = iid + 2u32
-                index.owners.insert(move key, fresh)
-                fresh
-            }
-            index.ancestors.push((path_stem(saved), owner))
+            push_assembly_owner(mut index.owners, reuse_scope, iid, inst.file_path)
             let nested = add_assembly_scene_nodes(tree, inst.children.view_of(), path, visible, depth + 1u64, mut index, mut scene)
-            index.ancestors.truncate(depth + 1u64)
+            index.owners.ancestors.truncate(depth + 1u64)
             nested
         } else {
             []
@@ -331,8 +300,8 @@ priv fn tess_rename_matches(
         && typeo_core.str_ends_with_ascii_ci(inst.file_path, ".sldprt")
 }
 
-priv fn tess_check_revision(
-    inst: AssemblyInstance, component: TessDisplayComponent, node: u64, mut stale: u64, mut wrong: u64,
+priv fn tess_check_configuration(
+    inst: AssemblyInstance, component: TessDisplayComponent, node: u64, mut wrong: u64,
     mut diag: typeo_core.DiagnosticLog,
 ) -> bool {
     if !inst.config_name.is_empty() && !component.config.is_empty() && inst.config_name != component.config {
@@ -343,6 +312,14 @@ priv fn tess_check_revision(
         }
         return false
     }
+    true
+}
+
+priv fn tess_check_revision(
+    inst: AssemblyInstance, component: TessDisplayComponent, node: u64, mut stale: u64, mut wrong: u64,
+    mut diag: typeo_core.DiagnosticLog,
+) -> bool {
+    if !tess_check_configuration(inst, component, node, mut wrong, mut diag) { return false }
     if inst.last_modified_stamp is .Some(stamp) && stamp != component.stamp { stale += 1u64 }
     true
 }
@@ -446,8 +423,7 @@ priv fn build_assembly_cache(
     let index = TessSceneIndex {
         by_path: sw_secure_map(),
         by_component: sw_secure_map(),
-        owners: sw_secure_map(),
-        ancestors: [(std.text.lower(path_stem(tree.top_file_path)), 1u32)],
+        owners: assembly_owners(tree),
         visited: Vec.filled(tree.instances.len(), false),
     }
     let roots = add_assembly_scene_nodes(

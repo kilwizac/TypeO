@@ -1080,6 +1080,7 @@ priv fn discover_configuration_slots(
     let cfg_text_left = 33_554_432u64
     let tree_slot: Option<u32> = .None
     let tree_name_ambiguous = false
+    let named_slots: std.SecureMap<u32, u64> = config_slot_map()
 
     for idx in indices {
         let resolved = names.get_cloned(idx) ?? ""
@@ -1124,6 +1125,8 @@ priv fn discover_configuration_slots(
         // 5. Fallback "Config-<N>"
         if resolved.is_empty() {
             resolved = "Config-${idx}"
+        } else {
+            named_slots.insert(idx, configs.len())
         }
         if resolved.len() > 4096u64 || resolved.len() > cfg_text_left / (cfg_props.len() + 1u64) {
             diag.error("sw.configuration_limit", "configuration name or expanded property text exceeds the document limit")
@@ -1144,6 +1147,7 @@ priv fn discover_configuration_slots(
         configs.push(ConfigInfo { index: idx, name: move resolved, source_index: src_idx })
     }
 
+    let recent = read_feature_configurations(archive, named_slots, mut configs, mut diag)
     if tree_config_name is .Some(name) {
         return (move configs, move all_cfg_props, .Some(name.clone()), if tree_name_ambiguous { .None } else { tree_slot })
     }
@@ -1160,6 +1164,9 @@ priv fn discover_configuration_slots(
             slot = .Some(cfg.index)
         }
         .Some(name.clone())
+    } else if recent is .Some(i) {
+        slot = .Some(configs[i].index)
+        .Some(configs[i].name.clone())
     } else {
         if configs.len() == 1u64 { slot = .Some(configs[0].index) }
         .Some(configs[0].name.clone())
