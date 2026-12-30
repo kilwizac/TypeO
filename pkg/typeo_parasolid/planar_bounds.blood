@@ -1,0 +1,260 @@
+namespace typeo_parasolid
+
+priv struct PlanarBounds {
+    priv origin: typeo_core.Vec3
+    priv u_axis: typeo_core.Vec3
+    priv v_axis: typeo_core.Vec3
+    priv bounds: typeo_core.Aabb3
+}
+
+priv fn PlanarBounds.project(b: PlanarBounds, p: typeo_core.Vec3) -> typeo_core.Vec3 {
+    let d = p.sub(b.origin)
+    typeo_core.Vec3.new(d.dot(b.u_axis), d.dot(b.v_axis), 0.0f64)
+}
+
+priv fn PlanarBounds.include(mut b: PlanarBounds, p: typeo_core.Vec3) {
+    let projected = b.project(p)
+    b.bounds.expand_point(projected)
+}
+
+priv fn PlanarBounds.include_conic(
+    mut b: PlanarBounds,
+    frame: typeo_core.Axis2Placement3D,
+    ra: f64,
+    rb: f64,
+    edge: typeo_core.Edge,
+    vertices: [typeo_core.Vertex],
+) {
+    if ra <= 0.0f64 || rb <= 0.0f64 { return }
+    let x = frame.ref_direction.normalize() ?? b.u_axis
+    let y = frame.y_axis() ?? b.v_axis
+    let sv = edge.start_vertex.to_u64()
+    let ev = edge.end_vertex.to_u64()
+    let start = 0.0f64
+    let sweep = std.f64.TAU
+    if sv != ev && sv < vertices.len() && ev < vertices.len() {
+        let a = vertices[if edge.same_sense { sv } else { ev }].point.sub(frame.origin)
+        let z = vertices[if edge.same_sense { ev } else { sv }].point.sub(frame.origin)
+        start = std.f64.atan2(a.dot(y) / rb, a.dot(x) / ra)
+        sweep = wrap_angle_tau(std.f64.atan2(z.dot(y) / rb, z.dot(x) / ra) - start)
+    }
+    for axis in [b.u_axis, b.v_axis] {
+        let peak = std.f64.atan2(rb * y.dot(axis), ra * x.dot(axis))
+        for t in [peak, peak + std.f64.PI] {
+            if wrap_angle_tau(t - start) <= sweep {
+                b.include(conic_point_at(frame.origin, x, y, ra, rb, t))
+            }
+        }
+    }
+}
+
+priv fn spline_trim_parameter(c: CachedBCurve, target: typeo_core.Vec3, tolerance: f64) -> Option<f64> {
+    let nearest = std.f64.INFINITY
+    let hint: Option<f64> = .None
+    for i in 1u64..c.samples.len() {
+        let (t0, a) = c.samples[i - 1u64]
+        let (t1, b) = c.samples[i]
+        let d = b.sub(a)
+        let length_sq = d.norm_sq()
+        if length_sq <= 0.0f64 { continue }
+        let u = std.f64.clamp(target.sub(a).dot(d) / length_sq, 0.0f64, 1.0f64)
+        let dist_sq = a.add(d.scale(u)).sub(target).norm_sq()
+        if dist_sq < nearest {
+            nearest = dist_sq
+            hint = .Some(t0 + u * (t1 - t0))
+        }
+    }
+    let (t, p, _) = cached_bcurve_project_point(c, target, .None, false, hint)?
+    if p.dist(target) <= tolerance { .Some(t) } else { .None }
+}
+
+priv fn PlanarBounds.include_clamped_hull(
+    mut b: PlanarBounds,
+    degree: u32,
+    grid: [Vec4],
+    knots: [f64],
+    mults: [u32],
+    rational: bool,
+    depth: u64,
+) {
+    let hull = b.bounds
+    for i in 0..grid.len() {
+        let (pt, _) = vec4_to_pw(grid[i], rational)
+        let p = b.project(pt)
+        hull.expand_point(p)
+        if i == 0u64 || i + 1u64 == grid.len() { b.bounds.expand_point(p) }
+    }
+    let lo = knots[0]
+    let hi = knots[knots.len() - 1u64]
+    let mid = if knots.len() > 2u64 { knots[knots.len() / 2u64] } else { 0.5f64 * (lo + hi) }
+    if degree == 1u32 || depth >= 20u64 || mid - lo <= KNOT_MERGE_EPS || hi - mid <= KNOT_MERGE_EPS
+        || hull.extents().sub(b.bounds.extents()).norm_sq() <= 1.0e-14f64 {
+        b.bounds = hull
+        return
+    }
+    for interval in [(lo, mid), (mid, hi)] {
+        let (_, rows, ks, ms, _) = clamp_direction_rows(
+            degree, grid.len(), 1u64, grid, knots, mults, false, false, rational, .Some(interval),
+        ) ?? { b.bounds = hull; return }
+        b.include_clamped_hull(degree, rows.view_of(), ks.view_of(), ms.view_of(), rational, depth + 1u64)
+    }
+}
+
+priv fn PlanarBounds.include_spline(
+    mut b: PlanarBounds,
+    curve: typeo_core.Curve3D,
+    edge: typeo_core.Edge,
+    vertices: [typeo_core.Vertex],
+) -> bool {
+    let .BSplineCurve { degree, control_points, weights, knots, mults, closed, rational } = curve else { return false }
+    let n = control_points.len()
+    let sv = edge.start_vertex.to_u64()
+    let ev = edge.end_vertex.to_u64()
+    if sv >= vertices.len() || ev >= vertices.len() || n < 2u64 || n > 4096u64
+        || degree.to_u64() >= MAX_STACK_BASIS || (rational && weights.len() != n) { return false }
+    let start = vertices[if edge.same_sense { sv } else { ev }].point
+    let end = vertices[if edge.same_sense { ev } else { sv }].point
+    let tol = edge.tolerance
+    let basis = spline_basis(degree.to_u64(), n, false, knots.view_of(), mults.view_of()) ?? return false
+    let lo = basis.knots[basis.degree]
+    let hi = basis.knots[n]
+    let (a, z) = if sv == ev || (start.dist(control_points[0]) <= tol && end.dist(control_points[n - 1u64]) <= tol) {
+        (lo, hi)
+    } else {
+        let c = cached_bcurve_from_parts(move basis, control_points.clone(), weights.clone())
+        (spline_trim_parameter(c, start, tol) ?? return false, spline_trim_parameter(c, end, tol) ?? return false)
+    }
+    if (a - z).abs() <= KNOT_MERGE_EPS || (a > z && (!closed || hi - a + (z - lo) <= KNOT_MERGE_EPS)) { return false }
+    let grid: Vec<Vec4> = Vec.with_capacity(n)
+    for i in 0..n {
+        let w = if rational { weights[i] } else { 1.0f64 }
+        if !w.is_finite() || w <= 0.0f64 { return false }
+        grid.push(vec4_from_pw(control_points[i], w))
+    }
+    if a == lo && z == hi && mults[0] == degree + 1u32 && mults[mults.len() - 1u64] == degree + 1u32 {
+        b.include_clamped_hull(degree, grid.view_of(), knots.view_of(), mults.view_of(), rational, 0u64)
+        return true
+    }
+    for side in 0u64..(if a < z { 1u64 } else { 2u64 }) {
+        let (left, right) = if a < z { (a, z) } else if side == 0u64 { (a, hi) } else { (lo, z) }
+        if right <= left { continue }
+        let (_, rows, ks, ms, _) = clamp_direction_rows(
+            degree, n, 1u64, grid.view_of(), knots.view_of(), mults.view_of(), false, false, rational, .Some((left, right)),
+        ) ?? return false
+        b.include_clamped_hull(degree, rows.view_of(), ks.view_of(), ms.view_of(), rational, 0u64)
+    }
+    true
+}
+
+/// Computes the projected 2D AABB area of `loop_id` in the local frame of a planar face.
+/// Samples both edge vertices and curve geometry (so full 360-degree circles/ellipses with a
+/// single seam vertex contribute their exact diameter box rather than zero area).
+priv fn planar_loop_aabb_area(
+    model: typeo_core.BRepModel,
+    loop_id: typeo_core.LoopId,
+    origin: typeo_core.Vec3,
+    u_axis: typeo_core.Vec3,
+    v_axis: typeo_core.Vec3,
+) -> f64 {
+    let li = loop_id.to_u64()
+    if li >= model.loops.len() { return 0.0f64 }
+    let b = PlanarBounds { origin, u_axis, v_axis, bounds: typeo_core.Aabb3.empty() }
+
+    for ce in model.loops[li].coedges {
+        let ei = ce.edge.to_u64()
+        if ei >= model.edges.len() { continue }
+        let edge = model.edges[ei]
+        let sv = edge.start_vertex.to_u64()
+        let ev = edge.end_vertex.to_u64()
+        if sv < model.vertices.len() { b.include(model.vertices[sv].point) }
+        if ev < model.vertices.len() { b.include(model.vertices[ev].point) }
+        if edge.curve is .Some(cid) {
+            let ci = cid.to_u64()
+            for _hop in 0..MAX_RECURSION_DEPTH {
+                if ci >= model.curves_3d.len() { break }
+                match model.curves_3d[ci] {
+                    .ProceduralApprox { fallback: .Some(fid), .. } => { ci = fid.to_u64() },
+                    _ => break,
+                }
+            }
+            if ci < model.curves_3d.len() {
+                match model.curves_3d[ci] {
+                    .Circle { frame, radius } => {
+                        b.include_conic(frame, radius.abs(), radius.abs(), edge, model.vertices.view_of())
+                    },
+                    .Ellipse { frame, semi_major, semi_minor } => {
+                        b.include_conic(frame, semi_major.abs(), semi_minor.abs(), edge, model.vertices.view_of())
+                    },
+                    .BSplineCurve { control_points, .. } => {
+                        if !b.include_spline(model.curves_3d[ci], edge, model.vertices.view_of()) {
+                            for pt in control_points { b.include(pt) }
+                        }
+                    },
+                    .Polyline { points } => {
+                        for pt in points { b.include(pt) }
+                    },
+                    .Line { .. } | .ProceduralApprox { .. } => (),
+                }
+            }
+        }
+    }
+    let size = b.bounds.extents()
+    size.x * size.y
+}
+
+/// For planar faces with more than one loop (where Parasolid / SOLIDWORKS may emit inner hole
+/// loops ahead of the outer boundary loop), marks the loop with the largest 2D projected AABB area
+/// in the plane frame as `outer = true` and all remaining loops as `outer = false`.
+priv fn assign_planar_outer_loop(
+    surf_id: typeo_core.SurfaceId,
+    loops: [typeo_core.LoopId],
+    mut model: typeo_core.BRepModel,
+) {
+    if loops.len() <= 1u64 { return }
+    let si = surf_id.to_u64()
+    let frame_opt: Option<typeo_core.Axis2Placement3D> = {
+        let cur = si
+        let found: Option<typeo_core.Axis2Placement3D> = .None
+        for _hop in 0..MAX_RECURSION_DEPTH {
+            if cur >= model.surfaces.len() { break }
+            match model.surfaces[cur] {
+                .Plane { frame } => {
+                    found = .Some(frame.clone())
+                    break
+                },
+                .Offset { basis, .. } => { cur = basis.to_u64() },
+                _ => break,
+            }
+        }
+        found
+    }
+    let .Some(frame) = frame_opt else { return }
+
+    let n = frame.axis.normalize() ?? typeo_core.VEC3_Z
+    let u_proj = frame.ref_direction.sub(n.scale(frame.ref_direction.dot(n)))
+    let u_axis = match u_proj.normalize() {
+        .Some(u) => u,
+        .None => {
+            let fallback = if n.x.abs() < 0.9f64 { typeo_core.VEC3_X } else { typeo_core.VEC3_Y }
+            fallback.cross(n).normalize() ?? typeo_core.VEC3_X
+        },
+    }
+    let v_axis = n.cross(u_axis).normalize() ?? typeo_core.VEC3_Y
+
+    let best_idx: u64 = 0u64
+    let best_area: f64 = -1.0f64
+    for i in 0..loops.len() {
+        let area = planar_loop_aabb_area(model, loops[i], frame.origin, u_axis, v_axis)
+        if area > best_area {
+            best_area = area
+            best_idx = i
+        }
+    }
+    if best_area <= 0.0f64 { return }
+    for i in 0..loops.len() {
+        let li = loops[i].to_u64()
+        if li < model.loops.len() {
+            model.loops[li].outer = i == best_idx
+        }
+    }
+}

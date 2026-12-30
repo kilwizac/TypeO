@@ -195,6 +195,9 @@ priv fn link_indexed_tessellation(
                 missing += 1u64
                 continue
             }
+            if by_display.get_cloned_str(dir.entries[target].path) is .Some(i) && i.to_u64() < records.len()
+                && records[i.to_u64()].component is .Some(component)
+                && !tess_check_configuration(inst, component, node, mut wrong, mut diag) { continue }
         }
         let previous = stale
         if by_display.get_cloned_str(entry.path) is .Some(i) && i.to_u64() < records.len()

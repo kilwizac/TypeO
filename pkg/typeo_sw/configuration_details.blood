@@ -1,9 +1,7 @@
 namespace typeo_sw
 
 priv fn annotate_configurations(
-    archive: typeo_core.ContainerArchive,
     mut configs: Vec<ConfigInfo>,
-    active: Option<str>,
     info_props: [typeo_core.CustomProperty],
     unqualified_mass: Option<MassProperties>,
     blobs: [ExtractedParasolid],
@@ -18,7 +16,6 @@ priv fn annotate_configurations(
     }
     for i in 0..configs.len() {
         slots.insert(configs[i].index, i)
-        configs[i].active = active is .Some(name) && configs[i].name == name
         configs[i].parasolid_blob_count = counts.get_cloned_str(configs[i].name) ?? 0u64
     }
     let indexed = "sw-massprop-config-"
@@ -43,26 +40,33 @@ priv fn annotate_configurations(
     if configs.len() == 1u64 && !has_mass[0] {
         configs[0].mass_properties = unqualified_mass.clone()
     }
+}
 
+priv fn read_feature_configurations(
+    archive: typeo_core.ContainerArchive,
+    slots: std.SecureMap<u32, u64>,
+    mut configs: Vec<ConfigInfo>,
+    mut diag: typeo_core.DiagnosticLog,
+) -> Option<u64> {
     let stream = "swXmlContents/Features"
-    let .Some(bytes) = archive.get_bytes_ci(stream) else { return }
+    let bytes = archive.get_bytes_ci(stream)?
     let feature_streams = 0u64
     for entry in archive.entries_view() {
         if entry.kind is .Stream && typeo_core.str_eq_ascii_ci(logical_stream_path(entry, archive.kind), stream) { feature_streams += 1u64 }
     }
     if feature_streams != 1u64 {
         diag.push(typeo_core.Diagnostic.warn("sw.feature_status_unavailable", "ambiguous saved rebuild flags").with_stream(stream))
-        return
+        return .None
     }
     for d in archive.diagnostics.entries_view() {
         if d.stream_path is .Some(path) && typeo_core.str_eq_ascii_ci(typeo_core.normalize_stream_path(path), stream) {
             diag.push(typeo_core.Diagnostic.warn("sw.feature_status_unavailable", "unreliable saved rebuild flags").with_stream(stream))
-            return
+            return .None
         }
     }
     let features = parse_xml(stream, bytes) ?? {
         diag.push(typeo_core.Diagnostic.warn("sw.feature_status_unavailable", "could not read saved rebuild flags").with_stream(stream))
-        return
+        return .None
     }
     let models: std.SecureMap<str, u32> = sw_secure_map()
     for id in features.find_all_local_ci("swModel") {
@@ -76,14 +80,18 @@ priv fn annotate_configurations(
             models.insert(key.to_owned(), id)
         }
     }
-    let seen = Vec.filled(configs.len(), false)
+    let seen = Vec.filled(configs.len(), 0u64)
+    let marked = 0u64
+    let recent: Option<u64> = .None
     for id in features.find_all_local_ci("swConfiguration") {
         let .Some(node) = features.node_view(id) else { continue }
+        let active = node.attr_local_ci("swMostRecentConfiguration") is .Some(flag) && parse_sw_bool(flag)
+        if active { marked += 1u64 }
         let .Some(num) = node.attr_local_ci("swID") else { continue }
         let slot = std.num.parse_u32(num) ?? continue
         let .Some(i) = slots.get_cloned(slot) else { continue }
-        let duplicate = seen[i]
-        seen[i] = true
+        seen[i] += 1u64
+        let duplicate = seen[i] > 1u64
         if duplicate {
             configs[i].last_modified_stamp = .None
             if configs[i].needs_update == .Some(false) { configs[i].needs_update = .None }
@@ -92,23 +100,39 @@ priv fn annotate_configurations(
         let .Some(name) = node.attr_local_ci("swName") else { continue }
         if configs[i].name != name { continue }
         if node.attr_local_ci("swConfigurationNeedsUpdate") is .Some(status) {
-            if typeo_core.str_eq_ascii_ci(status, "YES") {
+            if parse_sw_bool(status) {
                 configs[i].needs_update = .Some(true)
             } else if !duplicate && typeo_core.str_eq_ascii_ci(status, "NO") && configs[i].needs_update is .None {
                 configs[i].needs_update = .Some(false)
             }
         }
         if duplicate { continue }
-        let .Some(key) = node.attr_local_ci("swModelRef") else { continue }
-        let .Some(mid) = models.get_cloned_str(key) else { continue }
-        let .Some(model) = features.node_view(mid) else { continue }
-        let .Some(model_slot) = model.attr_local_ci("swConfigurationId") else { continue }
-        let .Some(model_name) = model.attr_local_ci("swConfigurationName") else { continue }
-        if model_slot != num || model_name != name {
-            diag.warn("sw.feature_configuration_conflict", "saved model does not match configuration $slot")
-            continue
+        if node.attr_local_ci("swModelRef") is .Some(key) {
+            let .Some(mid) = models.get_cloned_str(key) else { continue }
+            let .Some(model) = features.node_view(mid) else { continue }
+            let .Some(model_slot) = model.attr_local_ci("swConfigurationId") else { continue }
+            let .Some(model_name) = model.attr_local_ci("swConfigurationName") else { continue }
+            if model_slot != num || model_name != name {
+                diag.warn("sw.feature_configuration_conflict", "saved model does not match configuration $slot")
+                continue
+            }
+            if model.attr_local_ci("swLastModifiedStamp") is .Some(stamp) {
+                configs[i].last_modified_stamp = try {
+                    .Some(std.num.parse_u32(stamp)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow => {
+                        diag.warn("sw.feature_stamp_invalid", "invalid saved revision for configuration $slot")
+                        .None
+                    },
+                }
+            }
         }
-        let .Some(stamp) = model.attr_local_ci("swLastModifiedStamp") else { continue }
-        configs[i].last_modified_stamp = .Some(std.num.parse_u32(stamp) ?? continue)
+        if active { recent = .Some(i) }
     }
+    let i = recent?
+    if marked != 1u64 || seen[i] != 1u64 { return .None }
+    for j in 0..configs.len() {
+        if j != i && configs[j].name == configs[i].name { return .None }
+    }
+    .Some(i)
 }

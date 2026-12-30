@@ -45,7 +45,7 @@ priv fn vec4_to_pw(v: Vec4, rational: bool) -> (typeo_core.Vec3, f64) {
 }
 
 /// Expands `(distinct_knots, mults)` into a flat non-decreasing knot vector.
-priv fn expand_flat_knots(knots: [f64], mults: [u32]) -> Option<Vec<f64>> {
+priv fn expand_flat_knots(knots: [f64], mults: [u32], limit: u64 = MAX_CLAMP_KNOTS) -> Option<Vec<f64>> {
     if knots.len() != mults.len() || knots.is_empty() { return .None }
     let total: u64 = 0u64
     for i in 0..knots.len() {
@@ -53,7 +53,7 @@ priv fn expand_flat_knots(knots: [f64], mults: [u32]) -> Option<Vec<f64>> {
         if i > 0u64 && knots[i] < knots[i - 1u64] { return .None }
         if mults[i] == 0u32 { return .None }
         total += mults[i].to_u64()
-        if total > MAX_CLAMP_KNOTS { return .None }
+        if total > limit { return .None }
     }
     let flat: Vec<f64> = Vec.with_capacity(total)
     for i in 0..knots.len() {
@@ -201,14 +201,27 @@ priv fn boehm_insert_rows(
     (new_flat, new_grid)
 }
 
-/// Checks if two rows of homogeneous points represent the same 3D curve/edge within `CLOSURE_EPS_MM`.
-priv fn rows_match_3d(grid: [Vec4], row_a: u64, row_b: u64, n_lanes: u64, rational: bool) -> bool {
+priv fn rows_match_3d(grid: [Vec4], row_a: u64, row_b: u64, n_lanes: u64, rational: bool, tolerance: f64) -> bool {
     let base_a = row_a * n_lanes
     let base_b = row_b * n_lanes
     for lane in 0..n_lanes {
         let (pa, _) = vec4_to_pw(grid[base_a + lane], rational)
         let (pb, _) = vec4_to_pw(grid[base_b + lane], rational)
-        if pa.dist(pb) > CLOSURE_EPS_MM { return false }
+        if pa.dist(pb) > tolerance { return false }
+    }
+    true
+}
+
+priv fn periodic_seam_closed(
+    deg: u64, flat: [f64], grid: [Vec4], count: u64, lanes: u64, rational: bool, tolerance: f64,
+) -> bool {
+    let poles: Vec<Vec4> = Vec.with_capacity(count)
+    for lane in 0..lanes {
+        poles.truncate(0u64)
+        for i in 0..count { poles.push(grid[i * lanes + lane]) }
+        let (a, _) = vec4_to_pw(eval_bspline_vec4(deg, flat, poles.view_of(), flat[deg]), rational)
+        let (b, _) = vec4_to_pw(eval_bspline_vec4(deg, flat, poles.view_of(), flat[count]), rational)
+        if a.dist(b) > tolerance { return false }
     }
     true
 }
@@ -267,7 +280,7 @@ priv fn subdivide_extreme_rational_quad_rows(
 /// 2. Unwrapped short-knot periodic (`periodic && sum(mults) == n_ctrl + 1`):
 ///    wraps `deg` poles periodically and extends knots periodically, then Boehm-clamps.
 /// 3. Unwrapped full-knot periodic (`periodic && sum(mults) == n_ctrl + deg + 1` where `C(t_deg) != C(t_n)`
-///    and `poles[0] != poles[-1]`): wraps `deg` poles and extends knots by `deg` periodic spans, then clamps.
+///    in any lane): wraps `deg` poles and extends knots by `deg` periodic spans, then clamps.
 /// 4. Standard Parasolid wrapped periodic or general unclamped (`sum(mults) == n_ctrl + deg + 1` with
 ///    `mults[0] < deg + 1 || mults[last] < deg + 1`): exact Boehm insertion at `t_deg` and `t_n`, then slices.
 ///
@@ -283,9 +296,10 @@ priv fn clamp_direction_rows(
     closed_flag: bool,
     rational: bool,
     interval: Option<(f64, f64)> = .None,
+    closure_tol: f64 = CLOSURE_EPS_MM,
 ) -> Option<(u64, Vec<Vec4>, Vec<f64>, Vec<u32>, bool)> {
     let deg = deg_u32.to_u64()
-    if deg == 0u64 || n_ctrl == 0u64 || n_lanes == 0u64 || grid_in.len() != n_ctrl * n_lanes {
+    if deg == 0u64 || n_ctrl <= deg || n_lanes == 0u64 || grid_in.len() != n_ctrl * n_lanes {
         return .None
     }
     let flat_opt = expand_flat_knots(knots_in, mults_in)
@@ -301,7 +315,8 @@ priv fn clamp_direction_rows(
         for x in knots_in { out_k.push(x) }
         let out_m: Vec<u32> = Vec.with_capacity(mults_in.len())
         for x in mults_in { out_m.push(x) }
-        let closed_out = (closed_flag || periodic) && n_ctrl >= 2u64 && rows_match_3d(out_grid.view_of(), 0u64, n_ctrl - 1u64, n_lanes, rational)
+        let closed_out = (closed_flag || periodic) && n_ctrl >= 2u64
+            && rows_match_3d(out_grid.view_of(), 0u64, n_ctrl - 1u64, n_lanes, rational, closure_tol)
         let (fn_n, fn_g, fn_k, fn_m) = subdivide_extreme_rational_quad_rows(
             deg, n_ctrl, n_lanes, rational, move out_grid, move out_k, move out_m,
         )
@@ -314,65 +329,27 @@ priv fn clamp_direction_rows(
     let cur_flat = flat
 
     // Case A: unwrapped short-knot periodic (`sum(mults) == n_ctrl + 1`).
-    if periodic && cur_flat.len() == cur_n + 1u64 && cur_n >= 2u64 {
+    let extend = if periodic && cur_flat.len() == cur_n + 1u64 {
         let period = cur_flat[cur_flat.len() - 1u64] - cur_flat[0]
-        if period <= 0.0f64 { return .None }
+        if period <= 0.0f64 || !period.is_finite() { return .None }
         let ext_flat: Vec<f64> = Vec.with_capacity(cur_flat.len() + 2u64 * deg)
-        for i in 0..deg {
-            // Pull last `deg` intervals back by one period.
-            let src_idx = cur_flat.len() - 1u64 - (deg - i) % cur_n
-            let wraps = ((deg - i) / cur_n + 1u64).to_f64()
-            let base_k = if (deg - i) % cur_n == 0u64 { cur_flat[0] - ((deg - i) / cur_n).to_f64() * period } else { cur_flat[src_idx] - wraps * period }
-            ext_flat.push(base_k)
-        }
+        for i in cur_n - deg..cur_n { ext_flat.push(cur_flat[i] - period) }
         for x in cur_flat { ext_flat.push(x) }
-        for i in 1u64..deg + 1u64 {
-            let src_idx = i % cur_n
-            let wraps = (i / cur_n + 1u64).to_f64()
-            let ext_k = if src_idx == 0u64 { cur_flat[cur_flat.len() - 1u64] + (i / cur_n).to_f64() * period } else { cur_flat[src_idx] + wraps * period }
-            ext_flat.push(ext_k)
-        }
-        // Wrap first `deg` control rows onto the tail.
-        for i in 0..deg {
-            let src = (i % cur_n) * n_lanes
-            for lane in 0..n_lanes { cur_grid.push(cur_grid[src + lane]) }
-        }
-        cur_n += deg
         cur_flat = move ext_flat
-    } else if cur_flat.len() == cur_n + deg + 1u64 && cur_n > deg {
-        // Case B: check for unwrapped full-knot periodic (e.g. N distinct poles + N+deg+1 uniform knots
-        // where C(t_deg) != C(t_n) and poles[0] != poles[-1]).
-        if periodic && !rows_match_3d(cur_grid.view_of(), 0u64, cur_n - 1u64, n_lanes, rational) {
-            let t_lo_chk = cur_flat[deg]
-            let t_hi_chk = cur_flat[cur_n]
-            // Evaluate lane 0 at t_lo and t_hi to see if the curve already closes over [t_deg, t_n].
-            let lane0: Vec<Vec4> = Vec.with_capacity(cur_n)
-            for r in 0..cur_n { lane0.push(cur_grid[r * n_lanes]) }
-            let (p_lo, _) = vec4_to_pw(eval_bspline_vec4(deg, cur_flat.view_of(), lane0.view_of(), t_lo_chk), rational)
-            let (p_hi, _) = vec4_to_pw(eval_bspline_vec4(deg, cur_flat.view_of(), lane0.view_of(), t_hi_chk), rational)
-            if p_lo.dist(p_hi) > CLOSURE_EPS_MM {
-                // Extend knot vector by `deg` steps matching the periodic interval cadence, and wrap `deg` poles.
-                let n_orig = cur_n
-                let step_last = cur_flat[cur_flat.len() - 1u64] - cur_flat[cur_flat.len() - 2u64]
-                if step_last > 0.0f64 {
-                    for i in 0..deg {
-                        let dt = cur_flat[deg + 1u64 + (i % n_orig)] - cur_flat[deg + (i % n_orig)]
-                        let d_step = if dt > 0.0f64 { dt } else { step_last }
-                        cur_flat.push(cur_flat[cur_flat.len() - 1u64] + d_step)
-                    }
-                    for i in 0..deg {
-                        let src = (i % n_orig) * n_lanes
-                        for lane in 0..n_lanes { cur_grid.push(cur_grid[src + lane]) }
-                    }
-                    cur_n += deg
-                }
-            }
-        }
+        true
+    } else if cur_flat.len() == cur_n + deg + 1u64 {
+        periodic && m_last <= deg
+            && !periodic_seam_closed(deg, cur_flat.view_of(), cur_grid.view_of(), cur_n, n_lanes, rational, closure_tol)
     } else {
         return .None
     }
-
-    if cur_flat.len() != cur_n + deg + 1u64 || cur_n <= deg { return .None }
+    if extend {
+        let period = cur_flat[cur_n + deg] - cur_flat[deg]
+        if period <= 0.0f64 || !period.is_finite() { return .None }
+        for i in 1u64..deg + 1u64 { cur_flat.push(cur_flat[deg + i] + period) }
+        for i in 0..deg * n_lanes { cur_grid.push(cur_grid[i]) }
+        cur_n += deg
+    }
     let (t_lo, t_hi) = interval ?? (cur_flat[deg], cur_flat[cur_n])
     if t_lo < cur_flat[deg] || t_hi > cur_flat[cur_n] { return .None }
     if !t_lo.is_finite() || !t_hi.is_finite() || t_hi <= t_lo { return .None }
@@ -431,7 +408,8 @@ priv fn clamp_direction_rows(
 
     // If periodic and endpoints coincide within closure tolerance, snap exact end poles to start poles
     // so downstream STEP readers observe bit-exact seam closure.
-    let is_closed = (closed_flag || periodic) && out_n >= 2u64 && rows_match_3d(out_grid.view_of(), 0u64, out_n - 1u64, n_lanes, rational)
+    let is_closed = (closed_flag || periodic) && out_n >= 2u64
+        && rows_match_3d(out_grid.view_of(), 0u64, out_n - 1u64, n_lanes, rational, closure_tol)
     if is_closed {
         let last_base = (out_n - 1u64) * n_lanes
         for lane in 0..n_lanes {

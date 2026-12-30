@@ -40,30 +40,19 @@ priv struct StackBasisDeriv {
     priv derivs: [f64; 16]
 }
 
+priv fn valid_spline_size(degree: u64, count: u64) -> bool {
+    degree > 0u64 && degree < count && count <= MAX_FLAT_KNOTS
+}
+
 priv fn spline_basis(
-    doc: XtDocument,
-    degree: Option<i32>,
-    count: Option<i32>,
+    deg: u64,
+    n: u64,
     periodic: bool,
-    n_knots: Option<i32>,
-    mult_idx: u32,
-    knot_idx: u32,
+    distinct: [f64],
+    mults: [u32],
 ) -> Option<SplineBasis> {
-    let deg = non_neg_u64(degree, 0u64)
-    let n = non_neg_u64(count, 0u64)
-    if deg == 0u64 || n <= deg || n > MAX_FLAT_KNOTS { return .None }
-    let mults = read_knot_mults(doc, mult_idx, n_knots)
-    let distinct = read_knot_values(doc, knot_idx, n_knots)
-    if mults.len() != distinct.len() { return .None }
-    let knots: Vec<f64> = Vec.with_capacity(n + deg + 1u64)
-    for i in 0..distinct.len() {
-        if !distinct[i].is_finite() { return .None }
-        if i > 0u64 && distinct[i] < distinct[i - 1u64] { return .None }
-        for _ in 0u32..mults[i] {
-            if knots.len() > n + deg { return .None }
-            knots.push(distinct[i])
-        }
-    }
+    if !valid_spline_size(deg, n) { return .None }
+    let knots = expand_flat_knots(distinct, mults, n + deg + 1u64)?
     if knots.len() != n + deg + 1u64 || knots[n] <= knots[deg] { return .None }
     .Some(SplineBasis { degree: deg, count: n, knots, periodic })
 }
@@ -205,20 +194,13 @@ priv fn spline_surface(doc: XtDocument, surf_idx: u32) -> Option<SplineSurface> 
     let .Some(node) = doc.node_view(surf_idx) else { return .None }
     if node.node_type != NT_B_SURFACE { return .None }
     let .Some(ns) = doc.node_view(node.ptr("nurbs")) else { return .None }
-    let .Some(u) = spline_basis(
-        doc, ns.int("u_degree"), ns.int("n_u_vertices"), ns.bool_val("u_periodic"),
-        ns.int("n_u_knots"), ns.ptr("u_knot_mult"), ns.ptr("u_knots"),
-    ) else { return .None }
-    let .Some(v) = spline_basis(
-        doc, ns.int("v_degree"), ns.int("n_v_vertices"), ns.bool_val("v_periodic"),
-        ns.int("n_v_knots"), ns.ptr("v_knot_mult"), ns.ptr("v_knots"),
-    ) else { return .None }
-    let rational = ns.bool_val("rational")
-    let vdim = non_neg_u64(ns.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
     let ignored = typeo_core.DiagnosticLog.new()
-    let (poles, weights) = unpack_nurbs_3d_vertices(
-        doc, ns.ptr("bspline_vertices"), u.count * v.count, vdim, rational, surf_idx, mut ignored,
-    )
+    let .BSplineSurface {
+        u_degree, v_degree, u_count, v_count, control_points: poles, weights,
+        u_knots, v_knots, u_mults, v_mults, ..
+    } = read_nurbs_surface_3d(doc, ns, surf_idx, mut ignored, false) else { return .None }
+    let u = spline_basis(u_degree.to_u64(), u_count.to_u64(), ns.bool_val("u_periodic"), u_knots.view_of(), u_mults.view_of())?
+    let v = spline_basis(v_degree.to_u64(), v_count.to_u64(), ns.bool_val("v_periodic"), v_knots.view_of(), v_mults.view_of())?
     if poles.len() != u.count * v.count { return .None }
     .Some(SplineSurface { u, v, poles, weights })
 }
@@ -411,17 +393,10 @@ priv fn cached_bcurve_from_xt(doc: XtDocument, bc_idx: u32) -> Option<CachedBCur
     let .Some(node) = doc.node_view(bc_idx) else { return .None }
     if node.node_type != NT_B_CURVE { return .None }
     let .Some(nc) = doc.node_view(node.ptr("nurbs")) else { return .None }
-    let .Some(basis) = spline_basis(
-        doc, nc.int("degree"), nc.int("n_vertices"), nc.bool_val("periodic"),
-        nc.int("n_knots"), nc.ptr("knot_mult"), nc.ptr("knots"),
-    ) else { return .None }
-    let rational = nc.bool_val("rational")
-    let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 4u64 } else { 3u64 })
     let ignored = typeo_core.DiagnosticLog.new()
-    let (poles, weights) = unpack_nurbs_3d_vertices(
-        doc, nc.ptr("bspline_vertices"), basis.count, vdim, rational, bc_idx, mut ignored,
-    )
-    if poles.len() != basis.count { return .None }
+    let .BSplineCurve { degree, control_points: poles, weights, knots, mults, .. } =
+        read_nurbs_curve_3d(doc, nc, bc_idx, mut ignored, false) else { return .None }
+    let basis = spline_basis(degree.to_u64(), poles.len(), nc.bool_val("periodic"), knots.view_of(), mults.view_of())?
     .Some(cached_bcurve_from_parts(move basis, move poles, move weights))
 }
 
@@ -797,6 +772,7 @@ priv fn profile_surface(doc: XtDocument, surf_idx: u32) -> Option<ProfileSurface
         && spun_half_conic(doc, node, node.ptr("profile"), origin, direction) is .Some(h)
         && h.stored_end is .Some(end)
     {
+        profile.reversed = h.sense == '-'
         .Some((h.t0, end))
     } else { .None }
     .Some(ProfileSurface { profile, spun, origin, direction, meridian })

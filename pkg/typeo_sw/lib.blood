@@ -114,6 +114,19 @@ pub fn parse_document_with_options(
     }
     meta.active_configuration = active_cfg
     if display.slot.is_some() { active_slot = display.slot }
+    for i in 0..configs.len() {
+        let .Some(name) = meta.active_configuration else { break }
+        if name != configs[i].name { continue }
+        if active_slot.is_some() && active_slot != .Some(configs[i].index) { continue }
+        configs[i].active = true
+        if tree_opt.is_some() && active_slot == .Some(configs[i].index) {
+            if display.needs_update {
+                configs[i].needs_update = .Some(true)
+            } else if configs[i].needs_update == .Some(true) {
+                diag.warn("sw.configuration_needs_update", "configuration '${configs[i].name}' needs a rebuild in SOLIDWORKS")
+            }
+        }
+    }
     for p in move cfg_props {
         meta.custom_properties.push(move p)
     }
@@ -181,7 +194,7 @@ pub fn parse_document_with_options(
         []
     }
     if options.need_parasolid {
-        annotate_configurations(archive, mut configs, meta.active_configuration, info_props.view_of(), info_mass, parasolid_blobs.view_of(), mut diag)
+        annotate_configurations(mut configs, info_props.view_of(), info_mass, parasolid_blobs.view_of(), mut diag)
     }
 
     // 7. Decode cached tessellations & assemble SceneIR
@@ -199,6 +212,13 @@ pub fn parse_document_with_options(
     if !scene.meshes.is_empty() && meta.model_stamp is .Some(model) && meta.display_stamp is .Some(display)
         && model != display {
         diag.warn("sw.tess_document_revision_mismatch", "saved display stamp $display differs from document stamp $model; cached geometry may be stale")
+    }
+    if !scene.meshes.is_empty() && file_kind is .Part && active_slot is .Some(slot) {
+        for cfg in configs {
+            if cfg.index == slot && cfg.active && cfg.needs_update == .Some(true) {
+                diag.warn("sw.tess_configuration_needs_update", "using a saved display for '${cfg.name}'; SOLIDWORKS marks this part configuration for rebuild")
+            }
+        }
     }
 
     // Copy final diagnostics into meta summary as well

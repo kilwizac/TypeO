@@ -1,0 +1,164 @@
+namespace typeo
+
+priv fn feature_part(rows: str) -> Vec<u8> {
+    let keys = "<Keywords><Configuration id='0' name='Short'/><Configuration id='1' name='Long'/></Keywords>"
+    exchange_document([
+        ("swXmlContents/KeyWords", std.bytes.of_str(keys)),
+        ("swXmlContents/Features", std.bytes.of_str("<swSolidWorks><swConfigurationList>$rows</swConfigurationList></swSolidWorks>")),
+        ("Contents/Config-0-Partition", e2e_build_xt_box_at(0.0f64)),
+        ("Contents/Config-1-Partition", e2e_build_xt_box_at(1.0f64)),
+    ])
+}
+
+test "a unique most-recent Features declaration selects the part when no header is saved" {
+    let short = "<swConfiguration swID='0' swName='Short' swMostRecentConfiguration='NO'/>"
+    let long = "<swConfiguration swID='1' swName='Long' swMostRecentConfiguration='YES'/>"
+    let bytes = feature_part("$short$long")
+    let loaded = load_sw_from_bytes(bytes.view_of(), "Part.SLDPRT", .BRep)?
+    assert loaded.doc.meta.active_configuration == .Some("Long")
+    assert !loaded.doc.configuration_details[0].active && loaded.doc.configuration_details[1].active
+    let diag = typeo_core.DiagnosticLog.new()
+    let model = decode_active_configuration(loaded.doc, mut diag)?
+    assert model.bodies.len() == 1u64 && !model.vertices.is_empty()
+    for vertex in model.vertices { assert vertex.point.x >= 1000.0f64 }
+    let scene = load_sw_from_bytes(bytes.view_of(), "Part.SLDPRT", .Scene, typeo_sw.ParseOptions { need_parasolid: false })?
+    assert scene.doc.meta.active_configuration == .Some("Long")
+    let both = short.replace("NO", "YES")
+    let duplicate = long.replace("YES", "NO")
+    for ambiguous in [
+        "$short$long$long", "$both$long", long.replace("Long", "Short"),
+        long.replace("swID='1'", "swID='9'"), "$long$duplicate",
+    ] {
+        let other = feature_part(ambiguous)
+        let fallback = load_sw_from_bytes(other.view_of(), "Part.SLDPRT")?
+        assert fallback.doc.meta.active_configuration == .Some("Short")
+    }
+}
+
+test "feature model identity is required when referenced but its revision is optional" {
+    let recent = "<swConfiguration swID='1' swName='Long' swMostRecentConfiguration='YES' swModelRef='m'/>"
+    let model = "<swModel id='m' swConfigurationId='1' swConfigurationName='Long' swLastModifiedStamp='17'/>"
+    for (row, usable, stamped) in [
+        (model.replace("17", "unknown"), true, false),
+        (model.replace("Long", "Short"), false, false), (model.replace("'1'", "'0'"), false, false),
+        ("$model$model", false, false), ("", false, false), (model, true, true),
+    ] {
+        let bytes = feature_part("$recent$row")
+        let loaded = load_sw_from_bytes(bytes.view_of(), "Pin.SLDPRT", .BRep)?
+        assert loaded.doc.meta.active_configuration == .Some(if usable { "Long" } else { "Short" })
+        let stamp = loaded.doc.configuration_details[1].last_modified_stamp
+        assert stamp == (if stamped { .Some(17u32) } else { .None })
+    }
+}
+
+test "the saved feature slot selects matching display and preview streams without overriding stronger evidence" {
+    let recent = "<swConfiguration swID='1' swName='Long' swMostRecentConfiguration='YES'/>"
+    for binding in ["features", "info", "header"] {
+        let w = std.bytes.Writer.new()
+        if binding == "header" {
+            w.push_bytes(exchange_part())
+            e2e_push_modern_chunk(mut w, 3u8, "swXmlContents/Features", b"<doc><swConfiguration swID='0' swName='Short' swMostRecentConfiguration='YES'/></doc>")
+        } else {
+            w.push_bytes(feature_part(recent))
+            if binding == "info" {
+                e2e_push_modern_chunk(mut w, 3u8, "docProps/ISolidWorksInformation.xml",
+                    b"<Properties><property name='SW-Configuration Name'>Short</property></Properties>")
+            }
+        }
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-0/DisplayLists", e2e_build_face_tess("Short.SLDPRT").view_of())
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-1/DisplayLists", e2e_build_face_tess("Long.SLDPRT").view_of())
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-0-PreviewPNG", sheet_png(1u8).view_of())
+        e2e_push_modern_chunk(mut w, 3u8, "Contents/Config-1-PreviewPNG", sheet_png(2u8).view_of())
+        let bytes = w.into_vec()
+        let scene = load_sw_from_bytes(bytes.view_of(), "Pin.SLDPRT", .Scene, typeo_sw.ParseOptions { need_parasolid: false })?
+        assert scene.doc.scene.meshes.len() == 1u64
+        assert scene.doc.scene.meshes[0].name == (if binding == "info" { "Short" } else { "Long" })
+        let preview = load_sw_from_bytes(bytes.view_of(), "Pin.SLDPRT", .Thumbnail, typeo_sw.ParseOptions { need_parasolid: false })?
+        let .Some(image) = preview.doc.thumbnail else { assert false; return }
+        assert image.bytes == sheet_png(if binding == "info" { 1u8 } else { 2u8 })
+    }
+}
+
+test "strict meshes reject an active rebuild flag on both the cached and regenerated part paths" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Pin.SLDPRT")
+        let dest = std.path.OsPath.from_str("mesh.glb")
+        for stale in [false, true] {
+            let status = if stale { "YES" } else { "NO" }
+            let other = if stale { "NO" } else { "YES" }
+            let short = "<swConfiguration swID='0' swName='Short' swConfigurationNeedsUpdate='$other'/>"
+            let long = "<swConfiguration swID='1' swName='Long' swMostRecentConfiguration='YES' swConfigurationNeedsUpdate='$status'/>"
+            let w = std.bytes.Writer.new()
+            w.push_bytes(feature_part("$short$long"))
+            e2e_push_modern_chunk(mut w, 3u8, "Contents/DisplayLists", e2e_build_face_tess("Pin.SLDPRT").view_of())
+            std.sys.Fs.write_os(file, w.into_vec())?
+            assert run_convert(file, .Glb, dest, true, .None, .None) == 0u8
+            for regenerate in [false, true] {
+                let options = ExchangeSelection { strict_mesh: true, tessellate: if regenerate { .Some(0.02f64) } else { .None } }
+                std.sys.Fs.write_os(dest, b"previous")?
+                let result = run_convert(file, .Glb, dest, true, .None, .None, options)
+                assert result == (if stale { 1u8 } else { 0u8 })
+                assert std.sys.Fs.read_os(dest)?.view_of().eq(b"previous") == stale
+            }
+        }
+    }
+}
+
+test "a matching saved Features rebuild flag blocks only the selected assembly configuration" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let tree = exchange_tree("Pin.SLDPRT")
+        let rows = "<swConfiguration swID='0' swName='Two' swConfigurationNeedsUpdate='YES'/><swConfiguration swID='1' swName='One' swConfigurationNeedsUpdate='NO'/>"
+        let bytes = exchange_document([
+            ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(tree)),
+            ("swXmlContents/Features", std.bytes.of_str("<swSolidWorks>$rows</swSolidWorks>")),
+        ])
+        let scene = load_sw_from_bytes(bytes.view_of(), "Cell.SLDASM", .Scene, typeo_sw.ParseOptions { need_parasolid: false })?
+        std.sys.Fs.write("Cell.SLDASM", bytes)?
+        std.sys.Fs.write("Pin.SLDPRT", exchange_part())?
+        let cmd = cli.parse<TypeoCmd>(["check", "Cell.SLDASM", "--json"])?
+        assert dispatch_command(move cmd) == 1u8
+        let report = std.json.decode<StepReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !report.ready && has_code(report, "sw.configuration_needs_update")
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("cell.step")
+        assert run_convert(file, .Step, dest, false, .None, .None, ExchangeSelection { configuration: .Some("One") }) == 0u8
+        let original = std.sys.Fs.read_text("cell.step")?
+        assert run_convert(file, .Step, dest, false, .None, .None) == 1u8
+        assert std.sys.Fs.read_text("cell.step")? == original
+        let warnings = 0u64
+        for d in scene.doc.diagnostics.entries_view() {
+            if d.code == "sw.configuration_needs_update" { warnings += 1u64 }
+        }
+        assert warnings == 1u64
+    }
+}
+
+test "assembly rebuild evidence is combined once and prevents filling stale placements" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let file = std.path.OsPath.from_str("Cell.SLDASM")
+        let dest = std.path.OsPath.from_str("mesh.glb")
+        std.sys.Fs.write("Pin.SLDPRT", stamped_part())?
+        for (from_tree, from_features) in [("NO", "YES"), ("YES", "NO"), ("YES", "YES"), ("NO", "NO")] {
+            let tree = unstaged_tree("37").replace("swMostRecentConfiguration='YES'", "swMostRecentConfiguration='YES' swConfigurationNeedsUpdate='$from_tree'")
+            let rows = "<swConfiguration swID='0' swName='Two' swConfigurationNeedsUpdate='$from_features'/><swConfiguration swID='1' swName='One' swMostRecentConfiguration='YES'/>"
+            let bytes = exchange_document([
+                ("swXmlContents/COMPINSTANCETREE", std.bytes.of_str(tree)),
+                ("swXmlContents/Features", std.bytes.of_str("<doc>$rows</doc>")),
+            ])
+            let scene = load_sw_from_bytes(bytes.view_of(), "Cell.SLDASM", .Scene, typeo_sw.ParseOptions { need_parasolid: false })?
+            assert scene.doc.meta.active_configuration == .Some("Two")
+            let stale = from_tree == "YES" || from_features == "YES"
+            assert scene.doc.configuration_details[0].needs_update == .Some(stale)
+            let count = 0u64
+            for d in scene.doc.diagnostics.entries_view() {
+                if d.code == "sw.configuration_needs_update" { count += 1u64 }
+            }
+            assert count == (if stale { 1u64 } else { 0u64 })
+            std.sys.Fs.write_os(file, bytes)?
+            std.sys.Fs.write_os(dest, b"previous")?
+            let result = run_convert(file, .Glb, dest, false, .None, .None, ExchangeSelection { fill_missing: true })
+            assert result == (if stale { 1u8 } else { 0u8 })
+            assert std.sys.Fs.read_os(dest)?.view_of().eq(b"previous") == stale
+        }
+    }
+}
