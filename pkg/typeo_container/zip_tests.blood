@@ -1,0 +1,121 @@
+namespace typeo_container
+
+priv fn zip_open_error(bytes: [u8], filter: StreamFilter) -> Option<typeo_core.ContainerError> {
+    try {
+        let _ = open_container_filtered(bytes, filter)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "ZIP directory counts and sizes must describe the full central directory" {
+    for count in [1u8, 3u8] {
+        let raw = build_synthetic_zip()
+        let end = raw.len() - 22u64
+        raw[end + 8u64] = count
+        raw[end + 10u64] = count
+        assert capture_open_err(raw.view_of(), DEFAULT_MAX_STREAM_BYTES).is_some()
+    }
+    let raw = build_synthetic_zip()
+    let end = raw.len() - 22u64
+    raw[end + 12u64] = 46u8 + 17u8
+    assert capture_open_err(raw.view_of(), DEFAULT_MAX_STREAM_BYTES).is_some()
+}
+
+test "complete local ZIP records work without a directory but partial records do not" {
+    let raw = build_synthetic_zip()
+    let cd = std.bytes.load_u32_le(raw.view_of(), raw.len() - 6u64).to_u64()
+    let second = std.bytes.load_u32_le(raw.view_of(), cd + 46u64 + 17u64 + 42u64).to_u64()
+    let archive = open_container(raw.view_of()[0u64..cd])?
+    assert archive.stream_count() == 2u64
+    for end in [4u64, second + 10u64, cd - 1u64, cd + 12u64, raw.len() - 1u64] {
+        assert capture_open_err(raw.view_of()[0u64..end], DEFAULT_MAX_STREAM_BYTES).is_some()
+    }
+}
+
+test "ZIP entry identities agree before applying the stream filter" {
+    for offset in [8u64, 30u64] {
+        let raw = build_synthetic_zip()
+        raw[offset] = raw[offset] + 1u8
+        for filter in [StreamFilter.All, StreamFilter.MetadataOnly, StreamFilter.Scene] {
+            assert zip_open_error(raw.view_of(), filter) is .Some(typeo_core.ContainerError.CorruptHeader { .. })
+        }
+    }
+}
+
+test "ZIP cannot silently replace the first stream through equivalent paths" {
+    for replacement in ["docProps/core.xml", "docProps/CORE.xml", "docProps\\core.xml"] {
+        let raw = build_synthetic_zip()
+        let cd = std.bytes.load_u32_le(raw.view_of(), raw.len() - 6u64).to_u64()
+        let central = cd + 46u64 + 17u64
+        let local = std.bytes.load_u32_le(raw.view_of(), central + 42u64).to_u64()
+        assert replacement.len() == 17u64
+        for i in 0..replacement.len() {
+            raw[local + 30u64 + i] = replacement.byte(i)
+            raw[central + 46u64 + i] = replacement.byte(i)
+        }
+        for end in [cd, raw.len()] {
+            assert capture_open_err(raw.view_of()[0u64..end], DEFAULT_MAX_STREAM_BYTES).is_some()
+        }
+    }
+}
+
+test "ZIP listings do not report impossible stored sizes or hide data in directory entries" {
+    for (local, central, value) in [(22u64, 24u64, 0u8), (46u64, 62u64, '/')] {
+        let raw = build_synthetic_zip()
+        let cd = std.bytes.load_u32_le(raw.view_of(), raw.len() - 6u64).to_u64()
+        raw[local] = value
+        raw[cd + central] = value
+        for end in [cd, raw.len()] {
+            for filter in [StreamFilter.MetadataOnly, StreamFilter.All] {
+                assert zip_open_error(raw.view_of()[0u64..end], filter) is .Some(typeo_core.ContainerError.CorruptHeader { .. })
+            }
+        }
+    }
+}
+
+test "ZIP entries with unsupported payload encodings are not reported as stored" {
+    for (field, value) in [(6u64, 1u8), (8u64, 12u8)] {
+        let raw = build_synthetic_zip()
+        let cd = std.bytes.load_u32_le(raw.view_of(), raw.len() - 6u64).to_u64()
+        raw[field] = value
+        raw[cd + field + 2u64] = value
+        for end in [cd, raw.len()] {
+            assert zip_open_error(raw.view_of()[0u64..end], .MetadataOnly) is .Some(typeo_core.ContainerError.DecompressFailed { .. })
+        }
+    }
+}
+
+priv fn zip_with_descriptor(signed: bool) -> (Vec<u8>, u64) {
+    let raw = build_synthetic_zip()
+    let cd = std.bytes.load_u32_le(raw.view_of(), raw.len() - 6u64).to_u64()
+    let second_central = cd + 46u64 + 17u64
+    let second = std.bytes.load_u32_le(raw.view_of(), second_central + 42u64).to_u64()
+    let w = std.bytes.Writer.new()
+    w.push_bytes(raw.view_of()[0u64..cd])
+    if signed { w.push_u32_le(0x0807_4B50u32) }
+    w.push_bytes(raw.view_of()[second + 14u64..second + 26u64])
+    let new_cd = w.len()
+    w.push_bytes(raw.view_of()[cd..raw.len()])
+    let zip = w.into_vec()
+    zip[second + 6u64] = 8u8
+    for i in 14u64..26u64 { zip[second + i] = 0u8 }
+    zip[new_cd + 46u64 + 17u64 + 8u64] = 8u8
+    let eocd_offset = zip.len() - 6u64
+    let dst = zip.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst, eocd_offset, new_cd.to_u32())
+    (move zip, new_cd)
+}
+
+test "ZIP data descriptors use central sizes rather than the empty local fields" {
+    for signed in [true, false] {
+        let (zip, cd) = zip_with_descriptor(signed)
+        let archive = open_container(zip.view_of())?
+        let .Some(data) = archive.get_bytes("Contents/Config-0") else { assert false; return }
+        assert data.eq(b"DEFLATE_ENTRY_PAYLOAD_REPEATED_REPEATED_REPEATED")
+        assert capture_open_err(zip.view_of()[0u64..cd], DEFAULT_MAX_STREAM_BYTES).is_some()
+        zip[cd - 4u64] = 1u8
+        assert capture_open_err(zip.view_of(), DEFAULT_MAX_STREAM_BYTES).is_some()
+    }
+}

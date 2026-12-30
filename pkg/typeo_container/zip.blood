@@ -5,6 +5,9 @@ namespace typeo_container
 priv const ZIP_LFH_SIG: u32 = 0x0403_4B50u32
 priv const ZIP_CD_SIG: u32 = 0x0201_4B50u32
 priv const ZIP_EOCD_SIG: u32 = 0x0605_4B50u32
+priv const ZIP_DESCRIPTOR_SIG: u32 = 0x0807_4B50u32
+priv const ZIP_DESCRIPTOR_FLAG: u16 = 8u16
+priv const ZIP_SUPPORTED_FLAGS: u16 = 0x080Eu16
 priv const ZIP_METHOD_STORE: u16 = 0u16
 priv const ZIP_METHOD_DEFLATE: u16 = 8u16
 priv const ZIP_MAX_EOCD_SCAN: u64 = 65_557u64
@@ -37,7 +40,7 @@ priv fn find_zip_eocd(bytes: [u8]) -> Option<u64> {
 /// Extracts one ZIP payload slice (stored or raw DEFLATE) with strict zip-bomb and CRC checks.
 priv fn decode_zip_entry(
     name: str,
-    method: u16,
+    deflated: bool,
     expected_crc: u32,
     usz: u64,
     payload: [u8],
@@ -58,14 +61,11 @@ priv fn decode_zip_entry(
         }
     }
     let effective_cap = std.num.min<u64>(max_stream_bytes, remaining_archive)
-    let data: Vec<u8> = if method == ZIP_METHOD_STORE {
-        if payload.len() > effective_cap {
-            fail typeo_core.ContainerError.LimitExceeded { detail: "ZIP stored entry '${name}' exceeds limit" }
-        }
+    let data: Vec<u8> = if !deflated {
         let b = std.bytes.Bytes.with_capacity(payload.len())
         b.push_bytes(payload)
         b.into_vec()
-    } else if method == ZIP_METHOD_DEFLATE {
+    } else {
         let out_buf: Vec<u8> = Vec.with_capacity(usz)
         let opts = std.compress.deflate.Options { max_out: effective_cap, size_hint: usz }
         try {
@@ -81,11 +81,6 @@ priv fn decode_zip_entry(
                     detail: std.text.show(e),
                 }
             },
-        }
-    } else {
-        fail typeo_core.ContainerError.DecompressFailed {
-            stream: name.clone(),
-            detail: "unsupported ZIP compression method ${method}",
         }
     }
     if data.len() != usz {
@@ -106,6 +101,56 @@ priv fn decode_zip_entry(
     data
 }
 
+@derive(Copy)
+priv struct ZipHeader {
+    priv flags: u16
+    priv method: u16
+    priv crc: u32
+    priv compressed: u64
+    priv size: u64
+    priv name_start: u64
+    priv name_end: u64
+    priv end: u64
+}
+
+priv fn zip_header(bytes: [u8], at: u64, limit: u64, central: bool) -> ZipHeader fails { typeo_core.ContainerError } {
+    let fixed = if central { 46u64 } else { 30u64 }
+    if at > limit || fixed > limit - at {
+        fail typeo_core.ContainerError.OutOfBounds { offset: at, len: fixed }
+    }
+    let signature = if central { ZIP_CD_SIG } else { ZIP_LFH_SIG }
+    if std.bytes.load_u32_le(bytes, at) != signature {
+        fail typeo_core.ContainerError.CorruptHeader { detail: "invalid ZIP entry header signature" }
+    }
+    let fields = at + (if central { 8u64 } else { 6u64 })
+    let name_start = at + fixed
+    let name_end = name_start + std.bytes.load_u16_le(bytes, fields + 20u64).to_u64()
+    let extra = std.bytes.load_u16_le(bytes, fields + 22u64).to_u64()
+    let comment = if central { std.bytes.load_u16_le(bytes, at + 32u64).to_u64() } else { 0u64 }
+    let end = name_end + extra + comment
+    if end > limit {
+        fail typeo_core.ContainerError.OutOfBounds { offset: at, len: end - at }
+    }
+    if name_start == name_end || (central && std.bytes.load_u16_le(bytes, at + 34u64) != 0u16) {
+        fail typeo_core.ContainerError.CorruptHeader { detail: "missing ZIP name or unsupported split entry" }
+    }
+    ZipHeader {
+        flags: std.bytes.load_u16_le(bytes, fields),
+        method: std.bytes.load_u16_le(bytes, fields + 2u64),
+        crc: std.bytes.load_u32_le(bytes, fields + 8u64),
+        compressed: std.bytes.load_u32_le(bytes, fields + 12u64).to_u64(),
+        size: std.bytes.load_u32_le(bytes, fields + 16u64).to_u64(),
+        name_start, name_end, end,
+    }
+}
+
+priv fn zip_descriptor_matches(bytes: [u8], at: u64, limit: u64, entry: ZipHeader) -> bool {
+    at <= limit && limit - at >= 12u64
+        && std.bytes.load_u32_le(bytes, at) == entry.crc
+        && std.bytes.load_u32_le(bytes, at + 4u64).to_u64() == entry.compressed
+        && std.bytes.load_u32_le(bytes, at + 8u64).to_u64() == entry.size
+}
+
 /// Unpacks a ZIP / OPC container with explicit per-stream and cumulative archive byte caps and
 /// stream payload filter.
 priv fn parse_zip_opc_with_archive_limit(
@@ -124,118 +169,90 @@ priv fn parse_zip_opc_with_archive_limit(
     let total_extracted: u64 = 0u64
     let scratch = std.compress.deflate.InflateScratch.new()
 
-    if find_zip_eocd(bytes) is .Some(eocd_pos) {
-        let total_entries = std.bytes.load_u16_le(bytes, eocd_pos + 10u64).to_u64()
-        let cd_size = std.bytes.load_u32_le(bytes, eocd_pos + 12u64).to_u64()
-        let cd_off = std.bytes.load_u32_le(bytes, eocd_pos + 16u64).to_u64()
-        if cd_off > bytes.len() || bytes.len() - cd_off < cd_size {
-            fail typeo_core.ContainerError.OutOfBounds { offset: cd_off, len: cd_size }
+    let directory = find_zip_eocd(bytes)
+    let end = directory ?? bytes.len()
+    let (at, expected) = if directory.is_some() {
+        let entries = std.bytes.load_u16_le(bytes, end + 10u64).to_u64()
+        let size = std.bytes.load_u32_le(bytes, end + 12u64).to_u64()
+        let start = std.bytes.load_u32_le(bytes, end + 16u64).to_u64()
+        if std.bytes.load_u32_le(bytes, end + 4u64) != 0u32 || entries == 0u64
+            || std.bytes.load_u16_le(bytes, end + 8u64).to_u64() != entries || start + size != end {
+            fail typeo_core.ContainerError.CorruptHeader { detail: "inconsistent or split ZIP central directory" }
         }
-        let cd_end = cd_off + cd_size
-        let at = cd_off
-        let seen: u64 = 0u64
-        while seen < total_entries && at + 46u64 <= cd_end {
-            if std.bytes.load_u32_le(bytes, at) != ZIP_CD_SIG {
-                fail typeo_core.ContainerError.CorruptHeader { detail: "invalid ZIP central directory signature" }
+        (start, entries)
+    } else { (0u64, 0u64) }
+    let data_limit = if directory.is_some() { at } else { end }
+    let seen = 0u64
+    while at < end {
+        let entry = zip_header(bytes, at, end, directory.is_some())?
+        let descriptor = (entry.flags & ZIP_DESCRIPTOR_FLAG) != 0u16
+        let data_off = if directory.is_some() {
+            let off = std.bytes.load_u32_le(bytes, at + 42u64).to_u64()
+            let local = zip_header(bytes, off, data_limit, false)?
+            if local.method != entry.method || local.flags != entry.flags
+                || !bytes[local.name_start..local.name_end].eq(bytes[entry.name_start..entry.name_end])
+                || (!descriptor && (local.crc != entry.crc || local.size != entry.size || local.compressed != entry.compressed)) {
+                fail typeo_core.ContainerError.CorruptHeader { detail: "ZIP central and local entry headers disagree" }
             }
-            let method = std.bytes.load_u16_le(bytes, at + 10u64)
-            let expected_crc = std.bytes.load_u32_le(bytes, at + 16u64)
-            let csz = std.bytes.load_u32_le(bytes, at + 20u64).to_u64()
-            let usz = std.bytes.load_u32_le(bytes, at + 24u64).to_u64()
-            let name_len = std.bytes.load_u16_le(bytes, at + 28u64).to_u64()
-            let extra_len = std.bytes.load_u16_le(bytes, at + 30u64).to_u64()
-            let comment_len = std.bytes.load_u16_le(bytes, at + 32u64).to_u64()
-            let lfh_off = std.bytes.load_u32_le(bytes, at + 42u64).to_u64()
-            let rec_end = at + 46u64 + name_len + extra_len + comment_len
-            if rec_end > cd_end {
-                fail typeo_core.ContainerError.OutOfBounds { offset: at, len: rec_end - at }
+            local.end
+        } else {
+            if descriptor {
+                fail typeo_core.ContainerError.CorruptHeader { detail: "ZIP data descriptor requires a central directory" }
             }
-            let name = std.text.from_utf8_lossy(bytes[at + 46u64..at + 46u64 + name_len])
-            if name.ends_with("/") {
-                if name_len > 1u64 {
-                    let trimmed = std.text.from_utf8_lossy(bytes[at + 46u64..at + 46u64 + name_len - 1u64])
-                    archive.add_storage(move trimmed)
-                }
-            } else if !stream_matches_filter(name, filter) {
-                if usz > max_stream_bytes {
-                    fail typeo_core.ContainerError.LimitExceeded {
-                        detail: "ZIP entry '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
-                    }
-                }
-                archive.add_stream_metadata(move name, usz, method == ZIP_METHOD_DEFLATE)
-            } else {
-                if lfh_off > bytes.len() || bytes.len() - lfh_off < 30u64 {
-                    fail typeo_core.ContainerError.OutOfBounds { offset: lfh_off, len: 30u64 }
-                }
-                if std.bytes.load_u32_le(bytes, lfh_off) != ZIP_LFH_SIG {
-                    fail typeo_core.ContainerError.CorruptHeader { detail: "invalid ZIP local file header signature" }
-                }
-                let lfh_name_len = std.bytes.load_u16_le(bytes, lfh_off + 26u64).to_u64()
-                let lfh_extra_len = std.bytes.load_u16_le(bytes, lfh_off + 28u64).to_u64()
-                let data_off = lfh_off + 30u64 + lfh_name_len + lfh_extra_len
-                if data_off > bytes.len() || bytes.len() - data_off < csz {
-                    fail typeo_core.ContainerError.OutOfBounds { offset: data_off, len: csz }
-                }
-                let data = decode_zip_entry(
-                    name,
-                    method,
-                    expected_crc,
-                    usz,
-                    bytes[data_off..data_off + csz],
-                    max_stream_bytes,
-                    max_archive_bytes,
-                    mut total_extracted,
-                    mut scratch,
-                )?
-                archive.add_stream(move name, move data, method == ZIP_METHOD_DEFLATE)
-            }
-            at = rec_end
-            seen += 1u64
+            entry.end
         }
-        return archive
-    }
-
-    // Fallback: sequential Local File Header walk when EOCD is absent.
-    let at: u64 = 0u64
-    while at + 30u64 <= bytes.len() && std.bytes.load_u32_le(bytes, at) == ZIP_LFH_SIG {
-        let method = std.bytes.load_u16_le(bytes, at + 8u64)
-        let expected_crc = std.bytes.load_u32_le(bytes, at + 14u64)
-        let csz = std.bytes.load_u32_le(bytes, at + 18u64).to_u64()
-        let usz = std.bytes.load_u32_le(bytes, at + 22u64).to_u64()
-        let name_len = std.bytes.load_u16_le(bytes, at + 26u64).to_u64()
-        let extra_len = std.bytes.load_u16_le(bytes, at + 28u64).to_u64()
-        let data_off = at + 30u64 + name_len + extra_len
-        if data_off > bytes.len() || bytes.len() - data_off < csz {
-            fail typeo_core.ContainerError.OutOfBounds { offset: data_off, len: csz }
+        let data_end = data_off + entry.compressed
+        if data_end > data_limit {
+            fail typeo_core.ContainerError.OutOfBounds { offset: data_off, len: entry.compressed }
         }
-        let name = std.text.from_utf8_lossy(bytes[at + 30u64..at + 30u64 + name_len])
-        if name.ends_with("/") {
-            if name_len > 1u64 {
-                let trimmed = std.text.from_utf8_lossy(bytes[at + 30u64..at + 30u64 + name_len - 1u64])
-                archive.add_storage(move trimmed)
+        if descriptor && !zip_descriptor_matches(bytes, data_end, data_limit, entry)
+            && !(data_limit - data_end >= 16u64 && std.bytes.load_u32_le(bytes, data_end) == ZIP_DESCRIPTOR_SIG
+                && zip_descriptor_matches(bytes, data_end + 4u64, data_limit, entry)) {
+            fail typeo_core.ContainerError.CorruptHeader { detail: "missing or inconsistent ZIP data descriptor" }
+        }
+        let storage = bytes[entry.name_end - 1u64] == '/'
+        let name_end = if storage { entry.name_end - 1u64 } else { entry.name_end }
+        let name = typeo_core.normalize_stream_path(std.text.from_utf8_lossy(bytes[entry.name_start..name_end]))
+        if name.is_empty() || archive.contains_ci(name) {
+            fail typeo_core.ContainerError.CorruptHeader { detail: "empty or ambiguous ZIP entry name '$name'" }
+        }
+        let deflated = entry.method == ZIP_METHOD_DEFLATE
+        if (!deflated && entry.method != ZIP_METHOD_STORE) || (entry.flags & ZIP_SUPPORTED_FLAGS) != entry.flags {
+            fail typeo_core.ContainerError.DecompressFailed {
+                stream: move name, detail: "unsupported ZIP method ${entry.method} or flags ${entry.flags}",
             }
+        }
+        if (!deflated && entry.compressed != entry.size) || (storage && (entry.size != 0u64 || entry.crc != 0u32)) {
+            fail typeo_core.ContainerError.CorruptHeader { detail: "inconsistent ZIP sizes or directory payload for '$name'" }
+        }
+        if storage {
+            archive.add_storage(move name)
         } else if !stream_matches_filter(name, filter) {
-            if usz > max_stream_bytes {
+            if entry.size > max_stream_bytes {
                 fail typeo_core.ContainerError.LimitExceeded {
-                    detail: "ZIP entry '${name}' uncompressed size ${usz} exceeds limit ${max_stream_bytes}",
+                    detail: "ZIP entry '${name}' uncompressed size ${entry.size} exceeds limit ${max_stream_bytes}",
                 }
             }
-            archive.add_stream_metadata(move name, usz, method == ZIP_METHOD_DEFLATE)
+            archive.add_stream_metadata(move name, entry.size, deflated)
         } else {
             let data = decode_zip_entry(
                 name,
-                method,
-                expected_crc,
-                usz,
-                bytes[data_off..data_off + csz],
+                deflated,
+                entry.crc,
+                entry.size,
+                bytes[data_off..data_end],
                 max_stream_bytes,
                 max_archive_bytes,
                 mut total_extracted,
                 mut scratch,
             )?
-            archive.add_stream(move name, move data, method == ZIP_METHOD_DEFLATE)
+            archive.add_stream(move name, move data, deflated)
         }
-        at = data_off + csz
+        at = if directory.is_some() { entry.end } else { data_end }
+        seen += 1u64
+    }
+    if directory.is_some() && seen != expected {
+        fail typeo_core.ContainerError.CorruptHeader { detail: "ZIP central directory entry count mismatch" }
     }
     archive
 }
