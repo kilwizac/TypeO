@@ -58,17 +58,41 @@ priv fn parse_sp_curve_2d(doc: XtDocument, sp_idx: u32) -> Option<SpCurve2D> {
     let .Some(bc) = doc.node_view(sp.ptr("b_curve")) else { return .None }
     let bc_sense = sense_byte(bc)
     let .Some(nc) = doc.node_view(bc.ptr("nurbs")) else { return .None }
-    let .Some(basis) = spline_basis(
-        doc, nc.int("degree"), nc.int("n_vertices"), nc.bool_val("periodic"),
-        nc.int("n_knots"), nc.ptr("knot_mult"), nc.ptr("knots"),
-    ) else { return .None }
-    let rational = nc.bool_val("rational")
-    let vdim = non_neg_u64(nc.int("vertex_dim"), if rational { 3u64 } else { 2u64 })
-    let (poles, weights) = unpack_nurbs_2d_vertices(doc, nc.ptr("bspline_vertices"), basis.count, vdim, rational)
-    if poles.len() != basis.count { return .None }
+    let .BSplineCurve2D { degree, control_points: poles, weights, knots, mults, .. } =
+        read_nurbs_curve_2d(doc, nc)? else { return .None }
+    let basis = spline_basis(degree.to_u64(), poles.len(), nc.bool_val("periodic"), knots.view_of(), mults.view_of())?
     let host_surf_idx = sp.ptr("surface")
     if host_surf_idx == 0u32 { return .None }
     .Some(SpCurve2D { basis, poles, weights, host_surf_idx, sp_sense, bc_sense })
+}
+
+@derive(Copy)
+priv struct FinSample {
+    priv t: f64
+    priv uv: typeo_core.Vec2
+    priv point: typeo_core.Vec3
+}
+
+priv fn spline_quarter_period(basis: SplineBasis) -> f64 {
+    if !basis.periodic { return std.f64.INFINITY }
+    (basis.knots[basis.count] - basis.knots[basis.degree]) * 0.25f64
+}
+
+priv fn fin_half_step_limit(host: SurfEval) -> typeo_core.Vec2 {
+    let quarter = 0.25f64 * std.f64.TAU
+    let unbounded = std.f64.INFINITY
+    match host.geom {
+        .Cylinder { .. } | .Cone { .. } => typeo_core.Vec2.new(quarter, unbounded),
+        .Sphere { .. } | .Torus { .. } => typeo_core.Vec2.new(quarter, quarter),
+        .BSpline { surf, .. } => typeo_core.Vec2.new(spline_quarter_period(surf.u), spline_quarter_period(surf.v)),
+        .Profile { surf, .. } => {
+            let u = if surf.profile.spline is .Some(c) { spline_quarter_period(c.basis) }
+                else if surf.profile.analytic is .Some(.Conic { .. }) { quarter }
+                else { unbounded }
+            typeo_core.Vec2.new(u, if surf.spun { quarter } else { unbounded })
+        },
+        .Plane { .. } | .BlendedEdge { .. } => typeo_core.Vec2.new(unbounded, unbounded),
+    }
 }
 
 priv fn eval_sp_point_on_host(
@@ -76,9 +100,9 @@ priv fn eval_sp_point_on_host(
     host: SurfEval,
     doc: XtDocument,
     t: f64,
-) -> Option<typeo_core.Vec3> {
+) -> Option<FinSample> {
     let uv = eval_uv_2d(c.basis, c.poles.view_of(), c.weights.view_of(), t)
-    host.point(doc, uv.x, uv.y)
+    .Some(FinSample { t, uv, point: host.point(doc, uv.x, uv.y)? })
 }
 
 /// Appends points after `a` up to and including `b`, halving until the chord is close enough.
@@ -86,21 +110,25 @@ priv fn refine_sp_on_host(
     c: SpCurve2D,
     host: SurfEval,
     doc: XtDocument,
-    ta: f64,
-    a: typeo_core.Vec3,
-    tb: f64,
-    b: typeo_core.Vec3,
+    limit: typeo_core.Vec2,
+    a: FinSample,
+    b: FinSample,
     depth: u64,
     mut out: Vec<typeo_core.Vec3>,
 ) -> bool {
-    let tm = (ta + tb) * 0.5f64
+    let tm = (a.t + b.t) * 0.5f64
     let .Some(m) = eval_sp_point_on_host(c, host, doc, tm) else { return false }
-    if depth >= FIN_CURVE_MAX_DEPTH || m.dist(a.add(b).scale(0.5f64)) <= FIN_CURVE_CHORD_MM {
-        out.push(b)
+    let left = m.uv.sub(a.uv)
+    let right = b.uv.sub(m.uv)
+    if left.x.abs() <= limit.x && right.x.abs() <= limit.x
+        && left.y.abs() <= limit.y && right.y.abs() <= limit.y
+        && m.point.dist(a.point.add(b.point).scale(0.5f64)) <= FIN_CURVE_CHORD_MM {
+        out.push(b.point)
         return true
     }
-    refine_sp_on_host(c, host, doc, ta, a, tm, m, depth + 1u64, mut out)
-        && refine_sp_on_host(c, host, doc, tm, m, tb, b, depth + 1u64, mut out)
+    if depth >= FIN_CURVE_MAX_DEPTH { return false }
+    refine_sp_on_host(c, host, doc, limit, a, m, depth + 1u64, mut out)
+        && refine_sp_on_host(c, host, doc, limit, m, b, depth + 1u64, mut out)
 }
 
 /// Evaluates an offset rolling-ball cross-section point at spine parameter `t_s` and normalized
@@ -517,11 +545,13 @@ priv fn sample_fin_curve_cached_mm(
 
     let lo = curve.basis.knots[curve.basis.degree]
     let hi = curve.basis.knots[curve.basis.count]
+    let periodic = curve.basis.periodic
+    curve.basis.periodic = false
     // A line once around a cylinder is open in parameter space but closed in 3D, and a trimmed range
     // may run across the point where it closes.
     let .Some(first) = eval_sp_point_on_host(curve, host, doc, lo) else { return .None }
     let .Some(last) = eval_sp_point_on_host(curve, host, doc, hi) else { return .None }
-    if first.dist(last) <= FIN_CURVE_CHORD_MM { curve.basis.periodic = true }
+    let wraps = periodic || first.point.dist(last.point) <= FIN_CURVE_CHORD_MM
     let t0 = if trimmed { node.double("parm_1") ?? lo } else { lo }
     let t1 = if trimmed { node.double("parm_2") ?? hi } else { hi }
     let period = hi - lo
@@ -530,35 +560,32 @@ priv fn sample_fin_curve_cached_mm(
     // Corners can only sit on knots, so every knot inside the range starts a new segment.
     let from = std.f64.min(t0, t1)
     let to = std.f64.max(t0, t1)
-    let breaks: Vec<f64> = [from]
-    let first_turn = if curve.basis.periodic { ((from - lo) / period).floor() } else { 0.0f64 }
-    for turn in 0u64..(if curve.basis.periodic { 2u64 } else { 1u64 }) {
+    let first_turn = if wraps { ((from - lo) / period).floor() } else { 0.0f64 }
+    let limit = fin_half_step_limit(host)
+    let pts: Vec<typeo_core.Vec3> = []
+    for turn in 0u64..(if wraps { 3u64 } else { 1u64 }) {
         let shift = (first_turn + turn.to_f64()) * period
-        for k in curve.basis.degree..curve.basis.count + 1u64 {
-            let t = curve.basis.knots[k] + shift
-            if t > breaks[breaks.len() - 1u64] && t < to { breaks.push(t) }
-        }
-    }
-    breaks.push(to)
-
-    let .Some(start) = eval_sp_point_on_host(curve, host, doc, from) else { return .None }
-    let pts: Vec<typeo_core.Vec3> = [start]
-    let ta = from
-    let a = start
-    for i in 1u64..breaks.len() {
-        let base = breaks[i - 1u64]
-        for s in 1u64..FIN_CURVE_MIN_SEGMENTS + 1u64 {
-            let tb = if s == FIN_CURVE_MIN_SEGMENTS {
-                breaks[i]
-            } else {
-                base + (breaks[i] - base) * s.to_f64() / FIN_CURVE_MIN_SEGMENTS.to_f64()
+        if lo + shift >= to { break }
+        for k in curve.basis.degree..curve.basis.count {
+            let base = std.f64.max(from - shift, curve.basis.knots[k])
+            let end = std.f64.min(to - shift, curve.basis.knots[k + 1u64])
+            if end <= base { continue }
+            let a = eval_sp_point_on_host(curve, host, doc, base)?
+            if pts.is_empty() { pts.push(a.point) }
+            else if a.point.dist(pts[pts.len() - 1u64]) > FIN_CURVE_CHORD_MM { return .None }
+            for s in 1u64..FIN_CURVE_MIN_SEGMENTS + 1u64 {
+                let tb = if s == FIN_CURVE_MIN_SEGMENTS {
+                    end
+                } else {
+                    base + (end - base) * s.to_f64() / FIN_CURVE_MIN_SEGMENTS.to_f64()
+                }
+                let b = eval_sp_point_on_host(curve, host, doc, tb)?
+                if !refine_sp_on_host(curve, host, doc, limit, a, b, 0u64, mut pts) { return .None }
+                a = b
             }
-            let .Some(b) = eval_sp_point_on_host(curve, host, doc, tb) else { return .None }
-            if !refine_sp_on_host(curve, host, doc, ta, a, tb, b, 0u64, mut pts) { return .None }
-            ta = tb
-            a = b
         }
     }
+    if pts.len() < 2u64 { return .None }
     if trimmed {
         // In Parasolid XT, TRIMMED_CURVE's `parm_1 -> parm_2` already traverses from `point_1` to
         // `point_2` in the basis SP_CURVE's oriented direction (when SP_CURVE.sense == '-', Parasolid

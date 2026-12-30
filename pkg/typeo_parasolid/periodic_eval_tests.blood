@@ -1,0 +1,175 @@
+namespace typeo_parasolid
+
+priv fn unwrapped_cubic(short_knots: bool, pinched: bool = false, declared: u32 = 4u32, degree: u16 = 3u16) -> Vec<u8> {
+    let b = begin_sheet_face()
+    let count = if short_knots { 5u32 } else { 8u32 }
+    xt_begin_node(mut b, NT_B_SURFACE, .None, 50u32)
+    xt_common_geom(mut b, 50i32, '+')
+    xt_ptr(mut b, 51u32); xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_SURF, .None, 51u32)
+    b.w.push_u8(1u8); b.w.push_u8(0u8)
+    b.w.push_u16_be(degree); b.w.push_u16_be(1u16)
+    b.w.push_u32_be(declared); b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u32_be(count); b.w.push_u32_be(2u32)
+    b.w.push_u8(0u8); b.w.push_u8(1u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+    b.w.push_u16_be(3u16)
+    xt_ptr(mut b, 52u32); xt_ptr(mut b, 53u32); xt_ptr(mut b, 54u32); xt_ptr(mut b, 55u32); xt_ptr(mut b, 56u32)
+    let r = if pinched { 0.0f64 } else { 0.005f64 }
+    emit_bspline_vertices(mut b, 52u32, [
+        r, 0.0f64, 0.0f64,   0.005f64, 0.0f64, 0.010f64,
+        0.0f64, r, 0.0f64,   0.0f64, 0.005f64, 0.010f64,
+        -r, 0.0f64, 0.0f64,  -0.005f64, 0.0f64, 0.010f64,
+        0.0f64, -r, 0.0f64,  0.0f64, -0.005f64, 0.010f64,
+    ])
+    emit_knot_mult(mut b, 53u32, [1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16])
+    emit_knot_mult(mut b, 54u32, [2i16, 2i16])
+    emit_knot_set(mut b, 55u32, [0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64])
+    emit_knot_set(mut b, 56u32, [0.0f64, 1.0f64])
+    xt_begin_node(mut b, NT_B_CURVE, .None, 60u32)
+    xt_common_geom(mut b, 60i32, '+')
+    xt_ptr(mut b, 61u32); xt_ptr(mut b, 0u32)
+    xt_begin_node(mut b, NT_NURBS_CURVE, .None, 61u32)
+    b.w.push_u16_be(degree); b.w.push_u32_be(declared)
+    b.w.push_u16_be(3u16); b.w.push_u32_be(count)
+    b.w.push_u8(0u8); b.w.push_u8(1u8); b.w.push_u8(1u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+    xt_ptr(mut b, 62u32); xt_ptr(mut b, 53u32); xt_ptr(mut b, 55u32)
+    emit_bspline_vertices(mut b, 62u32, [
+        0.005f64, 0.0f64, 0.0f64,    0.0f64, 0.005f64, 0.0f64,
+        -0.005f64, 0.0f64, 0.0f64,   0.0f64, -0.005f64, 0.0f64,
+    ])
+    xt_finish(move b)
+}
+
+test "periodic normalization cannot supply missing control points or repair an invalid degree" {
+    for (declared, degree) in [(5u32, 3u16), (0u32, 3u16), (4u32, 4u16), (4u32, 0xFFFFu16)] {
+        let bytes = unwrapped_cubic(true, false, declared, degree)
+        let doc = parse_xt(bytes.view_of())?
+        assert cached_bcurve_from_xt(doc, 60u32).is_none()
+        assert spline_surface(doc, 50u32).is_none()
+    }
+}
+
+test "periodic export cannot manufacture a spline from invalid dimensions or a partial knot record" {
+    for (declared, degree) in [(5u32, 3u16), (0u32, 3u16), (4u32, 4u16), (4u32, 0xFFFFu16), (4u32, 2u16)] {
+        let bytes = unwrapped_cubic(degree != 2u16, false, declared, degree)
+        let doc = parse_xt(bytes.view_of())?
+        let .Some(nc) = doc.node_view(61u32) else { assert false; return }
+        let diag = typeo_core.DiagnosticLog.new()
+        assert read_nurbs_curve_3d(doc, nc, 60u32, mut diag, true) is .ProceduralApprox { fallback: .None, .. }
+        assert !diag.is_empty()
+        let model = decode_xt_to_brep(bytes.view_of())?
+        assert model.surfaces[0] is .ProceduralApprox { fallback: .None, .. }
+        assert !model.diagnostics.is_empty()
+    }
+}
+
+test "a collapsed pole row does not shorten a periodic surface to its first span" {
+    let bytes = unwrapped_cubic(false, true)
+    let model = decode_xt_to_brep(bytes.view_of())?
+    let .BSplineSurface { u_knots, u_closed, .. } = model.surfaces[0] else { assert false; return }
+    assert u_closed && u_knots[0] == 3.0f64 && u_knots[u_knots.len() - 1u64] == 7.0f64
+    let doc = parse_xt(bytes.view_of())?
+    let .Some(surf) = SurfEval.from_xt(doc, 50u32) else { assert false; return }
+    let .Some(p) = surf.point(doc, 5.0f64, 1.0f64) else { assert false; return }
+    assert p.dist(typeo_core.Vec3.new(0.0f64, -10.0f64 / 3.0f64, 10.0f64)) < 1.0e-9f64
+}
+
+test "unwrapped periodic surface evaluation spans the full emitted period" {
+    for short in [false, true] {
+        let bytes = unwrapped_cubic(short)
+        let model = decode_xt_to_brep(bytes.view_of())?
+        assert model.validate().is_empty()
+        let .BSplineSurface { u_knots, .. } = model.surfaces[0] else { assert false; return }
+        let lo = if short { 0.0f64 } else { 3.0f64 }
+        assert u_knots[0] == lo && u_knots[u_knots.len() - 1u64] == lo + 4.0f64
+        let doc = parse_xt(bytes.view_of())?
+        let .Some(surf) = SurfEval.from_xt(doc, 50u32) else { assert false; return }
+        let target = typeo_core.Vec3.new(0.0f64, -10.0f64 / 3.0f64, 5.0f64)
+        for u in [lo - 2.0f64, lo + 2.0f64, lo + 6.0f64] {
+            let .Some(p) = surf.point(doc, u, 0.5f64) else { assert false; return }
+            assert p.dist(target) < 1.0e-9f64
+        }
+        let .Some(q) = surf.project_point(doc, target) else { assert false; return }
+        assert q.distance < 1.0e-8f64
+    }
+}
+
+test "periodic profile curve projection and tangents use every distinct pole" {
+    for short in [false, true] {
+        let bytes = unwrapped_cubic(short)
+        let doc = parse_xt(bytes.view_of())?
+        let .Some(curve) = cached_bcurve_from_xt(doc, 60u32) else { assert false; return }
+        let mid = if short { 2.0f64 } else { 5.0f64 }
+        let target = typeo_core.VEC3_Y.scale(-10.0f64 / 3.0f64)
+        let .Some((u, p, t)) = cached_bcurve_project_point(curve, target, .None, false, .None) else { assert false; return }
+        assert p.dist(target) < 1.0e-9f64
+        assert (u - mid).abs() < 1.0e-9f64
+        assert t.dist(typeo_core.VEC3_X.scale(5.0f64)) < 1.0e-9f64
+        assert cached_bcurve_eval_point(curve.basis, curve.poles.view_of(), curve.weights.view_of(), mid + 4.0f64).dist(p) < 1.0e-9f64
+    }
+}
+
+test "a periodic UV spline is lifted over its entire cycle even below the 3D seam tolerance" {
+    for short in [true, false] {
+        let b = xt_builder_new()
+        emit_plane(mut b, 50u32, '+', 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 0.0f64)
+        xt_begin_node(mut b, NT_SP_CURVE, .None, 60u32)
+        xt_common_geom(mut b, 60i32, '+')
+        xt_ptr(mut b, 50u32); xt_ptr(mut b, 61u32); xt_ptr(mut b, 0u32)
+        xt_f64(mut b, 1.0e-6f64)
+        xt_begin_node(mut b, NT_B_CURVE, .None, 61u32)
+        xt_common_geom(mut b, 61i32, '+')
+        xt_ptr(mut b, 62u32); xt_ptr(mut b, 0u32)
+        xt_begin_node(mut b, NT_NURBS_CURVE, .None, 62u32)
+        b.w.push_u16_be(3u16); b.w.push_u32_be(4u32)
+        b.w.push_u16_be(2u16); b.w.push_u32_be(if short { 5u32 } else { 8u32 })
+        b.w.push_u8(0u8); b.w.push_u8(1u8); b.w.push_u8(1u8); b.w.push_u8(0u8); b.w.push_u8(0u8)
+        xt_ptr(mut b, 63u32); xt_ptr(mut b, 64u32); xt_ptr(mut b, 65u32)
+        let r = 0.00003f64
+        emit_bspline_vertices(mut b, 63u32, [r, 0.0f64, 0.0f64, r, -r, 0.0f64, 0.0f64, -r])
+        emit_knot_mult(mut b, 64u32, [1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16])
+        emit_knot_set(mut b, 65u32, [0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64])
+        let bytes = xt_finish(move b)
+        let doc = parse_xt(bytes.view_of())?
+        let .Some(pts) = sample_fin_curve_mm(doc, 60u32) else { assert false; return }
+        let target = typeo_core.VEC3_Y.scale(0.02f64)
+        assert pts[0].dist(target) < 1.0e-10f64
+        assert pts[pts.len() / 2u64].dist(target.neg()) < 1.0e-10f64
+        assert pts[pts.len() - 1u64].dist(target) < 1.0e-10f64
+    }
+}
+
+test "periodic full and short knot records preserve repeated spans at and after the seam" {
+    let poles = [
+        typeo_core.VEC3_X, typeo_core.VEC3_Y, typeo_core.VEC3_X.neg(), typeo_core.VEC3_Y.neg(),
+        typeo_core.Vec3.new(1.0f64, -1.0f64, 0.0f64),
+    ]
+    for seam in [false, true] {
+        let short_mults = if seam { [1u32, 1u32, 1u32, 1u32, 2u32] } else { [1u32, 2u32, 1u32, 1u32, 1u32] }
+        let full_knots: Vec<f64> = if seam { [-2.0f64, -1.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64] }
+            else { [-3.0f64, -2.0f64, -1.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64] }
+        let full_mults: Vec<u32> = if seam { [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 2u32] }
+            else { [1u32, 1u32, 1u32, 1u32, 2u32, 1u32, 1u32, 1u32] }
+        let .Some(short) = clamp_nurbs_curve_3d(
+            3u32, poles, [], [0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64], short_mults, true, true, false,
+        ) else { assert false; return }
+        let .Some(full) = clamp_nurbs_curve_3d(
+            3u32, poles, [], full_knots.view_of(), full_mults.view_of(), true, true, false,
+        ) else { assert false; return }
+        assert short is .BSplineCurve { closed: true, .. }
+        assert full == short
+    }
+}
+
+test "equal end poles do not imply that an unclamped periodic spline closes at its first span" {
+    let poles = [typeo_core.VEC3_X, typeo_core.VEC3_Y, typeo_core.VEC3_X.neg(), typeo_core.VEC3_X]
+    let .Some(short) = clamp_nurbs_curve_3d(
+        3u32, poles, [], [0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64], [1u32; 5], true, true, false,
+    ) else { assert false; return }
+    let .Some(full) = clamp_nurbs_curve_3d(
+        3u32, poles, [], [-3.0f64, -2.0f64, -1.0f64, 0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64], [1u32; 8], true, true, false,
+    ) else { assert false; return }
+    assert short is .BSplineCurve { closed: true, .. }
+    assert full == short
+}
